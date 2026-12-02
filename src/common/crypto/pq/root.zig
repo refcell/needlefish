@@ -9,6 +9,8 @@ pub const shake = @import("shake.zig");
 pub const ml_kem = @import("ml_kem.zig");
 pub const hybrid_kem = @import("hybrid_kem.zig");
 pub const ml_dsa = @import("ml_dsa.zig");
+pub const bench_kem = @import("bench_kem.zig");
+pub const bench_dsa = @import("bench_dsa.zig");
 
 pub const Sha3_256 = shake.Sha3_256;
 pub const Sha3_512 = shake.Sha3_512;
