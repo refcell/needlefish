@@ -14,31 +14,45 @@ const base = @import("base");
 const Io = std.Io;
 const assert = std.debug.assert;
 const pq = base.common.crypto.pq;
-const hex = base.common.primitives.hex;
+const primitives = base.common.primitives;
+const hex = primitives.hex;
+const common_consensus = base.common.consensus;
+const crypto_secp256k1 = base.common.crypto.secp256k1;
 const evm_mod = base.execution.evm;
 const libp2p = base.consensus.p2p.libp2p;
 const secp256k1 = base.consensus.p2p.peers.secp256k1;
-const gossip_rpc = base.consensus.p2p.gossip.rpc;
+const gossip = base.consensus.p2p.gossip;
+const gossip_rpc = gossip.rpc;
+const pq_block = gossip.pq_block;
+const gossip_block = gossip.block;
+const validity = gossip.validity;
+const snappy = gossip.snappy;
+const ssz = gossip.ssz_payload;
+const rollup_config = base.consensus.protocol.rollup_config;
 const Prng = base.testing.Prng;
 
 const msg_bytes_max: usize = 1 << 20;
+const secret_file_bytes_max: usize = 12 * 1024;
 
 const usage =
     \\usage: base pq <command> [flags]
     \\
     \\commands:
-    \\  keygen  --alg <alg> [--seed <hex>] [--json]
+    \\  keygen  --alg <alg> [--seed-file <path> | --seed <hex>] [--json]
     \\          algs: ml-kem-1024 (default), ml-kem-768, ml-kem-512,
     \\                x25519-ml-kem-1024, xwing, ml-dsa-87, ml-dsa-65, ml-dsa-44
-    \\  sign    --alg <ml-dsa-87|ml-dsa-65|ml-dsa-44> --sk <hex>
+    \\  sign    --alg <ml-dsa-87|ml-dsa-65|ml-dsa-44> (--sk-file <path> | --sk <hex>)
     \\          (--msg <utf8> | --msg-hex <hex>) [--ctx <utf8>] [--deterministic]
     \\  verify  --alg <ml-dsa-87|ml-dsa-65|ml-dsa-44> --pk <hex> --sig <hex>
     \\          (--msg <utf8> | --msg-hex <hex>) [--ctx <utf8>]
     \\  encaps  --alg <ml-kem-1024|ml-kem-768|ml-kem-512|x25519-ml-kem-1024|xwing>
-    \\          --pk <hex> [--seed <hex>] [--json]
+    \\          --pk <hex> [--seed-file <path> | --seed <hex>] [--json]
     \\  decaps  --alg <ml-kem-1024|ml-kem-768|ml-kem-512|x25519-ml-kem-1024|xwing>
-    \\          --sk <hex> --ct <hex> [--json]
+    \\          (--sk-file <path> | --sk <hex>) --ct <hex> [--json]
     \\  audit   run live CNSA 2.0 & post-quantum readiness self-tests (exit 0 iff all pass)
+    \\
+    \\security: prefer --sk-file / --seed-file over --sk / --seed in production
+    \\          so secret keys and seeds stay out of process argv.
     \\
 ;
 
@@ -96,15 +110,24 @@ pub const Algorithm = enum {
         return name;
     }
 
+    /// Strict CNSA 2.0 NSS compliance: pure ML-KEM-1024 and ML-DSA-87 only.
+    /// Hybrid X25519+ML-KEM-1024 adds classical defense-in-depth (`is_hybrid_cnsa_2_0`).
     pub fn is_cnsa_2_0(self: Algorithm) bool {
         const compliant = switch (self) {
-            .ml_kem_1024, .x25519_ml_kem_1024, .ml_dsa_87 => true,
-            .ml_kem_768, .ml_kem_512, .xwing, .ml_dsa_65, .ml_dsa_44 => false,
+            .ml_kem_1024, .ml_dsa_87 => true,
+            .x25519_ml_kem_1024, .ml_kem_768, .ml_kem_512, .xwing, .ml_dsa_65, .ml_dsa_44 => false,
         };
-        assert(!compliant or self == .ml_kem_1024 or
-            self == .x25519_ml_kem_1024 or self == .ml_dsa_87);
-        assert(self != .ml_kem_512 or !compliant);
+        assert(!compliant or self == .ml_kem_1024 or self == .ml_dsa_87);
+        assert(self != .x25519_ml_kem_1024 or !compliant);
         return compliant;
+    }
+
+    /// Hybrid CNSA 2.0 KEM: pairs CNSA 2.0 ML-KEM-1024 with classical X25519.
+    pub fn is_hybrid_cnsa_2_0(self: Algorithm) bool {
+        const hybrid = self == .x25519_ml_kem_1024;
+        assert(!hybrid or !self.is_cnsa_2_0());
+        assert(!hybrid or self.is_kem());
+        return hybrid;
     }
 
     pub fn is_kem(self: Algorithm) bool {
@@ -136,20 +159,28 @@ const FlagError = error{
     UnsupportedAlgorithm,
     MissingRequired,
     ConflictingMessage,
+    ConflictingSecret,
     ContextTooLong,
     InvalidHex,
     MessageTooLarge,
 };
 
+const SecretError = error{
+    InvalidHex,
+    FileReadFailed,
+};
+
 const KeygenFlags = struct {
     alg: Algorithm = .ml_kem_1024,
     seed_hex: ?[]const u8 = null,
+    seed_file: ?[]const u8 = null,
     json: bool = false,
 };
 
 const SignFlags = struct {
     alg: Algorithm = .ml_dsa_87,
     sk_hex: ?[]const u8 = null,
+    sk_file: ?[]const u8 = null,
     msg: ?[]const u8 = null,
     msg_hex: ?[]const u8 = null,
     ctx: []const u8 = "",
@@ -169,12 +200,14 @@ const EncapsFlags = struct {
     alg: Algorithm = .ml_kem_1024,
     pk_hex: ?[]const u8 = null,
     seed_hex: ?[]const u8 = null,
+    seed_file: ?[]const u8 = null,
     json: bool = false,
 };
 
 const DecapsFlags = struct {
     alg: Algorithm = .ml_kem_1024,
     sk_hex: ?[]const u8 = null,
+    sk_file: ?[]const u8 = null,
     ct_hex: ?[]const u8 = null,
     json: bool = false,
 };
@@ -220,8 +253,11 @@ pub fn parse_keygen_flags(args: []const []const u8) FlagError!KeygenFlags {
             flags.alg = Algorithm.parse(v) orelse return error.InvalidAlgorithm;
         } else if (try take_flag(args, &index, "--seed")) |v| {
             flags.seed_hex = v;
+        } else if (try take_flag(args, &index, "--seed-file")) |v| {
+            flags.seed_file = v;
         } else return error.UnknownFlag;
     }
+    if (flags.seed_hex != null and flags.seed_file != null) return error.ConflictingSecret;
     assert(index == args.len);
     assert(flags.alg.is_kem() or flags.alg.is_dsa());
     return flags;
@@ -239,6 +275,8 @@ pub fn parse_sign_flags(args: []const []const u8) FlagError!SignFlags {
             flags.alg = Algorithm.parse(v) orelse return error.InvalidAlgorithm;
         } else if (try take_flag(args, &index, "--sk")) |v| {
             flags.sk_hex = v;
+        } else if (try take_flag(args, &index, "--sk-file")) |v| {
+            flags.sk_file = v;
         } else if (try take_flag(args, &index, "--msg")) |v| {
             flags.msg = v;
         } else if (try take_flag(args, &index, "--msg-hex")) |v| {
@@ -248,7 +286,8 @@ pub fn parse_sign_flags(args: []const []const u8) FlagError!SignFlags {
         } else return error.UnknownFlag;
     }
     if (!flags.alg.is_dsa()) return error.UnsupportedAlgorithm;
-    if (flags.sk_hex == null) return error.MissingRequired;
+    if (flags.sk_hex != null and flags.sk_file != null) return error.ConflictingSecret;
+    if (flags.sk_hex == null and flags.sk_file == null) return error.MissingRequired;
     if (flags.msg != null and flags.msg_hex != null) return error.ConflictingMessage;
     if (flags.msg == null and flags.msg_hex == null) return error.MissingRequired;
     if (flags.ctx.len > pq.MlDsa87.context_length_max) return error.ContextTooLong;
@@ -300,10 +339,13 @@ pub fn parse_encaps_flags(args: []const []const u8) FlagError!EncapsFlags {
             flags.pk_hex = v;
         } else if (try take_flag(args, &index, "--seed")) |v| {
             flags.seed_hex = v;
+        } else if (try take_flag(args, &index, "--seed-file")) |v| {
+            flags.seed_file = v;
         } else return error.UnknownFlag;
     }
     if (!flags.alg.is_kem()) return error.UnsupportedAlgorithm;
     if (flags.pk_hex == null) return error.MissingRequired;
+    if (flags.seed_hex != null and flags.seed_file != null) return error.ConflictingSecret;
     assert(index == args.len);
     assert(flags.alg.is_kem());
     return flags;
@@ -321,12 +363,16 @@ pub fn parse_decaps_flags(args: []const []const u8) FlagError!DecapsFlags {
             flags.alg = Algorithm.parse(v) orelse return error.InvalidAlgorithm;
         } else if (try take_flag(args, &index, "--sk")) |v| {
             flags.sk_hex = v;
+        } else if (try take_flag(args, &index, "--sk-file")) |v| {
+            flags.sk_file = v;
         } else if (try take_flag(args, &index, "--ct")) |v| {
             flags.ct_hex = v;
         } else return error.UnknownFlag;
     }
     if (!flags.alg.is_kem()) return error.UnsupportedAlgorithm;
-    if (flags.sk_hex == null or flags.ct_hex == null) return error.MissingRequired;
+    if (flags.sk_hex != null and flags.sk_file != null) return error.ConflictingSecret;
+    if (flags.sk_hex == null and flags.sk_file == null) return error.MissingRequired;
+    if (flags.ct_hex == null) return error.MissingRequired;
     assert(index == args.len);
     assert(flags.alg.is_kem());
     return flags;
@@ -335,6 +381,7 @@ pub fn parse_decaps_flags(args: []const []const u8) FlagError!DecapsFlags {
 fn write_hex(out: *Io.Writer, bytes: []const u8) !void {
     assert(bytes.len <= msg_bytes_max);
     var chunk: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     var offset: usize = 0;
     while (offset < bytes.len) {
         const take: usize = @min(bytes.len - offset, chunk.len / 2);
@@ -365,29 +412,55 @@ fn decode_message(
     return .{ .bytes = owned, .owned = owned };
 }
 
-fn fill_seed(comptime len: usize, seed_hex: ?[]const u8, io: Io) FlagError![len]u8 {
-    comptime assert(len == 32 or len == 64);
-    var seed: [len]u8 = undefined;
-    if (seed_hex) |text| {
-        seed = hex.decode_array(len, text) catch return error.InvalidHex;
-    } else {
-        io.random(&seed);
+fn decode_secret_input(
+    comptime len: usize,
+    inline_hex: ?[]const u8,
+    file_path: ?[]const u8,
+    io: Io,
+) SecretError![len]u8 {
+    comptime assert(len > 0 and len * 2 + 64 <= secret_file_bytes_max);
+    assert((inline_hex != null) != (file_path != null));
+    if (inline_hex) |text| {
+        return hex.decode_array(len, text) catch return error.InvalidHex;
     }
+    var file_buf: [secret_file_bytes_max]u8 = undefined;
+    defer std.crypto.secureZero(u8, &file_buf);
+    const raw = Io.Dir.cwd().readFile(io, file_path.?, &file_buf) catch
+        return error.FileReadFailed;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return hex.decode_array(len, trimmed) catch return error.InvalidHex;
+}
+
+fn fill_seed(
+    comptime len: usize,
+    seed_hex: ?[]const u8,
+    seed_file: ?[]const u8,
+    io: Io,
+) SecretError![len]u8 {
+    comptime assert(len == 32 or len == 64);
+    assert(!(seed_hex != null and seed_file != null));
+    if (seed_hex != null or seed_file != null) {
+        return decode_secret_input(len, seed_hex, seed_file, io);
+    }
+    var seed: [len]u8 = undefined;
+    io.random(&seed);
     assert(seed.len == len);
     return seed;
 }
 
 fn emit_keygen(
     comptime Impl: type,
-    alg: Algorithm,
-    seed_hex: ?[]const u8,
-    json: bool,
+    flags: KeygenFlags,
     io: Io,
     out: *Io.Writer,
 ) !u8 {
-    assert(alg.is_kem() or alg.is_dsa());
-    var seed = fill_seed(Impl.seed_length, seed_hex, io) catch {
-        std.debug.print("pq keygen: --seed must be {d} hex bytes\n", .{Impl.seed_length});
+    assert(flags.alg.is_kem() or flags.alg.is_dsa());
+    var seed = fill_seed(Impl.seed_length, flags.seed_hex, flags.seed_file, io) catch |err| {
+        if (err == error.FileReadFailed) {
+            std.debug.print("pq keygen: failed to read --seed-file\n", .{});
+        } else {
+            std.debug.print("pq keygen: seed must be {d} hex bytes\n", .{Impl.seed_length});
+        }
         return 2;
     };
     defer std.crypto.secureZero(u8, &seed);
@@ -397,11 +470,16 @@ fn emit_keygen(
     const fingerprint = pq.Sha3_256.hash(&kp.public_key);
     assert(fingerprint.len == 32);
 
-    if (json) {
-        try out.print("{{\"algorithm\":\"{s}\",\"cnsa_2_0\":{},\"fingerprint_sha3_256\":\"", .{
-            alg.canonical_name(),
-            alg.is_cnsa_2_0(),
-        });
+    if (flags.json) {
+        try out.print(
+            "{{\"algorithm\":\"{s}\",\"cnsa_2_0\":{},\"hybrid_cnsa_2_0\":{}," ++
+                "\"fingerprint_sha3_256\":\"",
+            .{
+                flags.alg.canonical_name(),
+                flags.alg.is_cnsa_2_0(),
+                flags.alg.is_hybrid_cnsa_2_0(),
+            },
+        );
         try write_hex(out, &fingerprint);
         try out.writeAll("\",\"public_key\":\"");
         try write_hex(out, &kp.public_key);
@@ -409,10 +487,14 @@ fn emit_keygen(
         try write_hex(out, &kp.secret_key);
         try out.writeAll("\"}\n");
     } else {
-        try out.print("algorithm={s}\ncnsa_2_0={}\nfingerprint_sha3_256=", .{
-            alg.canonical_name(),
-            alg.is_cnsa_2_0(),
-        });
+        try out.print(
+            "algorithm={s}\ncnsa_2_0={}\nhybrid_cnsa_2_0={}\nfingerprint_sha3_256=",
+            .{
+                flags.alg.canonical_name(),
+                flags.alg.is_cnsa_2_0(),
+                flags.alg.is_hybrid_cnsa_2_0(),
+            },
+        );
         try write_hex(out, &fingerprint);
         try out.writeAll("\npublic_key=");
         try write_hex(out, &kp.public_key);
@@ -426,28 +508,14 @@ fn emit_keygen(
 pub fn run_keygen(io: Io, flags: KeygenFlags, out: *Io.Writer) !u8 {
     assert(flags.alg.is_kem() or flags.alg.is_dsa());
     const code = switch (flags.alg) {
-        .ml_kem_1024 => try emit_keygen(
-            pq.MlKem1024,
-            flags.alg,
-            flags.seed_hex,
-            flags.json,
-            io,
-            out,
-        ),
-        .ml_kem_768 => try emit_keygen(pq.MlKem768, flags.alg, flags.seed_hex, flags.json, io, out),
-        .ml_kem_512 => try emit_keygen(pq.MlKem512, flags.alg, flags.seed_hex, flags.json, io, out),
-        .x25519_ml_kem_1024 => try emit_keygen(
-            pq.X25519MlKem1024,
-            flags.alg,
-            flags.seed_hex,
-            flags.json,
-            io,
-            out,
-        ),
-        .xwing => try emit_keygen(pq.XWing, flags.alg, flags.seed_hex, flags.json, io, out),
-        .ml_dsa_87 => try emit_keygen(pq.MlDsa87, flags.alg, flags.seed_hex, flags.json, io, out),
-        .ml_dsa_65 => try emit_keygen(pq.MlDsa65, flags.alg, flags.seed_hex, flags.json, io, out),
-        .ml_dsa_44 => try emit_keygen(pq.MlDsa44, flags.alg, flags.seed_hex, flags.json, io, out),
+        .ml_kem_1024 => try emit_keygen(pq.MlKem1024, flags, io, out),
+        .ml_kem_768 => try emit_keygen(pq.MlKem768, flags, io, out),
+        .ml_kem_512 => try emit_keygen(pq.MlKem512, flags, io, out),
+        .x25519_ml_kem_1024 => try emit_keygen(pq.X25519MlKem1024, flags, io, out),
+        .xwing => try emit_keygen(pq.XWing, flags, io, out),
+        .ml_dsa_87 => try emit_keygen(pq.MlDsa87, flags, io, out),
+        .ml_dsa_65 => try emit_keygen(pq.MlDsa65, flags, io, out),
+        .ml_dsa_44 => try emit_keygen(pq.MlDsa44, flags, io, out),
     };
     assert(code == 0 or code == 2);
     return code;
@@ -460,9 +528,21 @@ fn sign_for(
     flags: SignFlags,
     out: *Io.Writer,
 ) !u8 {
-    assert(flags.sk_hex != null);
-    var sk = hex.decode_array(Dsa.secret_key_length, flags.sk_hex.?) catch {
-        std.debug.print("pq sign: --sk must be {d} hex bytes\n", .{Dsa.secret_key_length});
+    assert((flags.sk_hex != null) != (flags.sk_file != null));
+    var sk = decode_secret_input(
+        Dsa.secret_key_length,
+        flags.sk_hex,
+        flags.sk_file,
+        io,
+    ) catch |err| {
+        if (err == error.FileReadFailed) {
+            std.debug.print("pq sign: failed to read --sk-file\n", .{});
+        } else {
+            std.debug.print(
+                "pq sign: secret key must be {d} hex bytes\n",
+                .{Dsa.secret_key_length},
+            );
+        }
         return 2;
     };
     defer std.crypto.secureZero(u8, &sk);
@@ -556,8 +636,12 @@ fn encaps_for(comptime Kem: type, io: Io, flags: EncapsFlags, out: *Io.Writer) !
         std.debug.print("pq encaps: --pk must be {d} hex bytes\n", .{Kem.public_key_length});
         return 2;
     };
-    var seed = fill_seed(Kem.encaps_seed_length, flags.seed_hex, io) catch {
-        std.debug.print("pq encaps: --seed must be {d} hex bytes\n", .{Kem.encaps_seed_length});
+    var seed = fill_seed(Kem.encaps_seed_length, flags.seed_hex, flags.seed_file, io) catch |err| {
+        if (err == error.FileReadFailed) {
+            std.debug.print("pq encaps: failed to read --seed-file\n", .{});
+        } else {
+            std.debug.print("pq encaps: seed must be {d} hex bytes\n", .{Kem.encaps_seed_length});
+        }
         return 2;
     };
     defer std.crypto.secureZero(u8, &seed);
@@ -599,10 +683,22 @@ pub fn run_encaps(io: Io, flags: EncapsFlags, out: *Io.Writer) !u8 {
     return code;
 }
 
-fn decaps_for(comptime Kem: type, flags: DecapsFlags, out: *Io.Writer) !u8 {
-    assert(flags.sk_hex != null and flags.ct_hex != null);
-    var sk = hex.decode_array(Kem.secret_key_length, flags.sk_hex.?) catch {
-        std.debug.print("pq decaps: --sk must be {d} hex bytes\n", .{Kem.secret_key_length});
+fn decaps_for(comptime Kem: type, io: Io, flags: DecapsFlags, out: *Io.Writer) !u8 {
+    assert((flags.sk_hex != null) != (flags.sk_file != null));
+    assert(flags.ct_hex != null);
+    var sk = decode_secret_input(
+        Kem.secret_key_length,
+        flags.sk_hex,
+        flags.sk_file,
+        io,
+    ) catch |err| {
+        if (err == error.FileReadFailed) {
+            std.debug.print("pq decaps: failed to read --sk-file\n", .{});
+        } else {
+            std.debug.print("pq decaps: secret key must be {d} hex bytes\n", .{
+                Kem.secret_key_length,
+            });
+        }
         return 2;
     };
     defer std.crypto.secureZero(u8, &sk);
@@ -630,14 +726,14 @@ fn decaps_for(comptime Kem: type, flags: DecapsFlags, out: *Io.Writer) !u8 {
     return 0;
 }
 
-pub fn run_decaps(flags: DecapsFlags, out: *Io.Writer) !u8 {
+pub fn run_decaps(io: Io, flags: DecapsFlags, out: *Io.Writer) !u8 {
     assert(flags.alg.is_kem());
     const code = switch (flags.alg) {
-        .ml_kem_1024 => try decaps_for(pq.MlKem1024, flags, out),
-        .ml_kem_768 => try decaps_for(pq.MlKem768, flags, out),
-        .ml_kem_512 => try decaps_for(pq.MlKem512, flags, out),
-        .x25519_ml_kem_1024 => try decaps_for(pq.X25519MlKem1024, flags, out),
-        .xwing => try decaps_for(pq.XWing, flags, out),
+        .ml_kem_1024 => try decaps_for(pq.MlKem1024, io, flags, out),
+        .ml_kem_768 => try decaps_for(pq.MlKem768, io, flags, out),
+        .ml_kem_512 => try decaps_for(pq.MlKem512, io, flags, out),
+        .x25519_ml_kem_1024 => try decaps_for(pq.X25519MlKem1024, io, flags, out),
+        .xwing => try decaps_for(pq.XWing, io, flags, out),
         else => unreachable, // Proof: parse_decaps_flags enforces flags.alg.is_kem().
     };
     assert(code <= 2);
@@ -696,12 +792,35 @@ fn audit_fips202() AuditCheck {
     };
 }
 
+fn check_mlkem1024_kat(
+    pk: *const [pq.MlKem1024.public_key_length]u8,
+    ct: *const [pq.MlKem1024.ciphertext_length]u8,
+    ss: *const [pq.MlKem1024.shared_secret_length]u8,
+) bool {
+    const exp_pk = comptime_hex(
+        32,
+        "61349e5c131a7e116a0463861d7d18663c5627c38c7147ddaadfd48acd7a4535",
+    );
+    const exp_ct = comptime_hex(
+        32,
+        "c1579fa02c614f3762b2a799b51e41cebb8f820f34fa736af02c56de2460ce3c",
+    );
+    const exp_ss = comptime_hex(
+        32,
+        "e75ff3cec34bd4fba259418d9e553301a24ebac06798881427160d4fa89b76e6",
+    );
+    assert(pk.len == 1568 and ct.len == 1568);
+    assert(ss.len == 32);
+    return std.mem.eql(u8, &pq.Sha3_256.hash(pk), &exp_pk) and
+        std.mem.eql(u8, &pq.Sha3_256.hash(ct), &exp_ct) and
+        std.mem.eql(u8, &pq.Sha3_256.hash(ss), &exp_ss);
+}
+
 fn audit_fips203_mlkem1024() AuditCheck {
-    var prng = Prng.init(0x2030_1024);
     var seed: [pq.MlKem1024.seed_length]u8 = undefined;
     var eseed: [pq.MlKem1024.encaps_seed_length]u8 = undefined;
-    prng.fill(&seed);
-    prng.fill(&eseed);
+    for (0..seed.len) |i| seed[i] = @intCast(i);
+    for (0..eseed.len) |i| eseed[i] = @intCast(i + seed.len);
 
     const kp = pq.MlKem1024.keygen_deterministic(&seed);
     const enc = pq.MlKem1024.encaps_deterministic(&kp.public_key, &eseed) catch
@@ -711,6 +830,7 @@ fn audit_fips203_mlkem1024() AuditCheck {
     if (!std.mem.eql(u8, &enc.shared_secret, &dec)) {
         return .{ .name = "FIPS 203 ML-KEM-1024", .passed = false, .detail = "ss mismatch" };
     }
+    const kat_ok = check_mlkem1024_kat(&kp.public_key, &enc.ciphertext, &enc.shared_secret);
 
     // Implicit rejection check: flipped ciphertext must yield SHAKE256(z || ct) != ss.
     var bad_ct = enc.ciphertext;
@@ -735,15 +855,16 @@ fn audit_fips203_mlkem1024() AuditCheck {
     else |_|
         true;
 
-    const ok = rej_ok and pk_rejected and enc_rejected;
+    const ok = kat_ok and rej_ok and pk_rejected and enc_rejected;
     assert(kp.public_key.len == 1568 and enc.ciphertext.len == 1568);
+    assert(seed.len == 64 and eseed.len == 32);
     return .{
         .name = "FIPS 203 ML-KEM-1024",
         .passed = ok,
         .detail = if (ok)
-            "round-trip + implicit rejection + §7.2 ek check"
+            "pinned SHA3-256 KAT + round-trip + implicit rejection + §7.2 ek check"
         else
-            "rejection check failed",
+            "KAT or rejection check failed",
     };
 }
 
@@ -822,19 +943,44 @@ fn check_mldsa_scheme(comptime Dsa: type, seed_val: u64) bool {
     return true;
 }
 
+fn check_mldsa87_kat() bool {
+    const exp_pk = comptime_hex(
+        32,
+        "e6cf50a9c2fa5234f59949ff61f8161db4d629532127f4aefa8bb10811ecfb1e",
+    );
+    const exp_sig = comptime_hex(
+        32,
+        "3654b9b061d7719a4ddfae1781d4a48d2d5bb4a2ea0f22d2c7a72cba9c4374cc",
+    );
+    var seed: [pq.MlDsa87.seed_length]u8 = undefined;
+    for (0..seed.len) |i| seed[i] = @intCast(i);
+    const msg = "needlefish CNSA 2.0 readiness audit";
+    const ctx = "base-pq-audit-v1";
+
+    const kp = pq.MlDsa87.keygen_deterministic(&seed);
+    const sig = pq.MlDsa87.sign_with_context(&kp.secret_key, msg, ctx, null) catch return false;
+    assert(kp.public_key.len == 2592 and sig.len == 4627);
+    assert(seed.len == 32);
+    return pq.MlDsa87.verify_with_context(&kp.public_key, msg, &sig, ctx) and
+        std.mem.eql(u8, &pq.Sha3_256.hash(&kp.public_key), &exp_pk) and
+        std.mem.eql(u8, &pq.Sha3_256.hash(&sig), &exp_sig);
+}
+
 fn audit_fips204_mldsa() AuditCheck {
     const ok_44 = check_mldsa_scheme(pq.MlDsa44, 0x2040_0044);
     const ok_65 = check_mldsa_scheme(pq.MlDsa65, 0x2040_0065);
     const ok_87 = check_mldsa_scheme(pq.MlDsa87, 0x2040_0087);
-    const ok = ok_44 and ok_65 and ok_87;
+    const kat_87 = check_mldsa87_kat();
+    const ok = ok_44 and ok_65 and ok_87 and kat_87;
     assert(pq.MlDsa87.public_key_length == 2592 and pq.MlDsa87.signature_length == 4627);
+    assert(pq.MlDsa44.public_key_length == 1312);
     return .{
         .name = "FIPS 204 ML-DSA-44/65/87",
         .passed = ok,
         .detail = if (ok)
-            "sign/verify + ctx binding + 1-bit forgery reject"
+            "pinned ML-DSA-87 SHA3-256 KAT + sign/verify + ctx binding + forgery reject"
         else
-            "ML-DSA check failed",
+            "ML-DSA KAT or check failed",
     };
 }
 
@@ -1131,6 +1277,226 @@ fn audit_libp2p_noise_pq(allocator: std.mem.Allocator) AuditCheck {
     };
 }
 
+fn audit_cnsa2_lms() AuditCheck {
+    const name = "CNSA 2.0 LMS SHA-256/192 (SP 800-208)";
+    const Scheme = pq.LmsCnsa2Small;
+    var prng = Prng.init(0x0800_0208);
+    var id: Scheme.Id = undefined;
+    var seed: [Scheme.m]u8 = undefined;
+    var random_c: [Scheme.m]u8 = undefined;
+    prng.fill(&id);
+    prng.fill(&seed);
+    prng.fill(&random_c);
+
+    var state: Scheme.State = undefined;
+    var pk: Scheme.PublicKey = undefined;
+    Scheme.keygen_into(&state, &pk, &id, &seed);
+    defer state.zeroize();
+
+    const msg = "needlefish CNSA 2.0 LMS readiness audit";
+    const leaf0 = Scheme.reserve_leaf(&state) catch
+        return .{ .name = name, .passed = false, .detail = "reserve_leaf failed" };
+    const sig0 = Scheme.sign_with_reserved_leaf(&state, leaf0, msg, &random_c) catch
+        return .{ .name = name, .passed = false, .detail = "sign failed" };
+    if (!Scheme.verify(&pk, msg, &sig0)) {
+        return .{ .name = name, .passed = false, .detail = "verify failed" };
+    }
+
+    var bad_sig = sig0;
+    bad_sig[bad_sig.len / 2] ^= 0x01;
+    if (Scheme.verify(&pk, msg, &bad_sig)) {
+        return .{ .name = name, .passed = false, .detail = "tampered sig accepted" };
+    }
+
+    const dup_rejected = if (Scheme.sign_with_reserved_leaf(&state, leaf0, msg, &random_c)) |_|
+        false
+    else |err|
+        err == error.LeafAlreadyUsed;
+    const unreserved_rejected = if (Scheme.sign_with_reserved_leaf(&state, 1, msg, &random_c)) |_|
+        false
+    else |err|
+        err == error.LeafNotReserved;
+
+    const encoded = Scheme.encode_state(&state);
+    const rollback_rejected = if (Scheme.decode_state_with_floor(&encoded, 2)) |*s| blk: {
+        var copy = s.*;
+        copy.zeroize();
+        break :blk false;
+    } else |err| err == error.StateRollback;
+
+    while (Scheme.remaining_signatures(&state) > 0) {
+        _ = Scheme.reserve_leaf(&state) catch
+            return .{ .name = name, .passed = false, .detail = "drain failed" };
+    }
+    const exhausted_rejected = if (Scheme.reserve_leaf(&state)) |_|
+        false
+    else |err|
+        err == error.KeyExhausted;
+
+    const ok = dup_rejected and unreserved_rejected and rollback_rejected and exhausted_rejected;
+    assert(Scheme.public_key_length == 48 and Scheme.max_signatures == 32);
+    assert(Scheme.remaining_signatures(&state) == 0);
+    return .{
+        .name = name,
+        .passed = ok,
+        .detail = if (ok)
+            "keygen/sign/verify + LeafAlreadyUsed + StateRollback + KeyExhausted"
+        else
+            "LMS stateful guard check failed",
+    };
+}
+
+fn build_audit_gossip_payload(
+    config: *const rollup_config.RollupConfig,
+    tx_storage: *[512]u8,
+    number: u64,
+    now_seconds: u64,
+    beacon_root: primitives.B256,
+) !ssz.ExecutionPayload {
+    const deposit: common_consensus.Envelope = .{ .deposit = .{
+        .source_hash = .{ .bytes = @splat(@truncate(number)) },
+        .from = .zero,
+        .to = .create,
+        .mint = 0,
+        .value = 0,
+        .gas_limit = 1_000_000,
+        .is_system_transaction = false,
+        .input = "needlefish-pq-gossip-audit",
+    } };
+    const encoded = deposit.encode_to(tx_storage[256..]);
+    var payload: ssz.ExecutionPayload = .{
+        .version = .v3,
+        .block_number = number,
+        .timestamp = now_seconds,
+        .gas_limit = 30_000_000,
+        .base_fee_per_gas = 1,
+        .extra_data = "base-pq",
+        .transactions = ssz.Transactions.encode(tx_storage[0..256], &.{encoded}),
+    };
+    payload.block_hash = try validity.block_hash(config, &payload, beacon_root);
+    assert(payload.version == .v3);
+    assert(payload.block_number == number);
+    return payload;
+}
+
+fn sign_and_decode_audit_block(
+    config: *const rollup_config.RollupConfig,
+    secp_secret: [32]u8,
+    pq_secret: *const pq.MlDsa87.SecretKey,
+    number: u64,
+    now_seconds: u64,
+    beacon_root: primitives.B256,
+    scratch: []u8,
+    out_buf: []u8,
+    decoded_buf: []u8,
+) !pq_block.Envelope {
+    assert(scratch.len >= 8192 and decoded_buf.len >= 8192);
+    var compressor: snappy.Compressor = .{};
+    var tx_storage: [512]u8 = undefined;
+    const payload = try build_audit_gossip_payload(
+        config,
+        &tx_storage,
+        number,
+        now_seconds,
+        beacon_root,
+    );
+    const wire = try pq_block.encode_signed(
+        config.l2_chain_id,
+        secp_secret,
+        pq_secret,
+        beacon_root,
+        payload,
+        scratch,
+        &compressor,
+        out_buf,
+    );
+    assert(wire.len > 0);
+    return pq_block.decode(.v3, wire, decoded_buf);
+}
+
+fn check_pq_gossip(allocator: std.mem.Allocator) !bool {
+    const chain_id: u64 = 8453;
+    const now_seconds: u64 = 2_000_000;
+    const beacon_root: primitives.B256 = .{ .bytes = @splat(0xbb) };
+    var config: rollup_config.RollupConfig = .{ .l2_chain_id = chain_id };
+    config.upgrades.set(.ecotone, 0);
+
+    var secp_secret: [32]u8 = @splat(0);
+    secp_secret[31] = 7;
+    const secp_signer: primitives.Address = .{ .bytes = try crypto_secp256k1.address(secp_secret) };
+
+    const pq_seed: [pq.MlDsa87.seed_length]u8 = @splat(0x42);
+    const attacker_seed: [pq.MlDsa87.seed_length]u8 = @splat(0x99);
+    const pq_kp = pq.MlDsa87.keygen_deterministic(&pq_seed);
+    const attacker_kp = pq.MlDsa87.keygen_deterministic(&attacker_seed);
+
+    const validator = try allocator.create(validity.Validator);
+    defer allocator.destroy(validator);
+    validator.* = .{
+        .config = &config,
+        .unsafe_block_signer = secp_signer,
+        .unsafe_block_pq_signer = pq_kp.public_key,
+    };
+
+    const scratch = try allocator.alloc(u8, 8192);
+    defer allocator.free(scratch);
+    const out_buf = try allocator.alloc(u8, snappy.max_compressed_length(8192));
+    defer allocator.free(out_buf);
+    const decoded_buf = try allocator.alloc(u8, 8192);
+    defer allocator.free(decoded_buf);
+
+    const valid_env = try sign_and_decode_audit_block(
+        &config,
+        secp_secret,
+        &pq_kp.secret_key,
+        10,
+        now_seconds,
+        beacon_root,
+        scratch,
+        out_buf,
+        decoded_buf,
+    );
+    try validator.validate_pq(&valid_env, now_seconds);
+
+    // Forged block: real classical secp256k1 key + attacker's invalid ML-DSA-87 signature.
+    const forged_env = try sign_and_decode_audit_block(
+        &config,
+        secp_secret,
+        &attacker_kp.secret_key,
+        11,
+        now_seconds,
+        beacon_root,
+        scratch,
+        out_buf,
+        decoded_buf,
+    );
+    const recovered = gossip_block.recover_signer(&forged_env.base, chain_id) orelse return false;
+    if (!recovered.eql(secp_signer)) return false;
+
+    const forged_rejected = if (validator.validate_pq(&forged_env, now_seconds)) |_|
+        false
+    else |err|
+        err == error.PqSignature;
+    assert(pq_block.pq_signature_length == pq.MlDsa87.signature_length);
+    assert(pq_block.hybrid_signature_length == 4692);
+    return forged_rejected;
+}
+
+fn audit_pq_gossip(allocator: std.mem.Allocator) AuditCheck {
+    const name = "PQ Unsafe-Block Gossip (secp256k1 + ML-DSA-87)";
+    const ok = check_pq_gossip(allocator) catch false;
+    assert(pq_block.signing_message_length == 40);
+    assert(std.mem.eql(u8, pq_block.topic_suffix, "/pq"));
+    return .{
+        .name = name,
+        .passed = ok,
+        .detail = if (ok)
+            "hybrid sign/verify + classical-key PQ-forgery reject"
+        else
+            "PQ gossip check failed",
+    };
+}
+
 pub fn run_audit(allocator: std.mem.Allocator, out: *Io.Writer) !u8 {
     const checks = [_]AuditCheck{
         audit_fips202(),
@@ -1139,8 +1505,10 @@ pub fn run_audit(allocator: std.mem.Allocator, out: *Io.Writer) !u8 {
         audit_fips204_mldsa(),
         audit_eip8355_evm(allocator),
         audit_libp2p_noise_pq(allocator),
+        audit_cnsa2_lms(),
+        audit_pq_gossip(allocator),
     };
-    assert(checks.len == 6);
+    assert(checks.len == 8);
 
     try out.writeAll("CNSA 2.0 & Post-Quantum Readiness Audit\n");
     const rule = "----------------------------------------------------------------------\n";
@@ -1158,11 +1526,14 @@ pub fn run_audit(allocator: std.mem.Allocator, out: *Io.Writer) !u8 {
     }
     try out.writeAll(rule);
     const all_passed = passed_count == checks.len;
-    try out.print("Summary: {d}/{d} checks passed ({s})\n", .{
+    try out.print("Summary: {d}/{d} crypto self-tests passed ({s})\n", .{
         passed_count,
         checks.len,
-        if (all_passed) "CNSA 2.0 READY" else "FAILED",
+        if (all_passed) "CNSA 2.0 CRYPTO READY" else "FAILED",
     });
+    try out.writeAll(
+        "Runtime: enable --p2p.pq.mode=require and PQ gossip in node config\n",
+    );
     assert(passed_count <= checks.len);
     return if (all_passed) 0 else 1;
 }
@@ -1181,6 +1552,7 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
         return 2;
     };
     var buffer: [16 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
     var stdout = Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
     const code = try dispatch(init, command, args[1..], out);
@@ -1215,7 +1587,7 @@ fn dispatch(
         },
         .decaps => blk: {
             const flags = parse_decaps_flags(args) catch |err| break :blk flag_exit(err);
-            break :blk try run_decaps(flags, out);
+            break :blk try run_decaps(init.io, flags, out);
         },
         .audit => blk: {
             if (args.len > 0 and is_help(args[0])) {
@@ -1268,10 +1640,14 @@ test "pq: algorithm parsing and CNSA 2.0 classification" {
     try testing.expect(Algorithm.parse("rsa-2048") == null);
 
     try testing.expect(Algorithm.ml_kem_1024.is_cnsa_2_0());
-    try testing.expect(Algorithm.x25519_ml_kem_1024.is_cnsa_2_0());
+    try testing.expect(!Algorithm.x25519_ml_kem_1024.is_cnsa_2_0());
+    try testing.expect(Algorithm.x25519_ml_kem_1024.is_hybrid_cnsa_2_0());
     try testing.expect(Algorithm.ml_dsa_87.is_cnsa_2_0());
+    try testing.expect(!Algorithm.ml_kem_1024.is_hybrid_cnsa_2_0());
+    try testing.expect(!Algorithm.ml_dsa_87.is_hybrid_cnsa_2_0());
     try testing.expect(!Algorithm.ml_kem_768.is_cnsa_2_0());
     try testing.expect(!Algorithm.xwing.is_cnsa_2_0());
+    try testing.expect(!Algorithm.xwing.is_hybrid_cnsa_2_0());
     try testing.expect(!Algorithm.ml_dsa_65.is_cnsa_2_0());
     try testing.expect(!Algorithm.ml_dsa_44.is_cnsa_2_0());
 }
@@ -1303,6 +1679,28 @@ test "pq: flag parsing accepts valid forms and rejects bad inputs" {
     try testing.expectError(
         error.MissingRequired,
         parse_decaps_flags(&.{ "--alg", "xwing", "--sk", "aa" }),
+    );
+    const kg_file = try parse_keygen_flags(&.{ "--alg", "ml-kem-1024", "--seed-file", "seed.hex" });
+    try testing.expectEqualStrings("seed.hex", kg_file.seed_file.?);
+    try testing.expectError(
+        error.ConflictingSecret,
+        parse_keygen_flags(&.{ "--seed", seed_aa, "--seed-file", "seed.hex" }),
+    );
+    const sg_file = try parse_sign_flags(&.{ "--sk-file", "sk.hex", "--msg", "hi" });
+    try testing.expectEqualStrings("sk.hex", sg_file.sk_file.?);
+    try testing.expectError(
+        error.ConflictingSecret,
+        parse_sign_flags(&.{ "--sk", "aa", "--sk-file", "sk.hex", "--msg", "hi" }),
+    );
+    try testing.expectError(
+        error.ConflictingSecret,
+        parse_encaps_flags(&.{ "--pk", "aa", "--seed", seed_aa, "--seed-file", "s.hex" }),
+    );
+    const dec_file = try parse_decaps_flags(&.{ "--sk-file", "sk.hex", "--ct", "bb" });
+    try testing.expectEqualStrings("sk.hex", dec_file.sk_file.?);
+    try testing.expectError(
+        error.ConflictingSecret,
+        parse_decaps_flags(&.{ "--sk", "aa", "--sk-file", "sk.hex", "--ct", "bb" }),
     );
 }
 
@@ -1393,19 +1791,130 @@ test "pq: keygen -> encaps -> decaps round-trip across KEMs" {
         var dec_w: Io.Writer = .fixed(&dec_buf);
         try testing.expectEqual(
             @as(u8, 0),
-            try run_decaps(.{ .alg = alg, .sk_hex = sk_hex, .ct_hex = ct_hex }, &dec_w),
+            try run_decaps(io, .{ .alg = alg, .sk_hex = sk_hex, .ct_hex = ct_hex }, &dec_w),
         );
         const ss_dec = extract_kv(dec_w.buffered(), "shared_secret").?;
         try testing.expectEqualStrings(ss_enc, ss_dec);
     }
 }
 
-test "pq: live CNSA 2.0 readiness audit passes all 6 subsystem checks" {
+test "pq: --seed-file and --sk-file round-trip for ML-DSA-87 and ML-KEM-1024" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = dir_buf[0..dir_len];
+
+    const seed_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    const kem_seed_hex = seed_hex ++
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    try tmp.dir.writeFile(io, .{ .sub_path = "dsa_seed.hex", .data = "0x" ++ seed_hex ++ "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kem_seed.hex", .data = kem_seed_hex ++ "  \r\n" });
+
+    const dsa_seed_path = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}/dsa_seed.hex",
+        .{dir_path},
+    );
+    defer testing.allocator.free(dsa_seed_path);
+    const kem_seed_path = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}/kem_seed.hex",
+        .{dir_path},
+    );
+    defer testing.allocator.free(kem_seed_path);
+
+    const kg_buf = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(kg_buf);
+    var kg_w: Io.Writer = .fixed(kg_buf);
+    try testing.expectEqual(
+        @as(u8, 0),
+        try run_keygen(io, .{ .alg = .ml_dsa_87, .seed_file = dsa_seed_path }, &kg_w),
+    );
+    const pk_dsa = extract_kv(kg_w.buffered(), "public_key").?;
+    const sk_dsa = extract_kv(kg_w.buffered(), "secret_key").?;
+
+    // Write ML-DSA secret key to file with trailing newline and sign via --sk-file.
+    const sk_dsa_with_nl = try std.fmt.allocPrint(testing.allocator, "{s}\n", .{sk_dsa});
+    defer testing.allocator.free(sk_dsa_with_nl);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dsa_sk.hex", .data = sk_dsa_with_nl });
+    const dsa_sk_path = try std.fmt.allocPrint(testing.allocator, "{s}/dsa_sk.hex", .{dir_path});
+    defer testing.allocator.free(dsa_sk_path);
+
+    const sig_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(sig_buf);
+    var sig_w: Io.Writer = .fixed(sig_buf);
+    try testing.expectEqual(@as(u8, 0), try run_sign(testing.allocator, io, .{
+        .alg = .ml_dsa_87,
+        .sk_file = dsa_sk_path,
+        .msg = "secret-file-test",
+        .deterministic = true,
+    }, &sig_w));
+    const sig_hex = std.mem.trimEnd(u8, sig_w.buffered(), "\n");
+
+    var ver_buf: [64]u8 = undefined;
+    var ver_w: Io.Writer = .fixed(&ver_buf);
+    try testing.expectEqual(@as(u8, 0), try run_verify(testing.allocator, .{
+        .alg = .ml_dsa_87,
+        .pk_hex = pk_dsa,
+        .sig_hex = sig_hex,
+        .msg = "secret-file-test",
+    }, &ver_w));
+    try testing.expectEqualStrings("valid\n", ver_w.buffered());
+
+    // ML-KEM-1024 keygen (--seed-file) -> encaps (--seed-file) -> decaps (--sk-file).
+    var kem_kg_w: Io.Writer = .fixed(kg_buf);
+    try testing.expectEqual(
+        @as(u8, 0),
+        try run_keygen(io, .{ .alg = .ml_kem_1024, .seed_file = kem_seed_path }, &kem_kg_w),
+    );
+    const pk_kem = extract_kv(kem_kg_w.buffered(), "public_key").?;
+    const sk_kem = extract_kv(kem_kg_w.buffered(), "secret_key").?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "kem_sk.hex", .data = sk_kem });
+    const kem_sk_path = try std.fmt.allocPrint(testing.allocator, "{s}/kem_sk.hex", .{dir_path});
+    defer testing.allocator.free(kem_sk_path);
+
+    var enc_w: Io.Writer = .fixed(sig_buf);
+    try testing.expectEqual(@as(u8, 0), try run_encaps(io, .{
+        .alg = .ml_kem_1024,
+        .pk_hex = pk_kem,
+        .seed_file = dsa_seed_path,
+    }, &enc_w));
+    const ct_hex = extract_kv(enc_w.buffered(), "ciphertext").?;
+    const ss_enc = extract_kv(enc_w.buffered(), "shared_secret").?;
+
+    var dec_buf: [256]u8 = undefined;
+    var dec_w: Io.Writer = .fixed(&dec_buf);
+    try testing.expectEqual(@as(u8, 0), try run_decaps(io, .{
+        .alg = .ml_kem_1024,
+        .sk_file = kem_sk_path,
+        .ct_hex = ct_hex,
+    }, &dec_w));
+    try testing.expectEqualStrings(ss_enc, extract_kv(dec_w.buffered(), "shared_secret").?);
+
+    // Missing secret file returns exit code 2 cleanly.
+    const missing_path = try std.fmt.allocPrint(testing.allocator, "{s}/missing.hex", .{dir_path});
+    defer testing.allocator.free(missing_path);
+    var err_w: Io.Writer = .fixed(&dec_buf);
+    try testing.expectEqual(
+        @as(u8, 2),
+        try run_decaps(
+            io,
+            .{ .alg = .ml_kem_1024, .sk_file = missing_path, .ct_hex = ct_hex },
+            &err_w,
+        ),
+    );
+}
+
+test "pq: live CNSA 2.0 readiness audit passes all 8 subsystem checks" {
     var buf: [4096]u8 = undefined;
     var writer: Io.Writer = .fixed(&buf);
     const code = try run_audit(testing.allocator, &writer);
     try testing.expectEqual(@as(u8, 0), code);
     const report = writer.buffered();
-    try testing.expect(std.mem.indexOf(u8, report, "6/6 checks passed (CNSA 2.0 READY)") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "8/8 crypto self-tests passed") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "--p2p.pq.mode=require") != null);
     try testing.expect(std.mem.indexOf(u8, report, "[FAIL]") == null);
 }

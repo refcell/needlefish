@@ -6,10 +6,12 @@
 //! hardware-accelerated `sha256.zig` and constant-time `ct.zig` with zero heap
 //! allocation and iterative Merkle tree construction (no recursion).
 //!
-//! Stateful safety: leaf indices are strictly monotonic and must be reserved via
-//! `reserve_leaf` (and persisted with `encode_state`) before signing. Encoded
-//! states carry a 32-byte SHA-256 integrity MAC; corrupted state files fail closed
-//! with `error.CorruptState`.
+//! Stateful safety: leaf indices are strictly monotonic, must be reserved via
+//! `reserve_leaf` (and persisted with `encode_state`) before signing, and are
+//! tracked in a fixed `used_leaves` bitmap so each leaf signs at most once.
+//! Encoded states carry a 32-byte SHA-256 integrity checksum (for corruption
+//! detection, not rollback protection); enforce rollback resistance by passing
+//! the last persisted monotonic leaf index to `decode_state_with_floor`.
 //!
 //! `std.crypto.hash.sha2.Sha256` is used strictly inside `test` blocks for an
 //! independent textbook reference oracle.
@@ -22,9 +24,12 @@ const ct = @import("../ct.zig");
 pub const Error = error{
     KeyExhausted,
     CorruptState,
+    StateRollback,
     InvalidPublicKey,
     InvalidSignature,
     InvalidLeafIndex,
+    LeafNotReserved,
+    LeafAlreadyUsed,
 };
 
 /// RFC 8554 LMS key identifier length in bytes (`I`).
@@ -61,14 +66,14 @@ pub const Params = struct {
 
 const sha256_iv: [8]u32 = sha256.Hasher.init().state;
 const state_magic: [4]u8 = .{ 'N', 'L', 'M', 'S' };
-const state_mac_domain = "needlefish-lms-state-mac-v1";
-const state_mac_length: usize = 32;
+const state_checksum_domain = "needlefish-lms-state-checksum-v2";
+const state_checksum_length: usize = 32;
 
 comptime {
     assert(id_length == 16);
     assert(sha256.block_length == 64);
     assert(sha256.digest_length == 32);
-    assert(state_mac_length == sha256.digest_length);
+    assert(state_checksum_length == sha256.digest_length);
 }
 
 fn ct_equal_bytes(a: []const u8, b: []const u8) bool {
@@ -262,21 +267,26 @@ pub fn Lms(comptime params: Params) type {
         pub const lmots_signature_length: usize = 4 + m + p * m;
         pub const signature_length: usize = 4 + lmots_signature_length + 4 + h * m;
 
-        const state_payload_length: usize = 4 + 4 + 4 + id_length + m + 4 + m;
-        pub const state_length: usize = state_payload_length + state_mac_length;
+        pub const used_leaves_words: usize = (max_signatures + 63) / 64;
+        pub const used_leaves_bytes: usize = used_leaves_words * 8;
+        const used_leaves_offset: usize = 32 + 2 * m;
+        const state_payload_length: usize = used_leaves_offset + used_leaves_bytes;
+        pub const state_encoded_length: usize = state_payload_length + state_checksum_length;
+        pub const state_length: usize = state_encoded_length;
 
         pub const Id = [id_length]u8;
         pub const Hash = [m]u8;
         pub const PublicKey = [public_key_length]u8;
         pub const LmotsSignature = [lmots_signature_length]u8;
         pub const Signature = [signature_length]u8;
-        pub const EncodedState = [state_length]u8;
+        pub const EncodedState = [state_encoded_length]u8;
 
         comptime {
             assert(public_key_length == 24 + m);
             assert(signature_length == 8 + lmots_signature_length + h * m);
             assert(tree_node_count == @as(usize, max_signatures) * 2);
-            assert(state_length == 64 + 2 * m);
+            assert(used_leaves_words >= 1 and used_leaves_words <= 16);
+            assert(state_encoded_length == 64 + 2 * m + used_leaves_bytes);
         }
 
         /// Stateful LMS signing key with precomputed Merkle tree for O(h) auth paths.
@@ -285,6 +295,7 @@ pub fn Lms(comptime params: Params) type {
             I: Id,
             seed: [m]u8,
             next_leaf: u32,
+            used_leaves: [used_leaves_words]u64 = @splat(0),
             root: Hash,
             tree: [tree_node_count]Hash,
 
@@ -303,18 +314,46 @@ pub fn Lms(comptime params: Params) type {
             state: State,
         };
 
+        /// Initializes `state_out` and `pk_out` in place from `(id, seed)` without
+        /// copying secret seed material across stack return frames.
+        pub fn keygen_into(
+            state_out: *State,
+            pk_out: *PublicKey,
+            id: *const Id,
+            seed: *const [m]u8,
+        ) void {
+            state_out.I = id.*;
+            state_out.seed = seed.*;
+            state_out.next_leaf = 0;
+            state_out.used_leaves = @splat(0);
+            build_merkle_tree(id, &state_out.seed, &state_out.tree);
+            state_out.root = state_out.tree[1];
+            pk_out.* = encode_public_key(id, &state_out.root);
+            assert(state_out.next_leaf == 0);
+            assert(ct_equal_bytes(&state_out.root, &state_out.tree[1]));
+        }
+
         /// Generates an LMS keypair deterministically from `(id, seed)`.
         pub fn keygen(id: *const Id, seed: *const [m]u8) KeyPair {
             var kp: KeyPair = undefined;
-            kp.state.I = id.*;
-            kp.state.seed = seed.*;
-            kp.state.next_leaf = 0;
-            build_merkle_tree(id, seed, &kp.state.tree);
-            kp.state.root = kp.state.tree[1];
-            kp.public_key = encode_public_key(id, &kp.state.root);
+            keygen_into(&kp.state, &kp.public_key, id, seed);
             assert(kp.state.next_leaf == 0);
             assert(ct_equal_bytes(&kp.state.root, &kp.state.tree[1]));
             return kp;
+        }
+
+        /// Structurally parses and validates a wire-format RFC 8554 public key.
+        pub fn parse_public_key(bytes: []const u8) Error!PublicKey {
+            if (bytes.len != public_key_length) return error.InvalidPublicKey;
+            const pub_lms_type = std.mem.readInt(u32, bytes[0..4], .big);
+            const pub_lmots_type = std.mem.readInt(u32, bytes[4..8], .big);
+            if (pub_lms_type != params.lms_type or pub_lmots_type != params.lmots_type) {
+                return error.InvalidPublicKey;
+            }
+            const pk: PublicKey = bytes[0..public_key_length].*;
+            assert(std.mem.readInt(u32, pk[0..4], .big) == params.lms_type);
+            assert(std.mem.readInt(u32, pk[4..8], .big) == params.lmots_type);
+            return pk;
         }
 
         /// Encodes the wire-format RFC 8554 public key from `state`.
@@ -344,19 +383,40 @@ pub fn Lms(comptime params: Params) type {
             return leaf_index;
         }
 
+        /// Returns whether `leaf_index` has already been consumed to sign a message.
+        pub fn is_leaf_used(state: *const State, leaf_index: u32) bool {
+            assert(leaf_index < max_signatures);
+            const word: usize = leaf_index >> 6;
+            const bit: u6 = @intCast(leaf_index & 63);
+            assert(word < used_leaves_words);
+            return ((state.used_leaves[word] >> bit) & 1) != 0;
+        }
+
+        fn mark_leaf_used(state: *State, leaf_index: u32) void {
+            assert(leaf_index < max_signatures);
+            const word: usize = leaf_index >> 6;
+            const bit: u6 = @intCast(leaf_index & 63);
+            assert(word < used_leaves_words);
+            state.used_leaves[word] |= @as(u64, 1) << bit;
+            assert(is_leaf_used(state, leaf_index));
+        }
+
         /// Signs `message` using a previously reserved `leaf_index` and randomizer `random_c`.
+        /// Marks `leaf_index` as used before generating the signature so each leaf signs once.
         /// Scrubs all derived secret chain values (`x[i]`) from the stack before returning.
         pub fn sign_with_reserved_leaf(
-            state: *const State,
+            state: *State,
             leaf_index: u32,
             message: []const u8,
             random_c: *const [m]u8,
         ) Error!Signature {
             assert(state.next_leaf <= max_signatures);
-            if (leaf_index >= max_signatures or leaf_index >= state.next_leaf) {
-                return error.InvalidLeafIndex;
-            }
+            if (leaf_index >= max_signatures) return error.InvalidLeafIndex;
+            if (leaf_index >= state.next_leaf) return error.LeafNotReserved;
+            if (is_leaf_used(state, leaf_index)) return error.LeafAlreadyUsed;
             assert(ct_equal_bytes(&state.root, &state.tree[1]));
+
+            mark_leaf_used(state, leaf_index);
 
             var sig: Signature = undefined;
             std.mem.writeInt(u32, sig[0..4], leaf_index, .big);
@@ -373,6 +433,7 @@ pub fn Lms(comptime params: Params) type {
 
             std.mem.writeInt(u32, sig[lmots_end..][0..4], params.lms_type, .big);
             write_auth_path(&state.tree, leaf_index, sig[lmots_end + 4 ..]);
+            assert(is_leaf_used(state, leaf_index));
             return sig;
         }
 
@@ -436,7 +497,8 @@ pub fn Lms(comptime params: Params) type {
             return ct_equal_bytes(&root, expected_root);
         }
 
-        /// Serializes `state` with a 32-byte SHA-256 integrity MAC covering all fields.
+        /// Serializes `state` (including `used_leaves`) with a 32-byte SHA-256
+        /// integrity checksum covering all fields.
         pub fn encode_state(state: *const State) EncodedState {
             assert(state.next_leaf <= max_signatures);
             assert(ct_equal_bytes(&state.root, &state.tree[1]));
@@ -449,19 +511,26 @@ pub fn Lms(comptime params: Params) type {
             out[28..][0..m].* = state.seed;
             std.mem.writeInt(u32, out[28 + m ..][0..4], state.next_leaf, .big);
             out[32 + m ..][0..m].* = state.root;
+            for (state.used_leaves, 0..) |word, idx| {
+                std.mem.writeInt(u64, out[used_leaves_offset + idx * 8 ..][0..8], word, .big);
+            }
 
-            const mac = compute_state_mac(out[0..state_payload_length]);
-            out[state_payload_length..state_length].* = mac;
+            const checksum = compute_state_checksum(out[0..state_payload_length]);
+            out[state_payload_length..state_encoded_length].* = checksum;
             return out;
         }
 
-        /// Deserializes and authenticates an encoded state, rebuilding the Merkle tree
-        /// and verifying both the integrity MAC and the derived root.
-        pub fn decode_state(bytes: []const u8) Error!State {
-            if (bytes.len != state_length) return error.CorruptState;
-
-            const expected_mac = compute_state_mac(bytes[0..state_payload_length]);
-            if (!ct_equal_bytes(&expected_mac, bytes[state_payload_length..state_length])) {
+        /// Deserializes and validates an encoded state, enforcing that `next_leaf`
+        /// has not rolled back below `min_leaf_index`.
+        pub fn decode_state_with_floor(
+            bytes: *const [state_encoded_length]u8,
+            min_leaf_index: u32,
+        ) Error!State {
+            const expected_checksum = compute_state_checksum(bytes[0..state_payload_length]);
+            if (!ct_equal_bytes(
+                &expected_checksum,
+                bytes[state_payload_length..state_encoded_length],
+            )) {
                 return error.CorruptState;
             }
             if (!ct_equal_bytes(bytes[0..4], &state_magic)) return error.CorruptState;
@@ -474,11 +543,17 @@ pub fn Lms(comptime params: Params) type {
 
             const next_leaf = std.mem.readInt(u32, bytes[28 + m ..][0..4], .big);
             if (next_leaf > max_signatures) return error.CorruptState;
+            const used_leaves = try decode_used_leaves(
+                bytes[used_leaves_offset..][0..used_leaves_bytes],
+                next_leaf,
+            );
+            if (next_leaf < min_leaf_index) return error.StateRollback;
 
             var state: State = undefined;
             state.I = bytes[12..28].*;
             state.seed = bytes[28..][0..m].*;
             state.next_leaf = next_leaf;
+            state.used_leaves = used_leaves;
             state.root = bytes[32 + m ..][0..m].*;
 
             build_merkle_tree(&state.I, &state.seed, &state.tree);
@@ -487,8 +562,44 @@ pub fn Lms(comptime params: Params) type {
                 return error.CorruptState;
             }
             assert(state.next_leaf <= max_signatures);
+            assert(state.next_leaf >= min_leaf_index);
             assert(ct_equal_bytes(&state.root, &state.tree[1]));
             return state;
+        }
+
+        /// Deserializes and validates an encoded state with `min_leaf_index = 0`.
+        pub fn decode_state(bytes: []const u8) Error!State {
+            if (bytes.len != state_encoded_length) return error.CorruptState;
+            assert(bytes.len == state_encoded_length);
+            const state = try decode_state_with_floor(bytes[0..state_encoded_length], 0);
+            assert(state.next_leaf <= max_signatures);
+            return state;
+        }
+
+        fn decode_used_leaves(
+            bytes: *const [used_leaves_bytes]u8,
+            next_leaf: u32,
+        ) Error![used_leaves_words]u64 {
+            assert(next_leaf <= max_signatures);
+            var words: [used_leaves_words]u64 = undefined;
+            for (&words, 0..) |*word, idx| {
+                const value = std.mem.readInt(u64, bytes[idx * 8 ..][0..8], .big);
+                const base_leaf: u32 = @intCast(idx * 64);
+                const valid_bits: u32 = if (next_leaf <= base_leaf)
+                    0
+                else
+                    @min(64, next_leaf - base_leaf);
+                const allowed_mask: u64 = if (valid_bits == 0)
+                    0
+                else if (valid_bits == 64)
+                    std.math.maxInt(u64)
+                else
+                    (@as(u64, 1) << @intCast(valid_bits)) - 1;
+                if ((value & ~allowed_mask) != 0) return error.CorruptState;
+                word.* = value;
+            }
+            assert(words.len == used_leaves_words);
+            return words;
         }
 
         fn encode_public_key(id: *const Id, root: *const Hash) PublicKey {
@@ -502,14 +613,16 @@ pub fn Lms(comptime params: Params) type {
             return pk;
         }
 
-        fn compute_state_mac(payload: *const [state_payload_length]u8) [state_mac_length]u8 {
+        fn compute_state_checksum(
+            payload: *const [state_payload_length]u8,
+        ) [state_checksum_length]u8 {
             assert(payload.len == state_payload_length);
             var hasher = sha256.Hasher.init();
-            hasher.update(state_mac_domain);
+            hasher.update(state_checksum_domain);
             hasher.update(payload);
-            const mac = hasher.final();
-            assert(mac.len == state_mac_length);
-            return mac;
+            const checksum = hasher.final();
+            assert(checksum.len == state_checksum_length);
+            return checksum;
         }
 
         /// Computes the LM-OTS public key `K` for leaf `q` (RFC 8554 Algorithm 1 + Appendix A).
@@ -1122,9 +1235,9 @@ test "pq/lms: state encoding, single-bit corruption rejection, and crash-restart
     var kp = Cnsa2Small.keygen(&id, &seed);
     defer kp.state.zeroize();
 
-    // Unreserved leaf must be rejected.
+    // Unreserved leaf must be rejected with LeafNotReserved; out-of-range with InvalidLeafIndex.
     try testing.expectError(
-        error.InvalidLeafIndex,
+        error.LeafNotReserved,
         Cnsa2Small.sign_with_reserved_leaf(&kp.state, 0, "msg", &random_c),
     );
     try testing.expectError(
@@ -1315,4 +1428,91 @@ test "pq/lms: fuzz verify_slice, mutated signatures, and decode_state" {
         .input_size_max = 1600,
         .iterations = 256,
     });
+}
+
+test "pq/lms: duplicate leaf signing, unreserved leaf, rollback floor, and keygen_into" {
+    const id: Cnsa2Small.Id = @splat(0x21);
+    const seed: [Cnsa2Small.m]u8 = @splat(0x43);
+    const random_c: [Cnsa2Small.m]u8 = @splat(0x65);
+
+    var state: Cnsa2Small.State = undefined;
+    var pk: Cnsa2Small.PublicKey = undefined;
+    Cnsa2Small.keygen_into(&state, &pk, &id, &seed);
+    defer state.zeroize();
+
+    var kp_ref = Cnsa2Small.keygen(&id, &seed);
+    defer kp_ref.state.zeroize();
+    try testing.expectEqualSlices(u8, &kp_ref.public_key, &pk);
+
+    // Unreserved leaf index (>= next_leaf) must fail with LeafNotReserved.
+    try testing.expectError(
+        error.LeafNotReserved,
+        Cnsa2Small.sign_with_reserved_leaf(&state, 0, "m0", &random_c),
+    );
+
+    const leaf0 = try Cnsa2Small.reserve_leaf(&state);
+    try testing.expectEqual(@as(u32, 0), leaf0);
+    try testing.expectError(
+        error.LeafNotReserved,
+        Cnsa2Small.sign_with_reserved_leaf(&state, 1, "m1", &random_c),
+    );
+
+    const sig0 = try Cnsa2Small.sign_with_reserved_leaf(&state, leaf0, "m0", &random_c);
+    try testing.expect(Cnsa2Small.verify(&pk, "m0", &sig0));
+    try testing.expect(Cnsa2Small.is_leaf_used(&state, leaf0));
+
+    // Re-signing with the same leaf_index must fail with LeafAlreadyUsed.
+    try testing.expectError(
+        error.LeafAlreadyUsed,
+        Cnsa2Small.sign_with_reserved_leaf(&state, leaf0, "m0-replay", &random_c),
+    );
+
+    // Persisted used_leaves bitmap survives encode/decode and still blocks leaf0 reuse.
+    const encoded = Cnsa2Small.encode_state(&state);
+    var reloaded = try Cnsa2Small.decode_state_with_floor(&encoded, 1);
+    defer reloaded.zeroize();
+    try testing.expect(Cnsa2Small.is_leaf_used(&reloaded, leaf0));
+    try testing.expectError(
+        error.LeafAlreadyUsed,
+        Cnsa2Small.sign_with_reserved_leaf(&reloaded, leaf0, "m0-after-reload", &random_c),
+    );
+
+    // decode_state_with_floor accepts floor <= next_leaf and rejects floor > next_leaf.
+    var floor_zero = try Cnsa2Small.decode_state_with_floor(&encoded, 0);
+    defer floor_zero.zeroize();
+    try testing.expectEqual(@as(u32, 1), floor_zero.next_leaf);
+    try testing.expectError(
+        error.StateRollback,
+        Cnsa2Small.decode_state_with_floor(&encoded, 2),
+    );
+}
+
+test "pq/lms: RFC 8554 Appendix F Test Case 1 public key structural parsing" {
+    const hex = @import("../../primitives/hex.zig");
+    const rfc8554_tc1_pk_hex =
+        "00000005" ++
+        "00000004" ++
+        "61a5d57d37f5e46bfb7520806b07a1b8" ++
+        "50650e3b31fe4a773ea29a07f09cf2ea30e579f0df58ef8e298da0434cb2b878";
+    const pk_bytes = try hex.decode_array(LmsSha256M32H5W8.public_key_length, rfc8554_tc1_pk_hex);
+
+    const parsed = try LmsSha256M32H5W8.parse_public_key(&pk_bytes);
+    try testing.expectEqualSlices(u8, &pk_bytes, &parsed);
+    try testing.expectEqual(lms_sha256_m32_h5, std.mem.readInt(u32, parsed[0..4], .big));
+    try testing.expectEqual(lmots_sha256_n32_w8, std.mem.readInt(u32, parsed[4..8], .big));
+
+    // Wrong parameter sets and truncated keys must be rejected.
+    try testing.expectError(error.InvalidPublicKey, LmsSha256M32H5W4.parse_public_key(&pk_bytes));
+    try testing.expectError(error.InvalidPublicKey, Cnsa2Small.parse_public_key(&pk_bytes));
+    try testing.expectError(
+        error.InvalidPublicKey,
+        LmsSha256M32H5W8.parse_public_key(pk_bytes[0 .. pk_bytes.len - 1]),
+    );
+
+    // Full verification path with an invalid signature cleanly returns false.
+    var bad_sig: LmsSha256M32H5W8.Signature = @splat(0);
+    std.mem.writeInt(u32, bad_sig[4..8], lmots_sha256_n32_w8, .big);
+    const lms_off = 4 + LmsSha256M32H5W8.lmots_signature_length;
+    std.mem.writeInt(u32, bad_sig[lms_off..][0..4], lms_sha256_m32_h5, .big);
+    try testing.expect(!LmsSha256M32H5W8.verify(&parsed, "RFC 8554 Test Case 1", &bad_sig));
 }

@@ -38,6 +38,8 @@ fn Fixture(comptime Scheme: type) type {
                     &random_c,
                 ) catch unreachable;
                 assert(Scheme.verify(&keypair.public_key, bench_message, &signature));
+                // Keep fixture state pristine for benchmark-local copies in bench_sign.
+                keypair.state.used_leaves = @splat(0);
                 ready = true;
             }
             assert(ready);
@@ -69,14 +71,15 @@ fn bench_sign(comptime Scheme: type) fn (u32) u64 {
         fn run(iterations: u32) u64 {
             assert(iterations > 0);
             Fixture(Scheme).init();
-            const state = &Fixture(Scheme).keypair.state;
+            var state = Fixture(Scheme).keypair.state;
             var random_c = Fixture(Scheme).random_c;
             var acc: u64 = 0;
             for (0..iterations) |i| {
                 const leaf: u32 = @intCast(i & (Scheme.max_signatures - 1));
+                if (leaf == 0) state.used_leaves = @splat(0);
                 random_c[0] = @truncate(i);
                 const sig = Scheme.sign_with_reserved_leaf(
-                    state,
+                    &state,
                     leaf,
                     bench_message,
                     &random_c,
