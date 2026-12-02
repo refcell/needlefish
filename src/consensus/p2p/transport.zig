@@ -245,17 +245,24 @@ pub fn Transport(comptime IO: type) type {
                 defer std.crypto.secureZero(u8, &pq_seed);
                 pq_keypair = pq_identity.keypair_from_seed(&pq_seed);
             }
+            var sanitized_config = config;
+            sanitized_config.handshake_entropy = null;
+            sanitized_config.pq_identity_seed = null;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&csprng));
+            defer if (pq_keypair) |*kp| std.crypto.secureZero(u8, &kp.secret_key);
             transport.* = .{
                 .allocator = allocator,
                 .io = io,
                 .service = service,
-                .config = config,
+                .config = sanitized_config,
                 .csprng = csprng,
                 .pq_keypair = pq_keypair,
                 .pq_pins = .{},
                 .links = links,
                 .drain_buffer = drain_buffer,
             };
+            assert(transport.config.handshake_entropy == null);
+            assert(transport.config.pq_identity_seed == null);
             for (links) |*link| link.transport = transport;
         }
 
@@ -269,6 +276,7 @@ pub fn Transport(comptime IO: type) type {
             if (transport.pq_keypair) |*kp| {
                 std.crypto.secureZero(u8, &kp.secret_key);
             }
+            std.crypto.secureZero(u8, &transport.config.identity_secret);
             transport.allocator.free(transport.drain_buffer);
             transport.allocator.free(transport.links);
         }
@@ -704,7 +712,7 @@ pub fn Transport(comptime IO: type) type {
             switch (event) {
                 .established => |peer| {
                     const remote_pq = link.connection.remote_pq_public_key_ptr();
-                    switch (transport.pq_pins.check_and_pin(peer, remote_pq)) {
+                    switch (transport.pq_pins.check_and_pin_at(peer, remote_pq, now)) {
                         .ok => {},
                         .key_mismatch => {
                             transport.stats.pq_key_mismatches += 1;

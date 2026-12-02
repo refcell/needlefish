@@ -402,32 +402,64 @@ fn p2p_settings(
             loaded.public
         else
             null;
-    var key_buffer: [256]u8 = undefined;
-    defer std.crypto.secureZero(u8, &key_buffer);
-    const key_file = if (flags.p2p.priv_path) |path|
-        try Io.Dir.cwd().readFile(init.io, path, &key_buffer)
-    else
-        null;
-    var handshake_entropy: [32]u8 = undefined;
-    init.io.random(&handshake_entropy);
-    defer std.crypto.secureZero(u8, &handshake_entropy);
-    var seed_bytes: [8]u8 = undefined;
-    init.io.random(&seed_bytes);
-    defer std.crypto.secureZero(u8, &seed_bytes);
-    const seed = std.mem.readInt(u64, &seed_bytes, .little);
-    var prng = std.Random.DefaultPrng.init(seed);
-    std.debug.assert(handshake_entropy.len == 32);
+    var p2p_opts = flags.p2p;
+    if (p2p_opts.pq_identity_seed == null) {
+        if (p2p_opts.pq_seed_path) |path| {
+            p2p_opts.pq_identity_seed = try read_sequencer_key(init, path);
+        }
+    }
+    var entropy = try load_p2p_entropy(init, &p2p_opts);
+    defer entropy.scrub();
+    std.debug.assert(entropy.handshake_entropy.len == 32);
     std.debug.assert(!flags.p2p_disabled);
     return .{
-        .options = flags.p2p,
-        .node_secret = try p2p.network.node_secret(&flags.p2p, key_file, prng.random()),
+        .options = p2p_opts,
+        .node_secret = entropy.node_secret,
         .unsafe_block_signer = signer,
         .sequencer_key = sequencer_key,
-        .seed = seed,
-        .handshake_entropy = handshake_entropy,
+        .seed = entropy.seed,
+        .handshake_entropy = entropy.handshake_entropy,
+        .disc_entropy = entropy.disc_entropy,
         .unsafe_block_pq_signer = pq_signer,
         .sequencer_pq_secret = if (pq_seq) |loaded| loaded.secret else null,
     };
+}
+
+const P2pEntropy = struct {
+    node_secret: [32]u8,
+    handshake_entropy: [32]u8,
+    disc_entropy: [32]u8,
+    seed: u64,
+
+    fn scrub(self: *P2pEntropy) void {
+        std.crypto.secureZero(u8, &self.node_secret);
+        std.crypto.secureZero(u8, &self.handshake_entropy);
+        std.crypto.secureZero(u8, &self.disc_entropy);
+    }
+};
+
+fn load_p2p_entropy(init: std.process.Init, opts: *const p2p.options.Options) !P2pEntropy {
+    var key_buffer: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buffer);
+    const key_file = if (opts.priv_path) |path|
+        try Io.Dir.cwd().readFile(init.io, path, &key_buffer)
+    else
+        null;
+    var out: P2pEntropy = undefined;
+    init.io.random(&out.handshake_entropy);
+    init.io.random(&out.disc_entropy);
+    var node_key_entropy: [32]u8 = undefined;
+    init.io.random(&node_key_entropy);
+    defer std.crypto.secureZero(u8, &node_key_entropy);
+    var node_key_csprng = std.Random.ChaCha.init(node_key_entropy);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&node_key_csprng));
+    var seed_bytes: [8]u8 = undefined;
+    init.io.random(&seed_bytes);
+    defer std.crypto.secureZero(u8, &seed_bytes);
+    out.seed = std.mem.readInt(u64, &seed_bytes, .little);
+    out.node_secret = try p2p.network.node_secret(opts, key_file, node_key_csprng.random());
+    std.debug.assert(out.handshake_entropy.len == 32 and out.disc_entropy.len == 32);
+    return out;
 }
 
 fn scrub_p2p_config(config: *?consensus.service.node.P2p) void {
@@ -435,6 +467,14 @@ fn scrub_p2p_config(config: *?consensus.service.node.P2p) void {
         if (p2p_cfg.handshake_entropy) |*entropy| {
             std.crypto.secureZero(u8, entropy);
             p2p_cfg.handshake_entropy = null;
+        }
+        if (p2p_cfg.disc_entropy) |*entropy| {
+            std.crypto.secureZero(u8, entropy);
+            p2p_cfg.disc_entropy = null;
+        }
+        if (p2p_cfg.options.pq_identity_seed) |*seed| {
+            std.crypto.secureZero(u8, seed);
+            p2p_cfg.options.pq_identity_seed = null;
         }
         if (p2p_cfg.sequencer_pq_secret) |*secret| {
             std.crypto.secureZero(u8, secret);

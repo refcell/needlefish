@@ -278,12 +278,17 @@ pub const PinCheck = enum {
 ///   2. A peer known to be PQ-capable must not silently downgrade to classical `/noise`.
 pub const PqPinTable = struct {
     pub const capacity: usize = 256;
+    /// TOFU pins expire after 24 hours so restarted peers without a persistent seed are not
+    /// locked out forever; explicit `pin()` entries never expire.
+    pub const tofu_ttl_ns: u64 = 24 * std.time.ns_per_hour;
 
     const Entry = struct {
         used: bool = false,
         explicit: bool = false,
         peer: PeerId = undefined,
         fingerprint: Fingerprint = @splat(0),
+        /// Expiration timestamp for TOFU pins (0 means no expiration; explicit pins stay 0).
+        expires_ns: u64 = 0,
     };
 
     entries: [capacity]Entry = @splat(.{}),
@@ -301,7 +306,7 @@ pub const PqPinTable = struct {
     /// Explicitly pins `peer` to `fingerprint`. Returns false only if all slots are explicit.
     pub fn pin(self: *PqPinTable, peer: PeerId, fingerprint: Fingerprint) bool {
         assert(self.count <= capacity);
-        return self.upsert(peer, fingerprint, true);
+        return self.upsert(peer, fingerprint, true, 0);
     }
 
     /// Explicitly pins `peer` to `public_key`'s SHA3-256 fingerprint.
@@ -316,18 +321,43 @@ pub const PqPinTable = struct {
         peer: PeerId,
         remote_pq_key: ?*const PublicKey,
     ) PinCheck {
+        return self.check_and_pin_at(peer, remote_pq_key, 0);
+    }
+
+    /// Time-aware `check_and_pin`: expired TOFU pins are evicted on reconnect while explicit pins
+    /// remain enforced indefinitely. `now_ns == 0` disables expiration (for deterministic tests).
+    pub fn check_and_pin_at(
+        self: *PqPinTable,
+        peer: PeerId,
+        remote_pq_key: ?*const PublicKey,
+        now_ns: u64,
+    ) PinCheck {
         assert(self.count <= capacity);
+        const next_expiry: u64 = if (now_ns > 0) now_ns +| tofu_ttl_ns else 0;
         if (self.find_index(&peer)) |idx| {
-            const expected = self.entries[idx].fingerprint;
-            const pk = remote_pq_key orelse return .downgrade_blocked;
-            const actual = public_key_fingerprint(pk);
-            if (!std.crypto.timing_safe.eql(Fingerprint, actual, expected)) {
-                return .key_mismatch;
+            const entry = &self.entries[idx];
+            const expired = !entry.explicit and entry.expires_ns != 0 and
+                now_ns >= entry.expires_ns;
+            if (!expired) {
+                const pk = remote_pq_key orelse return .downgrade_blocked;
+                const actual = public_key_fingerprint(pk);
+                if (!std.crypto.timing_safe.eql(Fingerprint, actual, entry.fingerprint)) {
+                    return .key_mismatch;
+                }
+                if (!entry.explicit and next_expiry != 0) entry.expires_ns = next_expiry;
+                return .ok;
+            }
+            if (remote_pq_key) |pk| {
+                entry.fingerprint = public_key_fingerprint(pk);
+                entry.expires_ns = next_expiry;
+            } else {
+                entry.used = false;
+                self.count -= 1;
             }
             return .ok;
         }
         if (remote_pq_key) |pk| {
-            _ = self.upsert(peer, public_key_fingerprint(pk), false);
+            _ = self.upsert(peer, public_key_fingerprint(pk), false, next_expiry);
         }
         return .ok;
     }
@@ -340,11 +370,19 @@ pub const PqPinTable = struct {
         return null;
     }
 
-    fn upsert(self: *PqPinTable, peer: PeerId, fingerprint: Fingerprint, explicit: bool) bool {
+    fn upsert(
+        self: *PqPinTable,
+        peer: PeerId,
+        fingerprint: Fingerprint,
+        explicit: bool,
+        expires_ns: u64,
+    ) bool {
         assert(self.count <= capacity);
+        const pin_expiry: u64 = if (explicit) 0 else expires_ns;
         if (self.find_index(&peer)) |idx| {
             self.entries[idx].fingerprint = fingerprint;
             self.entries[idx].explicit = self.entries[idx].explicit or explicit;
+            self.entries[idx].expires_ns = if (self.entries[idx].explicit) 0 else pin_expiry;
             return true;
         }
         for (&self.entries) |*entry| {
@@ -354,6 +392,7 @@ pub const PqPinTable = struct {
                     .explicit = explicit,
                     .peer = peer,
                     .fingerprint = fingerprint,
+                    .expires_ns = pin_expiry,
                 };
                 self.count += 1;
                 assert(self.count <= capacity);
@@ -370,6 +409,7 @@ pub const PqPinTable = struct {
                     .explicit = explicit,
                     .peer = peer,
                     .fingerprint = fingerprint,
+                    .expires_ns = pin_expiry,
                 };
                 return true;
             }
@@ -377,3 +417,46 @@ pub const PqPinTable = struct {
         return false;
     }
 };
+
+const testing = std.testing;
+
+test "pq_identity: PqPinTable TOFU pins expire after TTL while explicit pins persist" {
+    var table: PqPinTable = .{};
+    const peer_tofu = PeerId{ .bytes = @splat(0x11), .length = 32 };
+    const peer_explicit = PeerId{ .bytes = @splat(0x22), .length = 32 };
+    const seed_a: Seed = @splat(0xaa);
+    const seed_b: Seed = @splat(0xbb);
+    const kp_a = keypair_from_seed(&seed_a);
+    const kp_b = keypair_from_seed(&seed_b);
+
+    const t0: u64 = 1_000_000_000;
+    try testing.expectEqual(PinCheck.ok, table.check_and_pin_at(peer_tofu, &kp_a.public_key, t0));
+    try testing.expectEqual(
+        PinCheck.key_mismatch,
+        table.check_and_pin_at(peer_tofu, &kp_b.public_key, t0 + 1),
+    );
+    try testing.expectEqual(
+        PinCheck.downgrade_blocked,
+        table.check_and_pin_at(peer_tofu, null, t0 + 1),
+    );
+    // After TTL expires, restarted peer with rotated PQ key is accepted and re-pinned.
+    const after_ttl = t0 + PqPinTable.tofu_ttl_ns;
+    try testing.expectEqual(
+        PinCheck.ok,
+        table.check_and_pin_at(peer_tofu, &kp_b.public_key, after_ttl),
+    );
+    try testing.expectEqual(
+        PinCheck.key_mismatch,
+        table.check_and_pin_at(peer_tofu, &kp_a.public_key, after_ttl + 1),
+    );
+    // Explicit pins never expire even far beyond TOFU TTL.
+    try testing.expect(table.pin_public_key(peer_explicit, &kp_a.public_key));
+    try testing.expectEqual(
+        PinCheck.key_mismatch,
+        table.check_and_pin_at(peer_explicit, &kp_b.public_key, after_ttl * 10),
+    );
+    try testing.expectEqual(
+        PinCheck.downgrade_blocked,
+        table.check_and_pin_at(peer_explicit, null, after_ttl * 10),
+    );
+}

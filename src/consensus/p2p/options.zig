@@ -70,6 +70,8 @@ pub const Options = struct {
     pq_mode: PqMode = .off,
     /// Optional 32-byte ML-DSA-87 PQ identity seed (`--p2p.pq.seed.raw=<64-hex-chars>`).
     pq_identity_seed: ?pq_identity.Seed = null,
+    /// File path holding a 32-byte hex ML-DSA-87 PQ identity seed (`--p2p.pq.seed.path=<file>`).
+    pq_seed_path: ?[]const u8 = null,
     /// Post-quantum unsafe-block gossip mode (`--p2p.pq.gossip=off|hybrid|require`).
     pq_gossip: PqGossipMode = .off,
     /// Hex ML-DSA-87 public key file (2592 bytes) for PQ unsafe-block validation
@@ -227,6 +229,9 @@ fn apply(options: *Options, name: []const u8, value: ?[]const u8) Error!void {
     } else if (eql(name, "pq.seed.raw")) {
         options.pq_identity_seed = pq_identity.parse_seed_hex(text) catch
             return error.InvalidValue;
+    } else if (eql(name, "pq.seed.path")) {
+        if (text.len == 0) return error.InvalidValue;
+        options.pq_seed_path = text;
     } else if (eql(name, "pq.gossip")) {
         options.pq_gossip = std.meta.stringToEnum(PqGossipMode, text) orelse
             return error.InvalidValue;

@@ -81,6 +81,8 @@ pub const P2p = struct {
     seed: u64,
     /// Independent 256-bit OS entropy for forward-secret Noise/ML-KEM handshakes.
     handshake_entropy: ?[32]u8 = null,
+    /// Optional 256-bit OS entropy for discv5 and gossip PRNG (independent of handshake_entropy).
+    disc_entropy: ?[32]u8 = null,
     /// Optional ML-DSA-87 public key for post-quantum unsafe-block gossip validation.
     unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
     /// Optional ML-DSA-87 secret key for post-quantum sequencer signing; null on verifiers.
@@ -342,7 +344,7 @@ pub fn Node(comptime IO: type) type {
         logged_mismatch_number: u64 = 0,
         status_logged_ns: u64 = 0,
         network: ?*Network = null,
-        p2p_random: std.Random.DefaultPrng = .init(0),
+        p2p_random: std.Random.ChaCha = std.Random.ChaCha.init(@splat(0)),
         /// Gossip decode scratch and publish encoding storage (p2p only).
         gossip_scratch: []u8 = &.{},
         publish_storage: []u8 = &.{},
@@ -786,7 +788,22 @@ pub fn Node(comptime IO: type) type {
             errdefer allocator.free(node.publish_storage);
             const network = try allocator.create(Network);
             errdefer allocator.destroy(network);
-            node.p2p_random = .init(p2p.seed);
+            var disc_key: [32]u8 = p2p.disc_entropy orelse blk: {
+                var seed_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &seed_le, p2p.seed, .little);
+                var xof = @import("../../common/crypto/pq/shake.zig").Shake256.init();
+                xof.update("needlefish-p2p-disc-prng-v1");
+                xof.update(&seed_le);
+                var derived: [32]u8 = undefined;
+                xof.squeeze(&derived);
+                break :blk derived;
+            };
+            defer std.crypto.secureZero(u8, &disc_key);
+            node.p2p_random = std.Random.ChaCha.init(disc_key);
+            if (p2p.disc_entropy) |*entropy| {
+                std.crypto.secureZero(u8, entropy);
+                p2p.disc_entropy = null;
+            }
             try network.init_pq(
                 allocator,
                 node.io,
@@ -826,6 +843,14 @@ pub fn Node(comptime IO: type) type {
                 if (p2p.handshake_entropy) |*entropy| {
                     std.crypto.secureZero(u8, entropy);
                     p2p.handshake_entropy = null;
+                }
+                if (p2p.disc_entropy) |*entropy| {
+                    std.crypto.secureZero(u8, entropy);
+                    p2p.disc_entropy = null;
+                }
+                if (p2p.options.pq_identity_seed) |*seed| {
+                    std.crypto.secureZero(u8, seed);
+                    p2p.options.pq_identity_seed = null;
                 }
                 if (p2p.sequencer_pq_secret) |*secret| {
                     std.crypto.secureZero(u8, secret);
