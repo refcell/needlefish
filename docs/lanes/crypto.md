@@ -120,6 +120,7 @@ fallback but hot paths should be our own, optimized implementations.
 - [x] secp256r1 / P256VERIFY (RIP-7212 / EIP-7951): `p256.verify`, `p256.precompile_p256verify`.
 - [x] Benchmarks for each (see "Bench snapshot"); remaining known gaps vs blst/libsecp-class C:
   BLS G2 mul and MSM, modexp large-operand inner loops, keccak single-message (parity only).
+- [x] Post-quantum crypto (`src/common/crypto/pq/`, see `docs/POST_QUANTUM.md`): FIPS 202 SHA3/SHAKE (+ SIMD batch), FIPS 203 ML-KEM-512/768/1024 (2.0-4.15x faster than std, CT asm checked), CFRG hybrid KEM (`XWing`, `X25519MlKem1024`), FIPS 204 ML-DSA-44/65/87 + EIP-8355 verifier (2.1-2.6x faster than std, 2.25-2.97 ns/gas), NIST SP 800-208 CNSA 2.0 LMS SHA-256/192 (9.6-11.3 us sign, 8.1-8.3 us verify).
 
 ## Bench snapshot (2026-11-05, Apple M4 Pro, ReleaseFast, loaded host, ns/op)
 
@@ -143,6 +144,10 @@ fallback but hot paths should be our own, optimized implementations.
 | kzg verify_cell_kzg_proof_batch 1 / 128 | 1988135 / 12153528 | - |
 | modexp 2048 b e=65537 / full exp / 4096 b full exp | 18483 / 1955274 / 15798438 | - |
 | Fp mul bn254 / bls12-381; inverse | 18 / 26; 1217 / 1833 | - |
+| ml-kem-1024 keygen / encaps / expanded / decaps | 11040 / 13343 / 3384 / 15489 | 26294 / 28573 / 14037 / 31424 |
+| ml-dsa-44 / 65 / 87 verify | 14189 / 23347 / 39537 | 31872 / 53449 / 89824 |
+| ml-dsa-44 / 65 / 87 sign | 52102 / 97611 / 57716 | 135911 / 256235 / 128919 |
+| lms sha256-192 h10 w4 sign / verify | 11341 / 8299 | - |
 
 ## Precompile time per gas (2026-11-05, M4 Pro, ReleaseFast, loaded host)
 
@@ -157,6 +162,9 @@ fallback but hot paths should be our own, optimized implementations.
 | bls12-381 pairing, 2 pairs (0x0f) | 102900 | 588 us | 5.7 |
 | bls12-381 map_fp_to_g1 (0x10) | 5500 | 34 us | 6.2 |
 | kzg point evaluation (0x0a) | 50000 | 650 us | 13.0 |
+| verify_mldsa44 (0x12, EIP-8355 opt-in) | 6506 | 14.6 us | 2.25 |
+| verify_mldsa65 (0x13, EIP-8355 opt-in) | 9006 | 24.1 us | 2.67 |
+| verify_mldsa87 (0x14, EIP-8355 opt-in) | 13506 | 40.2 us | 2.97 |
 
 ecrecover sets the accepted ratio (~9.5 ns/gas). Above it: p256 under RIP-7212 pricing
 (13.8) and kzg point evaluation (13.0); bn254 add dropped from 11.5 to 8.1 with
