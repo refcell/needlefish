@@ -34,12 +34,13 @@ pub const secret_key_length: usize = MlDsa87.secret_key_length;
 pub const signature_length: usize = MlDsa87.signature_length;
 pub const seed_length: usize = MlDsa87.seed_length;
 
-pub const seed_derivation_domain = "needlefish-libp2p-pq-identity-v1:";
 pub const signature_context = "needlefish-noise-pq-v1";
 pub const static_binding_prefix = "noise-libp2p-pq-static-key-v1:";
 
+pub const Fingerprint = [32]u8;
+
 pub const binding_message_length =
-    static_binding_prefix.len + noise.key_length + noise.hash_length;
+    static_binding_prefix.len + noise.key_length + noise.hash_length + @sizeOf(identity.PublicKey);
 
 const field_identity_key: u32 = 1;
 const field_identity_sig: u32 = 2;
@@ -60,7 +61,8 @@ comptime {
     assert(secret_key_length == 4896);
     assert(signature_length == 4627);
     assert(seed_length == 32);
-    assert(binding_message_length == 94);
+    assert(@sizeOf(identity.PublicKey) == 33);
+    assert(binding_message_length == 127);
     assert(signature_context.len <= MlDsa87.context_length_max);
     assert(local_payload_length_max == 7338);
 }
@@ -71,16 +73,14 @@ pub const Error = error{
     InvalidHex,
 };
 
-/// Derives a deterministic 32-byte ML-DSA-87 seed from the node's classical secp256k1 secret.
-/// Domain-separated with SHA3-256 so existing nodes gain a stable PQ identity automatically.
-pub fn derive_seed_from_secp256k1(secret: [32]u8) Seed {
-    assert(secret.len == 32);
+/// Computes the SHA3-256 fingerprint of an ML-DSA-87 public key.
+pub fn public_key_fingerprint(public_key: *const PublicKey) Fingerprint {
+    assert(public_key.len == public_key_length);
     var hasher = pq.Sha3_256.Hasher.init();
-    hasher.update(seed_derivation_domain);
-    hasher.update(&secret);
-    const derived = hasher.final();
-    assert(derived.len == seed_length);
-    return derived;
+    hasher.update(public_key);
+    const digest = hasher.final();
+    assert(digest.len == 32);
+    return digest;
 }
 
 /// Generates an ML-DSA-87 keypair deterministically from a 32-byte seed.
@@ -101,31 +101,35 @@ pub fn parse_seed_hex(text: []const u8) error{InvalidHex}!Seed {
     return seed;
 }
 
-/// Builds `"noise-libp2p-pq-static-key-v1:" || static_pub || transcript_hash`.
+/// Builds `"noise-libp2p-pq-static-key-v1:" || static_pub || transcript_hash || classical_pub`.
 pub fn binding_message(
     static_pub: [noise.key_length]u8,
     transcript_hash: [noise.hash_length]u8,
+    classical_pub: identity.PublicKey,
 ) [binding_message_length]u8 {
     assert(static_pub.len == noise.key_length);
     assert(transcript_hash.len == noise.hash_length);
+    assert(classical_pub[0] == 0x02 or classical_pub[0] == 0x03);
     var message: [binding_message_length]u8 = undefined;
-    @memcpy(message[0..static_binding_prefix.len], static_binding_prefix);
-    @memcpy(message[static_binding_prefix.len..][0..noise.key_length], &static_pub);
-    @memcpy(
-        message[static_binding_prefix.len + noise.key_length ..][0..noise.hash_length],
-        &transcript_hash,
-    );
+    const off_static = static_binding_prefix.len;
+    const off_hash = off_static + noise.key_length;
+    const off_classical = off_hash + noise.hash_length;
+    @memcpy(message[0..off_static], static_binding_prefix);
+    @memcpy(message[off_static..off_hash], &static_pub);
+    @memcpy(message[off_hash..off_classical], &transcript_hash);
+    @memcpy(message[off_classical..], &classical_pub);
     return message;
 }
 
-/// Signs the static key + transcript binding with ML-DSA-87 under `signature_context`.
+/// Signs the static key + transcript + classical identity binding with ML-DSA-87.
 pub fn sign_static_binding(
     secret_key: *const SecretKey,
     static_pub: [noise.key_length]u8,
     transcript_hash: [noise.hash_length]u8,
+    classical_pub: identity.PublicKey,
 ) Error!Signature {
     assert(secret_key.len == secret_key_length);
-    const message = binding_message(static_pub, transcript_hash);
+    const message = binding_message(static_pub, transcript_hash, classical_pub);
     const sig = MlDsa87.sign_with_context(secret_key, &message, signature_context, null) catch {
         return error.InvalidSecretKey;
     };
@@ -133,16 +137,17 @@ pub fn sign_static_binding(
     return sig;
 }
 
-/// Verifies an ML-DSA-87 signature over the static key + transcript binding.
+/// Verifies an ML-DSA-87 signature over static key + transcript + classical identity binding.
 pub fn verify_static_binding(
     public_key: *const PublicKey,
     static_pub: [noise.key_length]u8,
     transcript_hash: [noise.hash_length]u8,
+    classical_pub: identity.PublicKey,
     signature: *const Signature,
 ) bool {
     assert(public_key.len == public_key_length);
     assert(signature.len == signature_length);
-    const message = binding_message(static_pub, transcript_hash);
+    const message = binding_message(static_pub, transcript_hash, classical_pub);
     return MlDsa87.verify_with_context(public_key, &message, signature, signature_context);
 }
 
@@ -190,7 +195,7 @@ pub const NoisePqHandshakePayload = struct {
         }
         const pq_pk: *const PublicKey = fields.pq_public_key[0..public_key_length];
         const pq_sig: *const Signature = fields.pq_signature[0..signature_length];
-        if (!verify_static_binding(pq_pk, remote_static, transcript_hash, pq_sig)) {
+        if (!verify_static_binding(pq_pk, remote_static, transcript_hash, classical_key, pq_sig)) {
             return error.InvalidSignature;
         }
         remote_pq_public_key_out.* = pq_pk.*;
@@ -259,3 +264,116 @@ fn classical_signed_message(
     assert(message.len == 56);
     return message;
 }
+
+pub const PinCheck = enum {
+    ok,
+    key_mismatch,
+    downgrade_blocked,
+};
+
+/// Fixed-capacity zero-allocation peer PQ key pin table (explicit pins + TOFU).
+///
+/// Enforces two invariants on reconnect:
+///   1. A peer pinned with ML-DSA-87 fingerprint F must present a key with fingerprint F.
+///   2. A peer known to be PQ-capable must not silently downgrade to classical `/noise`.
+pub const PqPinTable = struct {
+    pub const capacity: usize = 256;
+
+    const Entry = struct {
+        used: bool = false,
+        explicit: bool = false,
+        peer: PeerId = undefined,
+        fingerprint: Fingerprint = @splat(0),
+    };
+
+    entries: [capacity]Entry = @splat(.{}),
+    count: u16 = 0,
+    evict_cursor: u16 = 0,
+
+    pub fn lookup(self: *const PqPinTable, peer: *const PeerId) ?Fingerprint {
+        assert(self.count <= capacity);
+        for (&self.entries) |*entry| {
+            if (entry.used and entry.peer.eql(peer)) return entry.fingerprint;
+        }
+        return null;
+    }
+
+    /// Explicitly pins `peer` to `fingerprint`. Returns false only if all slots are explicit.
+    pub fn pin(self: *PqPinTable, peer: PeerId, fingerprint: Fingerprint) bool {
+        assert(self.count <= capacity);
+        return self.upsert(peer, fingerprint, true);
+    }
+
+    /// Explicitly pins `peer` to `public_key`'s SHA3-256 fingerprint.
+    pub fn pin_public_key(self: *PqPinTable, peer: PeerId, public_key: *const PublicKey) bool {
+        assert(public_key.len == public_key_length);
+        return self.pin(peer, public_key_fingerprint(public_key));
+    }
+
+    /// Verifies `peer` against any existing pin, or records a TOFU pin on first PQ connection.
+    pub fn check_and_pin(
+        self: *PqPinTable,
+        peer: PeerId,
+        remote_pq_key: ?*const PublicKey,
+    ) PinCheck {
+        assert(self.count <= capacity);
+        if (self.find_index(&peer)) |idx| {
+            const expected = self.entries[idx].fingerprint;
+            const pk = remote_pq_key orelse return .downgrade_blocked;
+            const actual = public_key_fingerprint(pk);
+            if (!std.crypto.timing_safe.eql(Fingerprint, actual, expected)) {
+                return .key_mismatch;
+            }
+            return .ok;
+        }
+        if (remote_pq_key) |pk| {
+            _ = self.upsert(peer, public_key_fingerprint(pk), false);
+        }
+        return .ok;
+    }
+
+    fn find_index(self: *const PqPinTable, peer: *const PeerId) ?usize {
+        assert(self.count <= capacity);
+        for (&self.entries, 0..) |*entry, idx| {
+            if (entry.used and entry.peer.eql(peer)) return idx;
+        }
+        return null;
+    }
+
+    fn upsert(self: *PqPinTable, peer: PeerId, fingerprint: Fingerprint, explicit: bool) bool {
+        assert(self.count <= capacity);
+        if (self.find_index(&peer)) |idx| {
+            self.entries[idx].fingerprint = fingerprint;
+            self.entries[idx].explicit = self.entries[idx].explicit or explicit;
+            return true;
+        }
+        for (&self.entries) |*entry| {
+            if (!entry.used) {
+                entry.* = .{
+                    .used = true,
+                    .explicit = explicit,
+                    .peer = peer,
+                    .fingerprint = fingerprint,
+                };
+                self.count += 1;
+                assert(self.count <= capacity);
+                return true;
+            }
+        }
+        var scanned: usize = 0;
+        while (scanned < capacity) : (scanned += 1) {
+            const idx: usize = self.evict_cursor;
+            self.evict_cursor = @intCast((idx + 1) % capacity);
+            if (!self.entries[idx].explicit) {
+                self.entries[idx] = .{
+                    .used = true,
+                    .explicit = explicit,
+                    .peer = peer,
+                    .fingerprint = fingerprint,
+                };
+                return true;
+            }
+        }
+        return false;
+    }
+};

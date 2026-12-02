@@ -28,10 +28,16 @@ const PqMode = connection_module.PqMode;
 const CloseReason = connection_module.CloseReason;
 const PeerId = peer_id.PeerId;
 
-fn make_pq_config(prng: *Prng, explicit_pq_seed: ?pq_identity.Seed) noise_pq.Config {
+fn make_pq_keypair(prng: *Prng) pq_identity.KeyPair {
+    var seed: pq_identity.Seed = undefined;
+    prng.fill(&seed);
+    return pq_identity.keypair_from_seed(&seed);
+}
+
+fn make_pq_config(prng: *Prng, pq_keypair: *const pq_identity.KeyPair) noise_pq.Config {
     var config: noise_pq.Config = .{
         .identity_secret = undefined,
-        .pq_identity_seed = explicit_pq_seed,
+        .pq_keypair = pq_keypair,
         .static_seed = undefined,
         .ephemeral_seed = undefined,
         .kem_seed = undefined,
@@ -52,12 +58,6 @@ fn make_pq_config(prng: *Prng, explicit_pq_seed: ?pq_identity.Seed) noise_pq.Con
 
 fn expected_peer(secret: identity.SecretKey) !PeerId {
     return peer_id.from_public_key(try secp256k1.public_key(secret));
-}
-
-fn expected_pq_key(config: noise_pq.Config) pq_identity.PublicKey {
-    const seed = config.pq_identity_seed orelse
-        pq_identity.derive_seed_from_secp256k1(config.identity_secret);
-    return pq_identity.keypair_from_seed(&seed).public_key;
 }
 
 const Tamper = struct {
@@ -158,11 +158,11 @@ test "noise_pq: initial symmetric state follows Noise spec 5.2 (>32 byte protoco
 
 test "noise_pq: full handshake round trip verifies keys, PeerId, and ML-DSA-87 identity" {
     var prng = Prng.init(0x7071_5f31);
-    var explicit_seed: pq_identity.Seed = undefined;
-    prng.fill(&explicit_seed);
+    const initiator_kp = make_pq_keypair(&prng);
+    const responder_kp = make_pq_keypair(&prng);
 
-    const initiator_cfg = make_pq_config(&prng, null);
-    const responder_cfg = make_pq_config(&prng, explicit_seed);
+    const initiator_cfg = make_pq_config(&prng, &initiator_kp);
+    const responder_cfg = make_pq_config(&prng, &responder_kp);
 
     const initiator = try testing.allocator.create(noise_pq.Handshake);
     defer testing.allocator.destroy(initiator);
@@ -182,16 +182,8 @@ test "noise_pq: full handshake round trip verifies keys, PeerId, and ML-DSA-87 i
     const exp_init = try expected_peer(initiator_cfg.identity_secret);
     try testing.expect(a.transport.remote_peer.eql(&exp_resp));
     try testing.expect(b.transport.remote_peer.eql(&exp_init));
-    try testing.expectEqualSlices(
-        u8,
-        &expected_pq_key(responder_cfg),
-        &a.remote_pq_public_key,
-    );
-    try testing.expectEqualSlices(
-        u8,
-        &expected_pq_key(initiator_cfg),
-        &b.remote_pq_public_key,
-    );
+    try testing.expectEqualSlices(u8, &responder_kp.public_key, &a.remote_pq_public_key);
+    try testing.expectEqualSlices(u8, &initiator_kp.public_key, &b.remote_pq_public_key);
     try testing.expectEqualSlices(u8, &a.transport.handshake_hash, &b.transport.handshake_hash);
     try expect_transport_round_trip(&a.transport, &b.transport, "pq hello from initiator");
     try expect_transport_round_trip(&b.transport, &a.transport, "pq hello from responder");
@@ -204,10 +196,13 @@ test "noise_pq: arbitrary fragmentation fuzzing across 64 seeds (1..137 byte chu
     const responder = try testing.allocator.create(noise_pq.Handshake);
     defer testing.allocator.destroy(responder);
 
+    var key_prng = Prng.init(0x6b65_7973);
+    const init_kp = make_pq_keypair(&key_prng);
+    const resp_kp = make_pq_keypair(&key_prng);
     for (0..64) |seed| {
         var prng = Prng.init(0x6672_6167 + seed);
-        const init_cfg = make_pq_config(&prng, null);
-        const resp_cfg = make_pq_config(&prng, null);
+        const init_cfg = make_pq_config(&prng, &init_kp);
+        const resp_cfg = make_pq_config(&prng, &resp_kp);
         try initiator.init_in_place(.initiator, init_cfg);
         try responder.init_in_place(.responder, resp_cfg);
         try run_handshake_chunked(initiator, responder, &prng, 137, .{});
@@ -217,8 +212,8 @@ test "noise_pq: arbitrary fragmentation fuzzing across 64 seeds (1..137 byte chu
         try testing.expectEqualSlices(u8, &a.transport.handshake_hash, &b.transport.handshake_hash);
         try testing.expectEqualSlices(u8, &a.transport.sender.key, &b.transport.receiver.key);
         try testing.expectEqualSlices(u8, &b.transport.sender.key, &a.transport.receiver.key);
-        try testing.expectEqualSlices(u8, &expected_pq_key(resp_cfg), &a.remote_pq_public_key);
-        try testing.expectEqualSlices(u8, &expected_pq_key(init_cfg), &b.remote_pq_public_key);
+        try testing.expectEqualSlices(u8, &resp_kp.public_key, &a.remote_pq_public_key);
+        try testing.expectEqualSlices(u8, &init_kp.public_key, &b.remote_pq_public_key);
     }
 }
 
@@ -267,9 +262,11 @@ test "noise_pq: wire tampering at every critical offset fails authentication" {
     };
 
     var prng = Prng.init(0x6d69_746d);
+    const init_kp = make_pq_keypair(&prng);
+    const resp_kp = make_pq_keypair(&prng);
     for (cases) |case| {
-        try initiator.init_in_place(.initiator, make_pq_config(&prng, null));
-        try responder.init_in_place(.responder, make_pq_config(&prng, null));
+        try initiator.init_in_place(.initiator, make_pq_config(&prng, &init_kp));
+        try responder.init_in_place(.responder, make_pq_config(&prng, &resp_kp));
         const result = run_handshake_chunked(initiator, responder, null, 256, case.tamper);
         try testing.expectError(case.expected, result);
         try testing.expect(
@@ -280,7 +277,8 @@ test "noise_pq: wire tampering at every critical offset fails authentication" {
 
 test "noise_pq: payload rejects classical sig, PQ pk, PQ sig, and transcript forgery" {
     var prng = Prng.init(0x7061_796c);
-    const cfg = make_pq_config(&prng, null);
+    const pq_kp = make_pq_keypair(&prng);
+    const cfg = make_pq_config(&prng, &pq_kp);
     const static_kp = X25519.KeyPair.generateDeterministic(cfg.static_seed);
     const classical_pub = try secp256k1.public_key(cfg.identity_secret);
     var classical_key_proto: [identity.public_key_protobuf_length]u8 = undefined;
@@ -291,14 +289,13 @@ test "noise_pq: payload rejects classical sig, PQ pk, PQ sig, and transcript for
     @memcpy(classical_msg[noise.signature_prefix.len..], &static_kp.public_key);
     const classical_sig = try identity.sign(cfg.identity_secret, &classical_msg);
 
-    const pq_seed = pq_identity.derive_seed_from_secp256k1(cfg.identity_secret);
-    const pq_kp = pq_identity.keypair_from_seed(&pq_seed);
     var transcript: [32]u8 = undefined;
     prng.fill(&transcript);
     const pq_sig = try pq_identity.sign_static_binding(
         &pq_kp.secret_key,
         static_kp.public_key,
         transcript,
+        classical_pub,
     );
 
     const scratch = try testing.allocator.alloc(u8, pq_identity.local_payload_length_max);
@@ -394,6 +391,33 @@ test "noise_pq: payload rejects classical sig, PQ pk, PQ sig, and transcript for
             &verified_pk,
         ),
     );
+
+    // 5. Classical key binding mismatch: ML-DSA-87 sig over a different classical secp256k1 key.
+    var other_secret: identity.SecretKey = @splat(0);
+    other_secret[31] = 0x55;
+    const other_classical_pub = try secp256k1.public_key(other_secret);
+    const wrong_bound_sig = try pq_identity.sign_static_binding(
+        &pq_kp.secret_key,
+        static_kp.public_key,
+        transcript,
+        other_classical_pub,
+    );
+    const enc_wrong_bind = pq_identity.NoisePqHandshakePayload.encode(
+        scratch,
+        &classical_key_proto,
+        classical_sig.slice(),
+        &pq_kp.public_key,
+        &wrong_bound_sig,
+    );
+    try testing.expectError(
+        error.InvalidSignature,
+        pq_identity.NoisePqHandshakePayload.verify(
+            enc_wrong_bind,
+            static_kp.public_key,
+            transcript,
+            &verified_pk,
+        ),
+    );
 }
 
 test "noise_pq: swapped responder static key is rejected with InvalidSignature" {
@@ -403,8 +427,10 @@ test "noise_pq: swapped responder static key is rejected with InvalidSignature" 
     const responder = try testing.allocator.create(noise_pq.Handshake);
     defer testing.allocator.destroy(responder);
 
-    try initiator.init_in_place(.initiator, make_pq_config(&prng, null));
-    try responder.init_in_place(.responder, make_pq_config(&prng, null));
+    const init_kp = make_pq_keypair(&prng);
+    const resp_kp = make_pq_keypair(&prng);
+    try initiator.init_in_place(.initiator, make_pq_config(&prng, &init_kp));
+    try responder.init_in_place(.responder, make_pq_config(&prng, &resp_kp));
     // Classical signature still covers the original static key.
     var other_seed: [X25519.seed_length]u8 = undefined;
     prng.fill(&other_seed);
@@ -429,15 +455,17 @@ test "noise_pq: fuzz hybrid payload verifier rejects garbage" {
     try fuzz.run_bytes({}, fuzz_pq_payload, .{ .input_size_max = 512, .iterations = 128 });
 }
 
-fn fuzz_pq_responder(responder: *noise_pq.Handshake, input: []const u8) anyerror!void {
+const FuzzResponderCtx = struct { hs: *noise_pq.Handshake, kp: *const pq_identity.KeyPair };
+
+fn fuzz_pq_responder(ctx: FuzzResponderCtx, input: []const u8) anyerror!void {
     var prng = Prng.init(input.len + 1);
-    try responder.init_in_place(.responder, make_pq_config(&prng, null));
+    try ctx.hs.init_in_place(.responder, make_pq_config(&prng, ctx.kp));
     const out = testing.allocator.alloc(u8, noise_pq.handshake_output_length_max) catch unreachable;
     defer testing.allocator.free(out);
-    _ = try responder.start(out);
+    _ = try ctx.hs.start(out);
     var offset: usize = 0;
     while (offset < input.len) {
-        const step = responder.receive(input[offset..], out) catch return;
+        const step = ctx.hs.receive(input[offset..], out) catch return;
         try testing.expect(!step.done);
         try testing.expect(step.consumed > 0);
         offset += step.consumed;
@@ -447,7 +475,10 @@ fn fuzz_pq_responder(responder: *noise_pq.Handshake, input: []const u8) anyerror
 test "noise_pq: fuzz responder handles arbitrary bytes" {
     const responder = try testing.allocator.create(noise_pq.Handshake);
     defer testing.allocator.destroy(responder);
-    try fuzz.run_bytes(responder, fuzz_pq_responder, .{
+    var prng = Prng.init(0x6675_7a7a);
+    const resp_kp = make_pq_keypair(&prng);
+    const ctx: FuzzResponderCtx = .{ .hs = responder, .kp = &resp_kp };
+    try fuzz.run_bytes(ctx, fuzz_pq_responder, .{
         .input_size_max = 2048,
         .iterations = 32,
     });
@@ -455,7 +486,11 @@ test "noise_pq: fuzz responder handles arbitrary bytes" {
 
 // ------------------------------------------------ Connection agility & downgrade resistance
 
-fn conn_config(prng: *Prng, mode: PqMode) connection_module.Config {
+fn conn_config(
+    prng: *Prng,
+    mode: PqMode,
+    pq_kp: ?*const pq_identity.KeyPair,
+) connection_module.Config {
     var config: connection_module.Config = .{
         .identity_secret = undefined,
         .static_seed = undefined,
@@ -464,6 +499,7 @@ fn conn_config(prng: *Prng, mode: PqMode) connection_module.Config {
         .now_ns = 0,
         .gossip_frame_size_max = 64 * 1024,
         .pq_mode = mode,
+        .pq_keypair = pq_kp,
         .pq_kem_seed = undefined,
         .pq_encaps_seed = undefined,
     };
@@ -509,13 +545,16 @@ fn pump_pair(dialer: *Connection, listener: *Connection, prng: *Prng) !void {
 
 fn run_agility_case(
     prng: *Prng,
+    dialer_kp: *const pq_identity.KeyPair,
+    listener_kp: *const pq_identity.KeyPair,
     dialer_mode: PqMode,
     listener_mode: PqMode,
     expect_ok: bool,
     expect_pq: bool,
 ) !void {
-    const d_cfg = conn_config(prng, dialer_mode);
-    const l_cfg = conn_config(prng, listener_mode);
+    const d_cfg = conn_config(prng, dialer_mode, if (dialer_mode != .off) dialer_kp else null);
+    const l_kp = if (listener_mode != .off) listener_kp else null;
+    const l_cfg = conn_config(prng, listener_mode, l_kp);
     var dialer = try Connection.init(testing.allocator, .dialer, d_cfg);
     defer dialer.deinit();
     var listener = try Connection.init(testing.allocator, .listener, l_cfg);
@@ -528,17 +567,22 @@ fn run_agility_case(
         try testing.expect(listener.is_established());
         try testing.expectEqual(expect_pq, dialer.is_post_quantum());
         try testing.expectEqual(expect_pq, listener.is_post_quantum());
+        // Handshake seeds must be zeroized immediately after handshake completion.
+        try testing.expect(std.mem.allEqual(u8, &dialer.seeds.identity_secret, 0));
+        try testing.expect(std.mem.allEqual(u8, &dialer.seeds.ephemeral_seed, 0));
+        try testing.expect(std.mem.allEqual(u8, &dialer.seeds.pq_kem_seed, 0));
+        if (dialer.pq_handshake) |hs| {
+            try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(hs), 0));
+        }
         if (expect_pq) {
-            const d_seed = pq_identity.derive_seed_from_secp256k1(d_cfg.identity_secret);
-            const l_seed = pq_identity.derive_seed_from_secp256k1(l_cfg.identity_secret);
             try testing.expectEqualSlices(
                 u8,
-                &pq_identity.keypair_from_seed(&l_seed).public_key,
+                &listener_kp.public_key,
                 &dialer.remote_pq_public_key().?,
             );
             try testing.expectEqualSlices(
                 u8,
-                &pq_identity.keypair_from_seed(&d_seed).public_key,
+                &dialer_kp.public_key,
                 &listener.remote_pq_public_key().?,
             );
         } else {
@@ -567,19 +611,76 @@ fn run_agility_case(
 
 test "noise_pq: Connection agility matrix and zero silent downgrade" {
     var prng = Prng.init(0x6167_696c);
-    try run_agility_case(&prng, .prefer, .prefer, true, true);
-    try run_agility_case(&prng, .require, .require, true, true);
-    try run_agility_case(&prng, .prefer, .require, true, true);
-    try run_agility_case(&prng, .require, .prefer, true, true);
-    try run_agility_case(&prng, .prefer, .off, true, false);
-    try run_agility_case(&prng, .off, .prefer, true, false);
-    try run_agility_case(&prng, .require, .off, false, false);
-    try run_agility_case(&prng, .off, .require, false, false);
+    const dialer_kp = make_pq_keypair(&prng);
+    const listener_kp = make_pq_keypair(&prng);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .prefer, .prefer, true, true);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .require, .require, true, true);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .prefer, .require, true, true);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .require, .prefer, true, true);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .prefer, .off, true, false);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .off, .prefer, true, false);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .require, .off, false, false);
+    try run_agility_case(&prng, &dialer_kp, &listener_kp, .off, .require, false, false);
+}
+
+test "noise_pq: Connection rejects pq_mode != .off without independent PQ identity" {
+    var prng = Prng.init(0x6d69_7373);
+    try testing.expectError(
+        error.MissingPqIdentity,
+        Connection.init(testing.allocator, .dialer, conn_config(&prng, .prefer, null)),
+    );
+    try testing.expectError(
+        error.MissingPqIdentity,
+        Connection.init(testing.allocator, .listener, conn_config(&prng, .require, null)),
+    );
+    // Providing an explicit independent pq_identity_seed (without precomputed keypair) works.
+    var cfg = conn_config(&prng, .require, null);
+    var seed: pq_identity.Seed = undefined;
+    prng.fill(&seed);
+    cfg.pq_identity_seed = seed;
+    var conn = try Connection.init(testing.allocator, .dialer, cfg);
+    conn.deinit();
+}
+
+test "noise_pq: PqPinTable rejects quantum key-swap impersonation and MITM downgrade" {
+    var prng = Prng.init(0x7069_6e73);
+    var victim_secret: identity.SecretKey = @splat(0);
+    victim_secret[31] = 0x11;
+    const victim_peer = try expected_peer(victim_secret);
+    const victim_kp = make_pq_keypair(&prng);
+    const attacker_kp = make_pq_keypair(&prng);
+
+    var pins: pq_identity.PqPinTable = .{};
+    // First PQ connection records a TOFU pin.
+    try testing.expectEqual(
+        pq_identity.PinCheck.ok,
+        pins.check_and_pin(victim_peer, &victim_kp.public_key),
+    );
+    // Legitimate PQ reconnect with the same ML-DSA-87 key passes.
+    try testing.expectEqual(
+        pq_identity.PinCheck.ok,
+        pins.check_and_pin(victim_peer, &victim_kp.public_key),
+    );
+    // Quantum attacker with victim's secp256k1 key + fresh ML-DSA-87 key is rejected.
+    try testing.expectEqual(
+        pq_identity.PinCheck.key_mismatch,
+        pins.check_and_pin(victim_peer, &attacker_kp.public_key),
+    );
+    // Active MITM stripping /noise-pq/1.0.0 to classical /noise is blocked.
+    try testing.expectEqual(
+        pq_identity.PinCheck.downgrade_blocked,
+        pins.check_and_pin(victim_peer, null),
+    );
 }
 
 test "noise_pq: active MITM stripping /noise-pq/1.0.0 with na fails require dialer" {
     var prng = Prng.init(0x646f_776e);
-    var dialer = try Connection.init(testing.allocator, .dialer, conn_config(&prng, .require));
+    const dialer_kp = make_pq_keypair(&prng);
+    var dialer = try Connection.init(
+        testing.allocator,
+        .dialer,
+        conn_config(&prng, .require, &dialer_kp),
+    );
     defer dialer.deinit();
 
     // MITM answers /multistream/1.0.0 header, then rejects /noise-pq/1.0.0 with "na".

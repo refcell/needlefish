@@ -120,7 +120,9 @@ pub const Config = struct {
     gossip_send_queue_bytes: ?u32 = null,
     /// Post-quantum Noise transport agility mode (`off`, `prefer`, or `require`).
     pq_mode: PqMode = .off,
-    /// Optional 32-byte ML-DSA-87 identity seed; null derives from `identity_secret`.
+    /// Precomputed independent ML-DSA-87 keypair (preferred; avoids per-connection keygen).
+    pq_keypair: ?*const pq_identity.KeyPair = null,
+    /// Independent 32-byte ML-DSA-87 seed when `pq_keypair` is null; required if `pq_mode != .off`.
     pq_identity_seed: ?pq_identity.Seed = null,
     /// Ephemeral ML-KEM-1024 keygen seed (must be fresh randomness per connection).
     pq_kem_seed: [noise_pq.kem_seed_length]u8 = @splat(0),
@@ -258,7 +260,6 @@ const HandshakeSeeds = struct {
     identity_secret: identity.SecretKey,
     static_seed: [32]u8,
     ephemeral_seed: [32]u8,
-    pq_identity_seed: ?pq_identity.Seed,
     pq_kem_seed: [noise_pq.kem_seed_length]u8,
     pq_encaps_seed: [noise_pq.kem_encaps_seed_length]u8,
 };
@@ -277,6 +278,7 @@ const Regions = struct {
     handshake_output: []u8,
     pq_handshake: ?*noise_pq.Handshake,
     remote_pq_key: ?*pq_identity.PublicKey,
+    owned_pq_keypair: ?*pq_identity.KeyPair,
 };
 
 fn allocate_regions(allocator: std.mem.Allocator, config: Config) !Regions {
@@ -284,7 +286,9 @@ fn allocate_regions(allocator: std.mem.Allocator, config: Config) !Regions {
     const queue_bytes = config.gossip_send_queue_bytes orelse frame_bytes;
     assert(queue_bytes >= frame_bytes);
     const pq_enabled = config.pq_mode != .off;
+    const owns_pq_keypair = pq_enabled and config.pq_keypair == null;
     const pq_align = @alignOf(noise_pq.Handshake);
+    const kp_align = @alignOf(pq_identity.KeyPair);
     const sizes = [_]usize{
         Session.memory_length,
         noise.prefix_length + noise.message_length_max,
@@ -298,6 +302,7 @@ fn allocate_regions(allocator: std.mem.Allocator, config: Config) !Regions {
         if (pq_enabled) noise_pq.handshake_output_length_max else noise.handshake_output_length_max,
         if (pq_enabled) @sizeOf(noise_pq.Handshake) + pq_align else 0,
         if (pq_enabled) @sizeOf(pq_identity.PublicKey) else 0,
+        if (owns_pq_keypair) @sizeOf(pq_identity.KeyPair) + kp_align else 0,
     };
     var total: usize = 0;
     for (sizes) |size| total += size;
@@ -326,16 +331,21 @@ fn allocate_regions(allocator: std.mem.Allocator, config: Config) !Regions {
             @ptrCast(parts[11].ptr)
         else
             null,
+        .owned_pq_keypair = aligned_ptr(pq_identity.KeyPair, parts[12]),
     };
 }
 
-fn aligned_pq_handshake(region: []u8) ?*noise_pq.Handshake {
+fn aligned_ptr(comptime T: type, region: []u8) ?*T {
     if (region.len == 0) return null;
     const base = @intFromPtr(region.ptr);
-    const aligned = std.mem.alignForward(usize, base, @alignOf(noise_pq.Handshake));
+    const aligned = std.mem.alignForward(usize, base, @alignOf(T));
     assert(aligned >= base);
-    assert(aligned - base + @sizeOf(noise_pq.Handshake) <= region.len);
+    assert(aligned - base + @sizeOf(T) <= region.len);
     return @ptrFromInt(aligned);
+}
+
+fn aligned_pq_handshake(region: []u8) ?*noise_pq.Handshake {
+    return aligned_ptr(noise_pq.Handshake, region);
 }
 
 pub const Connection = struct {
@@ -355,6 +365,8 @@ pub const Connection = struct {
     handshake: noise.Handshake = undefined,
     pq_handshake: ?*noise_pq.Handshake = null,
     remote_pq_key_storage: ?*pq_identity.PublicKey = null,
+    pq_keypair: ?*const pq_identity.KeyPair = null,
+    owned_pq_keypair: ?*pq_identity.KeyPair = null,
     handshake_output: []u8,
     transport: noise.Transport = undefined,
     remote: ?PeerId = null,
@@ -404,8 +416,22 @@ pub const Connection = struct {
     pub fn init(allocator: std.mem.Allocator, role: Role, config: Config) !Connection {
         assert(config.gossip_frame_size_max > 0);
         assert(config.listen_addresses.len <= identify.listen_addresses_max);
+        if (config.pq_mode != .off and
+            config.pq_keypair == null and config.pq_identity_seed == null)
+        {
+            return error.MissingPqIdentity;
+        }
         const regions = try allocate_regions(allocator, config);
         errdefer allocator.free(regions.memory);
+        const pq_keypair: ?*const pq_identity.KeyPair = if (config.pq_mode == .off)
+            null
+        else if (config.pq_keypair) |kp|
+            kp
+        else blk: {
+            const storage = regions.owned_pq_keypair.?;
+            storage.* = pq_identity.keypair_from_seed(&config.pq_identity_seed.?);
+            break :blk storage;
+        };
         var connection: Connection = .{
             .allocator = allocator,
             .role = role,
@@ -419,12 +445,13 @@ pub const Connection = struct {
                 .identity_secret = config.identity_secret,
                 .static_seed = config.static_seed,
                 .ephemeral_seed = config.ephemeral_seed,
-                .pq_identity_seed = config.pq_identity_seed,
                 .pq_kem_seed = config.pq_kem_seed,
                 .pq_encaps_seed = config.pq_encaps_seed,
             },
             .pq_handshake = regions.pq_handshake,
             .remote_pq_key_storage = regions.remote_pq_key,
+            .pq_keypair = pq_keypair,
+            .owned_pq_keypair = regions.owned_pq_keypair,
             .handshake_output = regions.handshake_output,
             .local = peer_id.from_public_key(try secp256k1.public_key(config.identity_secret)),
             .session = Session.init(if (role == .dialer) .client else .server, regions.session),
@@ -452,8 +479,23 @@ pub const Connection = struct {
 
     pub fn deinit(connection: *Connection) void {
         assert(connection.memory.len > 0);
+        connection.zeroize_handshake_secrets();
+        if (connection.owned_pq_keypair) |kp| {
+            std.crypto.secureZero(u8, std.mem.asBytes(kp));
+        }
+        std.crypto.secureZero(u8, std.mem.asBytes(&connection.transport));
         connection.allocator.free(connection.memory);
         connection.* = undefined;
+    }
+
+    fn zeroize_handshake_secrets(connection: *Connection) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&connection.seeds));
+        std.crypto.secureZero(u8, std.mem.asBytes(&connection.handshake));
+        if (connection.pq_handshake) |hs| {
+            std.crypto.secureZero(u8, std.mem.asBytes(hs));
+        }
+        assert(std.mem.allEqual(u8, &connection.seeds.identity_secret, 0));
+        assert(std.mem.allEqual(u8, &connection.seeds.ephemeral_seed, 0));
     }
 
     fn encode_local_identify(connection: *Connection, config: Config) !void {
@@ -526,6 +568,13 @@ pub const Connection = struct {
         if (!connection.has_remote_pq_key) return null;
         assert(connection.use_pq);
         return connection.remote_pq_key_storage.?.*;
+    }
+
+    /// Pointer to the verified remote ML-DSA-87 public key, or null for classical / unestablished.
+    pub fn remote_pq_public_key_ptr(connection: *const Connection) ?*const pq_identity.PublicKey {
+        if (!connection.has_remote_pq_key) return null;
+        assert(connection.use_pq);
+        return connection.remote_pq_key_storage.?;
     }
 
     pub fn closed_reason(connection: *const Connection) ?CloseReason {
@@ -643,7 +692,7 @@ pub const Connection = struct {
             connection.use_pq = true;
             hs.init_in_place(role, .{
                 .identity_secret = connection.seeds.identity_secret,
-                .pq_identity_seed = connection.seeds.pq_identity_seed,
+                .pq_keypair = connection.pq_keypair.?,
                 .static_seed = connection.seeds.static_seed,
                 .ephemeral_seed = connection.seeds.ephemeral_seed,
                 .kem_seed = connection.seeds.pq_kem_seed,
@@ -701,6 +750,7 @@ pub const Connection = struct {
             } else {
                 connection.transport = connection.handshake.finish();
             }
+            connection.zeroize_handshake_secrets();
             connection.remote = connection.transport.remote_peer;
             connection.phase = .muxer;
             connection.muxer = start_negotiator(

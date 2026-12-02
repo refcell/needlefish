@@ -62,8 +62,10 @@ fn HybridKem(comptime PqKem: type, comptime label_str: []const u8) type {
                 var buf: [PqKem.seed_length + X25519.secret_length]u8 = undefined;
                 defer std.crypto.secureZero(u8, &buf);
                 shake.shake256(seed, &buf);
-                const pq_kp = PqKem.keygen_expanded(buf[0..PqKem.seed_length]);
-                const x_sk = buf[PqKem.seed_length..][0..X25519.secret_length].*;
+                var pq_kp = PqKem.keygen_expanded(buf[0..PqKem.seed_length]);
+                defer pq_kp.secret_key.zeroize();
+                var x_sk = buf[PqKem.seed_length..][0..X25519.secret_length].*;
+                defer std.crypto.secureZero(u8, &x_sk);
                 const x_pk = X25519.recoverPublicKey(x_sk);
                 assert(x_pk.len == X25519.public_length);
                 return .{

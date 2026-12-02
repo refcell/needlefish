@@ -75,9 +75,8 @@ comptime {
 pub const Config = struct {
     /// Classical libp2p identity (secp256k1) secret key.
     identity_secret: identity.SecretKey,
-    /// Optional 32-byte ML-DSA-87 identity seed; null derives deterministically from
-    /// `identity_secret` via `pq_identity.derive_seed_from_secp256k1`.
-    pq_identity_seed: ?pq_identity.Seed = null,
+    /// Precomputed independent ML-DSA-87 identity keypair (never derived from secp256k1).
+    pq_keypair: *const pq_identity.KeyPair,
     /// Seed of the X25519 static key.
     static_seed: [X25519.seed_length]u8,
     /// Seed of the X25519 ephemeral key (must be fresh randomness per handshake).
@@ -151,9 +150,10 @@ pub const Handshake = struct {
     static: X25519.KeyPair,
     remote_ephemeral: [key_length]u8 = @splat(0),
     remote_static: [key_length]u8 = @splat(0),
+    classical_public: identity.PublicKey = undefined,
     classical_key_proto: [identity.public_key_protobuf_length]u8 = undefined,
     classical_sig: identity.Signature = undefined,
-    pq_keypair: pq_identity.KeyPair = undefined,
+    pq_keypair: *const pq_identity.KeyPair = undefined,
     kem_keypair: MlKem1024.KeyPair = undefined,
     encaps_seed: [kem_encaps_seed_length]u8 = @splat(0),
     remote_peer: ?PeerId = null,
@@ -177,11 +177,10 @@ pub const Handshake = struct {
         handshake.static = static_kp;
         handshake.remote_ephemeral = @splat(0);
         handshake.remote_static = @splat(0);
+        handshake.classical_public = public;
         _ = identity.encode_public_key(&handshake.classical_key_proto, public);
         handshake.classical_sig = classical_sig;
-        const pq_seed = config.pq_identity_seed orelse
-            pq_identity.derive_seed_from_secp256k1(config.identity_secret);
-        handshake.pq_keypair = pq_identity.keypair_from_seed(&pq_seed);
+        handshake.pq_keypair = config.pq_keypair;
         if (role == .initiator) {
             handshake.kem_keypair = MlKem1024.keygen_deterministic(&config.kem_seed);
         }
@@ -265,6 +264,20 @@ pub const Handshake = struct {
         return result;
     }
 
+    /// Securely wipes all ephemeral key material and handshake buffers without touching
+    /// the caller-owned long-term `pq_keypair` target.
+    pub fn zeroize(handshake: *Handshake) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&handshake.symmetric));
+        std.crypto.secureZero(u8, std.mem.asBytes(&handshake.ephemeral));
+        std.crypto.secureZero(u8, std.mem.asBytes(&handshake.static));
+        std.crypto.secureZero(u8, std.mem.asBytes(&handshake.kem_keypair));
+        std.crypto.secureZero(u8, &handshake.encaps_seed);
+        std.crypto.secureZero(u8, &handshake.scratch);
+        std.crypto.secureZero(u8, &handshake.inbox.buffer);
+        assert(std.mem.allEqual(u8, &handshake.encaps_seed, 0));
+        assert(std.mem.allEqual(u8, &handshake.ephemeral.secret_key, 0));
+    }
+
     fn fail(handshake: *Handshake, err: Error) Error {
         assert(handshake.state != .done);
         handshake.state = .failed;
@@ -291,12 +304,14 @@ pub const Handshake = struct {
         const out = output[prefix_length..];
         @memcpy(out[0..key_length], &handshake.ephemeral.public_key);
         handshake.symmetric.mix_hash(&handshake.ephemeral.public_key);
-        const ee = try dh(handshake.ephemeral.secret_key, handshake.remote_ephemeral);
+        var ee = try dh(handshake.ephemeral.secret_key, handshake.remote_ephemeral);
+        defer std.crypto.secureZero(u8, &ee);
         handshake.symmetric.mix_key(&ee);
 
-        const kem = MlKem1024.encaps_deterministic(remote_ekem, &handshake.encaps_seed) catch {
+        var kem = MlKem1024.encaps_deterministic(remote_ekem, &handshake.encaps_seed) catch {
             return error.InvalidPublicKey;
         };
+        defer std.crypto.secureZero(u8, &kem.shared_secret);
         const sealed_ct = try handshake.symmetric.encrypt_and_hash(
             &kem.ciphertext,
             out[key_length..],
@@ -318,7 +333,8 @@ pub const Handshake = struct {
         if (body.len < min_len) return error.InvalidMessage;
         handshake.remote_ephemeral = body[0..key_length].*;
         handshake.symmetric.mix_hash(&handshake.remote_ephemeral);
-        const ee = try dh(handshake.ephemeral.secret_key, handshake.remote_ephemeral);
+        var ee = try dh(handshake.ephemeral.secret_key, handshake.remote_ephemeral);
+        defer std.crypto.secureZero(u8, &ee);
         handshake.symmetric.mix_key(&ee);
 
         var kem_ct: MlKem1024.Ciphertext = undefined;
@@ -327,9 +343,10 @@ pub const Handshake = struct {
             &kem_ct,
         );
         assert(ct_plain.len == kem_ciphertext_length);
-        const kem_ss = MlKem1024.decaps(&handshake.kem_keypair.secret_key, &kem_ct) catch {
+        var kem_ss = MlKem1024.decaps(&handshake.kem_keypair.secret_key, &kem_ct) catch {
             return error.DecryptFailed;
         };
+        defer std.crypto.secureZero(u8, &kem_ss);
         handshake.symmetric.mix_key(&kem_ss);
 
         try handshake.read_static_and_payload(body[key_length + sealed_kem_ct_length ..]);
@@ -357,13 +374,15 @@ pub const Handshake = struct {
             output,
         );
         assert(sealed_static.len == sealed_static_length);
-        const shared = try dh(handshake.static.secret_key, handshake.remote_ephemeral);
+        var shared = try dh(handshake.static.secret_key, handshake.remote_ephemeral);
+        defer std.crypto.secureZero(u8, &shared);
         handshake.symmetric.mix_key(&shared);
         const transcript_bind = handshake.symmetric.hash;
         const pq_sig = pq_identity.sign_static_binding(
             &handshake.pq_keypair.secret_key,
             handshake.static.public_key,
             transcript_bind,
+            handshake.classical_public,
         ) catch return error.InvalidSignature;
         const encoded = pq_identity.NoisePqHandshakePayload.encode(
             &handshake.scratch,
@@ -389,7 +408,8 @@ pub const Handshake = struct {
             &remote_static,
         );
         handshake.remote_static = remote_static;
-        const shared = try dh(handshake.ephemeral.secret_key, remote_static);
+        var shared = try dh(handshake.ephemeral.secret_key, remote_static);
+        defer std.crypto.secureZero(u8, &shared);
         handshake.symmetric.mix_key(&shared);
         const transcript_bind = handshake.symmetric.hash;
         const payload = try handshake.symmetric.decrypt_and_hash(

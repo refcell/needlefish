@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 
 const noise = @import("libp2p/noise.zig");
 const noise_pq = @import("libp2p/noise_pq.zig");
+const pq_identity = @import("libp2p/pq_identity.zig");
 const secp256k1 = @import("peers/secp256k1.zig");
 const snappy = @import("gossip/snappy.zig");
 const rpc = @import("gossip/rpc.zig");
@@ -181,13 +182,16 @@ fn bench_handshake(iterations: u32) u64 {
 
 var pq_initiator_storage: noise_pq.Handshake = undefined;
 var pq_responder_storage: noise_pq.Handshake = undefined;
+var pq_init_keypair: pq_identity.KeyPair = undefined;
+var pq_resp_keypair: pq_identity.KeyPair = undefined;
 var pq_msg_buffers: [2][noise_pq.handshake_output_length_max]u8 = undefined;
 var pq_scratch_buffer: [noise_pq.handshake_output_length_max]u8 = undefined;
 
-fn noise_pq_config(prng: *Prng) noise_pq.Config {
+fn noise_pq_config(prng: *Prng, pq_kp: *const pq_identity.KeyPair) noise_pq.Config {
     const classical = noise_config(prng);
     var config: noise_pq.Config = .{
         .identity_secret = classical.identity_secret,
+        .pq_keypair = pq_kp,
         .static_seed = classical.static_seed,
         .ephemeral_seed = classical.ephemeral_seed,
         .kem_seed = undefined,
@@ -201,8 +205,14 @@ fn noise_pq_config(prng: *Prng) noise_pq.Config {
 }
 
 fn handshake_pq(prng: *Prng) [2]noise.Transport {
-    pq_initiator_storage.init_in_place(.initiator, noise_pq_config(prng)) catch unreachable;
-    pq_responder_storage.init_in_place(.responder, noise_pq_config(prng)) catch unreachable;
+    pq_initiator_storage.init_in_place(
+        .initiator,
+        noise_pq_config(prng, &pq_init_keypair),
+    ) catch unreachable;
+    pq_responder_storage.init_in_place(
+        .responder,
+        noise_pq_config(prng, &pq_resp_keypair),
+    ) catch unreachable;
     _ = pq_responder_storage.start(&pq_msg_buffers[1]) catch unreachable;
     var pending = pq_initiator_storage.start(&pq_msg_buffers[0]) catch unreachable;
     var message: u32 = 1;
@@ -218,8 +228,8 @@ fn handshake_pq(prng: *Prng) [2]noise.Transport {
     }
     var a: noise.Transport = undefined;
     var b: noise.Transport = undefined;
-    var pk_a: @import("libp2p/pq_identity.zig").PublicKey = undefined;
-    var pk_b: @import("libp2p/pq_identity.zig").PublicKey = undefined;
+    var pk_a: pq_identity.PublicKey = undefined;
+    var pk_b: pq_identity.PublicKey = undefined;
     pq_initiator_storage.finish_into(&a, &pk_a);
     pq_responder_storage.finish_into(&b, &pk_b);
     return .{ a, b };
@@ -228,6 +238,12 @@ fn handshake_pq(prng: *Prng) [2]noise.Transport {
 fn bench_handshake_pq(iterations: u32) u64 {
     assert(iterations > 0);
     var prng = Prng.init(1);
+    var init_seed: pq_identity.Seed = undefined;
+    var resp_seed: pq_identity.Seed = undefined;
+    prng.fill(&init_seed);
+    prng.fill(&resp_seed);
+    pq_init_keypair = pq_identity.keypair_from_seed(&init_seed);
+    pq_resp_keypair = pq_identity.keypair_from_seed(&resp_seed);
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         const transports = handshake_pq(&prng);

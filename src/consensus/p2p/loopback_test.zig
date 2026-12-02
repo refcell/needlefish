@@ -241,14 +241,20 @@ fn expect_pq_established(pair: *const Pair) !void {
     assert(pair.pq_mode_flag != null);
     for (&pair.networks, 0..) |*network, index| {
         try testing.expect(network.transport.stats.pq_established >= 1);
-        const other_seed = pq_identity.derive_seed_from_secp256k1(pair.secrets[1 - index]);
-        const other_pq = pq_identity.keypair_from_seed(&other_seed);
+        const other_pq_pk = pair.networks[1 - index].transport.local_pq_public_key().?;
         var verified_links: u32 = 0;
         for (network.transport.links) |*link| {
             if (!link.connection_live or !link.connection.is_established()) continue;
             try testing.expect(link.connection.is_post_quantum());
             const remote_key = link.connection.remote_pq_public_key().?;
-            try testing.expectEqualSlices(u8, &other_pq.public_key, &remote_key);
+            try testing.expectEqualSlices(u8, other_pq_pk, &remote_key);
+            const remote_peer = link.connection.remote_peer().?;
+            const pinned = network.transport.pq_pins.lookup(&remote_peer).?;
+            try testing.expectEqualSlices(
+                u8,
+                &pq_identity.public_key_fingerprint(other_pq_pk),
+                &pinned,
+            );
             verified_links += 1;
         }
         try testing.expect(verified_links >= 1);

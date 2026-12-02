@@ -20,6 +20,7 @@ const secp256k1 = @import("peers/secp256k1.zig");
 const block = @import("gossip/block.zig");
 const router_module = @import("gossip/router.zig");
 const primitives = @import("../../common/primitives/root.zig");
+const pq = @import("../../common/crypto/pq/root.zig");
 const rollup_config = @import("../protocol/rollup_config.zig");
 
 const Service = service_module.Service;
@@ -193,10 +194,22 @@ pub fn Network(comptime IO: type) type {
                 try self.bootnodes_file.?.init(allocator, io, self, path, size, ns_per_s);
             }
             errdefer if (self.bootnodes_file) |*file| file.deinit(allocator);
+            var handshake_entropy: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &handshake_entropy);
+            random.bytes(&handshake_entropy);
+            var entropy_xof = pq.shake.Shake256.init();
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&entropy_xof));
+            entropy_xof.update("needlefish-network-handshake-entropy-v1");
+            entropy_xof.update(&handshake_entropy);
+            var seed_bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &seed_bytes, seed, .little);
+            entropy_xof.update(&seed_bytes);
+            entropy_xof.squeeze(&handshake_entropy);
             try self.transport.init(allocator, io, self.service, .{
                 .listen = listen,
                 .identity_secret = secret,
                 .seed = seed,
+                .handshake_entropy = handshake_entropy,
                 .links_max = options.peers_hi + options.max_pending_outgoing,
                 .discovery_listen = discovery_listen,
                 .pq_mode = options.pq_mode,

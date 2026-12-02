@@ -1129,8 +1129,10 @@ fn MlKem(comptime params: Params) type {
             }
 
             var v = dot_ntt_cached(t_hat, &r_cached);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&v));
             v.inv_ntt_in_place();
-            const mu = Poly.decompress_1(m);
+            var mu = Poly.decompress_1(m);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&mu));
             v.add_in_place(e2);
             v.add_in_place(&mu);
             v.normalize_in_place();
@@ -1288,12 +1290,13 @@ fn MlKem(comptime params: Params) type {
                 defer std.crypto.secureZero(u8, &kr_prime);
                 var k_bar = hash_j_reject(&self.z, ciphertext);
                 defer std.crypto.secureZero(u8, &k_bar);
-                const ct_prime = kpke_encrypt_with_matrix(
+                var ct_prime = kpke_encrypt_with_matrix(
                     &self.a_t,
                     &self.t_hat,
                     &m_prime,
                     kr_prime[32..64],
                 );
+                defer std.crypto.secureZero(u8, &ct_prime);
                 const shared = ct_select_shared_secret(
                     ciphertext,
                     &ct_prime,
@@ -1324,7 +1327,8 @@ fn MlKem(comptime params: Params) type {
                 s_hat[i].ntt_in_place();
                 e_hat[i].ntt_in_place();
             }
-            const s_cached = cache_ntt_vec(s_hat);
+            var s_cached = cache_ntt_vec(s_hat);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&s_cached));
 
             var t_hat: PolyVec = undefined;
             for (0..k_val) |i| {

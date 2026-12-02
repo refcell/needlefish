@@ -88,7 +88,7 @@ pub fn lookup_with_features(
         const upgrade = op_upgrade orelse return null;
         return if (upgrade.at_least(.fjord)) p256verify(3450) else null;
     }
-    if (features.post_quantum_precompiles) {
+    if (fork.at_least(.prague) and features.post_quantum_precompiles) {
         switch (number) {
             mldsa44_address => return mldsa_verify(crypto.pq.MlDsa44, mldsa44_base_gas),
             mldsa65_address => return mldsa_verify(crypto.pq.MlDsa65, mldsa65_base_gas),
@@ -574,4 +574,17 @@ test "precompiles: P256VERIFY on the Wycheproof secp256r1 vectors (Fjord and Osa
     }
     try std.testing.expect(count >= 230);
     try std.testing.expect(valid_count > 0 and valid_count < count);
+}
+
+test "precompiles: EIP-8355 ML-DSA precompiles require Prague or later fork" {
+    const enabled: Features = .{ .post_quantum_precompiles = true };
+    const addrs = [_]u16{ mldsa44_address, mldsa65_address, mldsa87_address };
+    for (addrs) |num| {
+        const addr = primitives.address_from_int(num);
+        try std.testing.expect(lookup_with_features(.cancun, null, enabled, addr) == null);
+        try std.testing.expect(lookup_with_features(.shanghai, null, enabled, addr) == null);
+        try std.testing.expect(lookup_with_features(.prague, null, enabled, addr) != null);
+        try std.testing.expect(lookup_with_features(.osaka, null, enabled, addr) != null);
+        try std.testing.expect(lookup_with_features(.prague, null, .{}, addr) == null);
+    }
 }

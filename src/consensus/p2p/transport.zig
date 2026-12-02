@@ -25,6 +25,7 @@ const io_module = @import("../../utilities/io/root.zig");
 const service_module = @import("service.zig");
 const connection_module = @import("libp2p/connection.zig");
 const pq_identity = @import("libp2p/pq_identity.zig");
+const pq = @import("../../common/crypto/pq/root.zig");
 const multiaddr = @import("peers/multiaddr.zig");
 const ip = @import("peers/ip.zig");
 const peer_id = @import("peers/peer_id.zig");
@@ -37,8 +38,10 @@ const Connection = connection_module.Connection;
 pub const Config = struct {
     listen: io_module.Address,
     identity_secret: [32]u8,
-    /// Seeds per-connection noise keys and ping payloads. Production passes OS entropy.
+    /// Fallback 64-bit seed for unit tests when `handshake_entropy` is null.
     seed: u64,
+    /// Independent 256-bit entropy for the forward-secret handshake CSPRNG.
+    handshake_entropy: ?[32]u8 = null,
     links_max: u32 = 32,
     tick_interval_ns: u64 = 50 * std.time.ns_per_ms,
     /// Largest gossip RPC (base/base `MAX_GOSSIP_SIZE`); bounds per-connection memory.
@@ -48,8 +51,79 @@ pub const Config = struct {
     discovery_listen: ?io_module.Address = null,
     /// Post-quantum Noise transport mode (`off`, `prefer`, or `require`).
     pq_mode: connection_module.PqMode = .off,
-    /// Optional 32-byte ML-DSA-87 PQ identity seed; null derives from `identity_secret`.
+    /// Optional 32-byte ML-DSA-87 PQ identity seed; null draws independently from the CSPRNG.
     pq_identity_seed: ?pq_identity.Seed = null,
+};
+
+/// Forward-secret 256-bit SHAKE256 CSPRNG for per-connection Noise and ML-KEM key material.
+///
+/// Every `fill` computes `out || next_key(32) = SHAKE256(key || counter || domain)` and
+/// immediately overwrites `key = next_key`, so compromising state cannot recover prior keys.
+pub const Csprng = struct {
+    pub const domain = "needlefish-transport-csprng-v1";
+    pub const key_length = 32;
+
+    key: [key_length]u8,
+    counter: u64 = 0,
+
+    pub fn init(entropy: [key_length]u8) Csprng {
+        assert(entropy.len == key_length);
+        var state: Csprng = .{ .key = entropy, .counter = 0 };
+        var empty: [0]u8 = .{};
+        state.fill(&empty);
+        assert(state.counter == 1);
+        return state;
+    }
+
+    /// Domain-separated fallback for unit tests that only supply a `u64` seed;
+    /// completely independent of `std.Random.DefaultPrng(seed)` used by discv5.
+    pub fn init_from_seed(seed: u64, identity_secret: [32]u8) Csprng {
+        assert(identity_secret.len == 32);
+        var xof = pq.shake.Shake256.init();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&xof));
+        xof.update(domain);
+        xof.update(":seed:");
+        var seed_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &seed_bytes, seed, .little);
+        xof.update(&seed_bytes);
+        xof.update(&identity_secret);
+        var key: [key_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        xof.squeeze(&key);
+        return init(key);
+    }
+
+    pub fn deinit(self: *Csprng) void {
+        std.crypto.secureZero(u8, &self.key);
+        self.counter = 0;
+        assert(self.counter == 0);
+        assert(std.mem.allEqual(u8, &self.key, 0));
+    }
+
+    pub fn fill(self: *Csprng, out: []u8) void {
+        assert(self.counter < std.math.maxInt(u64));
+        var xof = pq.shake.Shake256.init();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&xof));
+        var ctr_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ctr_bytes, self.counter, .little);
+        xof.update(&self.key);
+        xof.update(&ctr_bytes);
+        xof.update(domain);
+        if (out.len > 0) xof.squeeze(out);
+        var next_key: [key_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &next_key);
+        xof.squeeze(&next_key);
+        self.key = next_key;
+        self.counter += 1;
+        assert(self.counter > 0);
+    }
+
+    pub fn int_u64(self: *Csprng) u64 {
+        var bytes: [8]u8 = undefined;
+        defer std.crypto.secureZero(u8, &bytes);
+        self.fill(&bytes);
+        return std.mem.readInt(u64, &bytes, .little);
+    }
 };
 
 /// Datagrams moved each way per timer tick (bounds the work of one tick).
@@ -93,7 +167,11 @@ pub fn Transport(comptime IO: type) type {
         io: *IO,
         service: *Service,
         config: Config,
-        prng: std.Random.DefaultPrng,
+        csprng: Csprng,
+        /// Precomputed ML-DSA-87 identity keypair (computed once at init when `pq_mode != .off`).
+        pq_keypair: ?pq_identity.KeyPair = null,
+        /// Peer ML-DSA-87 key pins (explicit pre-pins + TOFU) blocking key swap & downgrade.
+        pq_pins: pq_identity.PqPinTable = .{},
         listener: IO.Fd = undefined,
         listen_address: io_module.Address = undefined,
         udp: ?IO.Fd = null,
@@ -117,6 +195,10 @@ pub fn Transport(comptime IO: type) type {
             dialed: u64 = 0,
             /// Connections established over post-quantum Noise (`/noise-pq/1.0.0`).
             pq_established: u64 = 0,
+            /// Connections rejected because a pinned peer presented a different ML-DSA-87 key.
+            pq_key_mismatches: u64 = 0,
+            /// Connections rejected because a pinned PQ peer tried to downgrade to `/noise`.
+            pq_downgrades_blocked: u64 = 0,
             dial_failures: u64 = 0,
             closed: u64 = 0,
             bytes_received: u64 = 0,
@@ -149,12 +231,28 @@ pub fn Transport(comptime IO: type) type {
             errdefer allocator.free(links);
             for (links) |*link| link.* = .{};
             const drain_buffer = try allocator.alloc(u8, config.gossip_frame_size_max);
+            var csprng = if (config.handshake_entropy) |entropy|
+                Csprng.init(entropy)
+            else
+                Csprng.init_from_seed(config.seed, config.identity_secret);
+            var pq_keypair: ?pq_identity.KeyPair = null;
+            if (config.pq_mode != .off) {
+                var pq_seed: pq_identity.Seed = config.pq_identity_seed orelse blk: {
+                    var generated: pq_identity.Seed = undefined;
+                    csprng.fill(&generated);
+                    break :blk generated;
+                };
+                defer std.crypto.secureZero(u8, &pq_seed);
+                pq_keypair = pq_identity.keypair_from_seed(&pq_seed);
+            }
             transport.* = .{
                 .allocator = allocator,
                 .io = io,
                 .service = service,
                 .config = config,
-                .prng = std.Random.DefaultPrng.init(config.seed),
+                .csprng = csprng,
+                .pq_keypair = pq_keypair,
+                .pq_pins = .{},
                 .links = links,
                 .drain_buffer = drain_buffer,
             };
@@ -167,8 +265,38 @@ pub fn Transport(comptime IO: type) type {
                 if (link.connection_live) link.connection.deinit();
                 if (link.fd_shut) transport.io.close_now(link.fd);
             }
+            transport.csprng.deinit();
+            if (transport.pq_keypair) |*kp| {
+                std.crypto.secureZero(u8, &kp.secret_key);
+            }
             transport.allocator.free(transport.drain_buffer);
             transport.allocator.free(transport.links);
+        }
+
+        /// Explicitly pins `peer` to `public_key`'s SHA3-256 ML-DSA-87 fingerprint.
+        pub fn pin_pq_peer(
+            transport: *Self,
+            peer: peer_id.PeerId,
+            public_key: *const pq_identity.PublicKey,
+        ) bool {
+            assert(public_key.len == pq_identity.public_key_length);
+            return transport.pq_pins.pin_public_key(peer, public_key);
+        }
+
+        /// Explicitly pins `peer` to a 32-byte SHA3-256 ML-DSA-87 public-key fingerprint.
+        pub fn pin_pq_fingerprint(
+            transport: *Self,
+            peer: peer_id.PeerId,
+            fingerprint: pq_identity.Fingerprint,
+        ) bool {
+            assert(fingerprint.len == 32);
+            return transport.pq_pins.pin(peer, fingerprint);
+        }
+
+        /// Pointer to this node's precomputed ML-DSA-87 public key, or null when PQ is off.
+        pub fn local_pq_public_key(transport: *const Self) ?*const pq_identity.PublicKey {
+            if (transport.pq_keypair) |*kp| return &kp.public_key;
+            return null;
         }
 
         /// After a simulated process crash (`SimIo.crash`): every descriptor is already
@@ -472,24 +600,30 @@ pub fn Transport(comptime IO: type) type {
         // ------------------------------------------------------------ connections
 
         fn open(transport: *Self, link: *Link, role: connection_module.Role) void {
-            const random = transport.prng.random();
             var config: connection_module.Config = .{
                 .identity_secret = transport.config.identity_secret,
                 .static_seed = undefined,
                 .ephemeral_seed = undefined,
-                .random_seed = random.int(u64),
+                .random_seed = transport.csprng.int_u64(),
                 .now_ns = transport.now_ns(),
                 .gossip_frame_size_max = transport.config.gossip_frame_size_max,
                 .gossip_send_queue_bytes = 2 * transport.config.gossip_frame_size_max,
                 .pq_mode = transport.config.pq_mode,
-                .pq_identity_seed = transport.config.pq_identity_seed,
+                .pq_keypair = if (transport.pq_keypair) |*kp| kp else null,
                 .pq_kem_seed = undefined,
                 .pq_encaps_seed = undefined,
             };
-            random.bytes(&config.static_seed);
-            random.bytes(&config.ephemeral_seed);
-            random.bytes(&config.pq_kem_seed);
-            random.bytes(&config.pq_encaps_seed);
+            defer {
+                std.crypto.secureZero(u8, &config.identity_secret);
+                std.crypto.secureZero(u8, &config.static_seed);
+                std.crypto.secureZero(u8, &config.ephemeral_seed);
+                std.crypto.secureZero(u8, &config.pq_kem_seed);
+                std.crypto.secureZero(u8, &config.pq_encaps_seed);
+            }
+            transport.csprng.fill(&config.static_seed);
+            transport.csprng.fill(&config.ephemeral_seed);
+            transport.csprng.fill(&config.pq_kem_seed);
+            transport.csprng.fill(&config.pq_encaps_seed);
             link.connection = Connection.init(transport.allocator, role, config) catch {
                 return transport.teardown(link);
             };
@@ -569,6 +703,18 @@ pub fn Transport(comptime IO: type) type {
             const now = transport.now_ns();
             switch (event) {
                 .established => |peer| {
+                    const remote_pq = link.connection.remote_pq_public_key_ptr();
+                    switch (transport.pq_pins.check_and_pin(peer, remote_pq)) {
+                        .ok => {},
+                        .key_mismatch => {
+                            transport.stats.pq_key_mismatches += 1;
+                            return transport.teardown(link);
+                        },
+                        .downgrade_blocked => {
+                            transport.stats.pq_downgrades_blocked += 1;
+                            return transport.teardown(link);
+                        },
+                    }
                     if (!transport.resolve_duplicate(link, &peer)) return transport.teardown(link);
                     const direction: @import("libp2p/connections.zig").Direction =
                         if (link.outbound) .outbound else .inbound;
@@ -772,4 +918,224 @@ const disc_endpoint = @import("disc/table.zig").Endpoint;
 
 test {
     _ = @import("transport_test.zig");
+}
+
+const testing = std.testing;
+const enr_module = @import("peers/enr.zig");
+const rollup_config_module = @import("../protocol/rollup_config.zig");
+const Prng = @import("../../testing/prng.zig").Prng;
+
+const SimNode = struct {
+    io: io_module.SimIo,
+    service: *Service,
+    transport: Transport(io_module.SimIo),
+    prng: Prng,
+    record: enr_module.Record,
+    secret: [32]u8,
+
+    fn init(
+        node: *SimNode,
+        world: *io_module.SimWorld,
+        rollup: *const rollup_config_module.RollupConfig,
+        host: [4]u8,
+        secret: [32]u8,
+        pq_mode: connection_module.PqMode,
+        pq_seed: ?pq_identity.Seed,
+        entropy_seed: u8,
+    ) !void {
+        const allocator = testing.allocator;
+        node.secret = secret;
+        node.prng = Prng.init(@as(u64, entropy_seed) + 101);
+        node.record = try enr_module.build(secret, .{
+            .ip4 = host,
+            .tcp = 9222,
+            .udp = 9000,
+            .opstack = .{ .chain_id = 8453 },
+        });
+        try io_module.SimIo.init(&node.io, allocator, world, .{
+            .host = io_module.Address.ip4(host, 0),
+        });
+        errdefer node.io.deinit();
+        node.service = try Service.create(allocator, .{
+            .rollup = rollup,
+            .unsafe_block_signer = .zero,
+            .disc = .{
+                .chain_id = 8453,
+                .lookup_interval_ns = 10 * std.time.ns_per_s,
+                .table = .{ .subnet_bucket_max = 0, .subnet_table_max = 0 },
+            },
+            .mcache = .{ .entries_max = 16, .arena_bytes = 64 * 1024 },
+            .accepted_bytes = 64 * 1024,
+        }, secret, node.record, node.prng.random());
+        errdefer node.service.destroy(allocator);
+        var entropy: [32]u8 = @splat(entropy_seed);
+        entropy[0] ^= 0xa5;
+        try node.transport.init(allocator, &node.io, node.service, .{
+            .listen = io_module.Address.ip4(host, 9222),
+            .identity_secret = secret,
+            .seed = entropy_seed,
+            .handshake_entropy = entropy,
+            .links_max = 8,
+            .gossip_frame_size_max = 64 * 1024,
+            .pq_mode = pq_mode,
+            .pq_identity_seed = pq_seed,
+        });
+        try node.transport.start();
+    }
+
+    fn deinit_after_stop(node: *SimNode) void {
+        node.transport.deinit();
+        node.service.destroy(testing.allocator);
+        node.io.deinit();
+    }
+};
+
+fn pump_sim_nodes(world: *io_module.SimWorld, nodes: []const *SimNode, steps: u32) void {
+    assert(steps > 0 and nodes.len > 0);
+    for (0..steps) |_| {
+        world.run_for_ns(10 * std.time.ns_per_ms);
+        for (nodes) |n| n.transport.execute_commands();
+    }
+}
+
+test "transport: Csprng is independent of DefaultPrng(seed) and forward-secret" {
+    const seed: u64 = 0x1234_5678_9abc_def0;
+    var secret: [32]u8 = @splat(0);
+    secret[31] = 0x07;
+    var default_prng = std.Random.DefaultPrng.init(seed);
+    var default_out: [32]u8 = undefined;
+    default_prng.random().bytes(&default_out);
+
+    var from_seed = Csprng.init_from_seed(seed, secret);
+    defer from_seed.deinit();
+    var csprng_out: [32]u8 = undefined;
+    from_seed.fill(&csprng_out);
+    try testing.expect(!std.mem.eql(u8, &default_out, &csprng_out));
+
+    // Forward secrecy: every fill ratchets the internal key and cannot reproduce prior output.
+    const entropy: [32]u8 = @splat(0x42);
+    var rng = Csprng.init(entropy);
+    const key_before = rng.key;
+    var out1: [32]u8 = undefined;
+    rng.fill(&out1);
+    const key_after_1 = rng.key;
+    try testing.expect(!std.mem.eql(u8, &key_before, &key_after_1));
+    var out2: [32]u8 = undefined;
+    rng.fill(&out2);
+    try testing.expect(!std.mem.eql(u8, &out1, &out2));
+    try testing.expect(!std.mem.eql(u8, &key_after_1, &rng.key));
+
+    // Re-seeding a fresh Csprng from post-call key cannot regenerate `out1`.
+    var post_compromise: Csprng = .{ .key = key_after_1, .counter = 1 };
+    var replay: [32]u8 = undefined;
+    post_compromise.fill(&replay);
+    try testing.expect(!std.mem.eql(u8, &out1, &replay));
+
+    rng.deinit();
+    try testing.expect(std.mem.allEqual(u8, &rng.key, 0));
+    try testing.expectEqual(@as(u64, 0), rng.counter);
+}
+
+test "transport: PqPinTable rejects quantum attacker key-swap impersonation" {
+    var world = try io_module.SimWorld.init(testing.allocator, .{ .seed = 71 });
+    defer world.deinit();
+    var rollup: rollup_config_module.RollupConfig = .{ .l2_chain_id = 8453 };
+    rollup.upgrades.set(.ecotone, 0);
+
+    var victim_secret: [32]u8 = @splat(0);
+    victim_secret[31] = 0x03;
+    var server_secret: [32]u8 = @splat(0);
+    server_secret[31] = 0x04;
+    const victim_pq_seed: pq_identity.Seed = @splat(0xaa);
+    const attacker_pq_seed: pq_identity.Seed = @splat(0xbb);
+
+    const server = try testing.allocator.create(SimNode);
+    defer testing.allocator.destroy(server);
+    try server.init(&world, &rollup, .{ 10, 1, 0, 1 }, server_secret, .prefer, null, 1);
+
+    // Server pins victim's classical PeerId to victim's legitimate ML-DSA-87 public key.
+    const victim_peer = peer_id.from_public_key(
+        try @import("peers/secp256k1.zig").public_key(victim_secret),
+    );
+    const victim_kp = pq_identity.keypair_from_seed(&victim_pq_seed);
+    try testing.expect(server.transport.pin_pq_peer(victim_peer, &victim_kp.public_key));
+
+    // Quantum attacker breaks victim's secp256k1 key and attaches a fresh ML-DSA-87 key.
+    const attacker = try testing.allocator.create(SimNode);
+    defer testing.allocator.destroy(attacker);
+    try attacker.init(
+        &world,
+        &rollup,
+        .{ 10, 1, 0, 2 },
+        victim_secret,
+        .require,
+        attacker_pq_seed,
+        2,
+    );
+    defer {
+        server.transport.stop();
+        attacker.transport.stop();
+        world.run_for_ns(50 * std.time.ns_per_ms);
+        attacker.deinit_after_stop();
+        server.deinit_after_stop();
+    }
+
+    const dial_addr = multiaddr.from_enr(&server.record).?;
+    attacker.service.dial(&dial_addr, attacker.io.now_realtime_ns());
+    pump_sim_nodes(&world, &.{ server, attacker }, 100);
+
+    try testing.expect(server.transport.stats.pq_key_mismatches >= 1);
+    try testing.expectEqual(@as(u32, 0), server.service.connected_count());
+}
+
+test "transport: PqPinTable blocks MITM downgrade of pinned PQ peer in prefer mode" {
+    var world = try io_module.SimWorld.init(testing.allocator, .{ .seed = 72 });
+    defer world.deinit();
+    var rollup: rollup_config_module.RollupConfig = .{ .l2_chain_id = 8453 };
+    rollup.upgrades.set(.ecotone, 0);
+
+    var server_secret: [32]u8 = @splat(0);
+    server_secret[31] = 0x05;
+    var peer_secret: [32]u8 = @splat(0);
+    peer_secret[31] = 0x06;
+    const peer_pq_seed: pq_identity.Seed = @splat(0xcc);
+
+    const server = try testing.allocator.create(SimNode);
+    defer testing.allocator.destroy(server);
+    try server.init(&world, &rollup, .{ 10, 2, 0, 1 }, server_secret, .prefer, null, 10);
+
+    const honest = try testing.allocator.create(SimNode);
+    defer testing.allocator.destroy(honest);
+    try honest.init(&world, &rollup, .{ 10, 2, 0, 2 }, peer_secret, .prefer, peer_pq_seed, 11);
+
+    const downgraded = try testing.allocator.create(SimNode);
+    defer testing.allocator.destroy(downgraded);
+    try downgraded.init(&world, &rollup, .{ 10, 2, 0, 3 }, peer_secret, .off, null, 12);
+    defer {
+        server.transport.stop();
+        honest.transport.stop();
+        downgraded.transport.stop();
+        world.run_for_ns(50 * std.time.ns_per_ms);
+        downgraded.deinit_after_stop();
+        honest.deinit_after_stop();
+        server.deinit_after_stop();
+    }
+
+    // First connection: legitimate PQ peer connects in `prefer` mode -> server TOFU-pins it.
+    const addr = multiaddr.from_enr(&server.record).?;
+    honest.service.dial(&addr, honest.io.now_realtime_ns());
+    pump_sim_nodes(&world, &.{ server, honest }, 100);
+    try testing.expect(server.transport.stats.pq_established >= 1);
+    try testing.expectEqual(@as(u32, 1), server.service.connected_count());
+
+    honest.transport.stop();
+    pump_sim_nodes(&world, &.{server}, 40);
+    try testing.expectEqual(@as(u32, 0), server.service.connected_count());
+
+    // Reconnect under active downgrade: same peer forced to classical `/noise` (pq_mode = .off).
+    downgraded.service.dial(&addr, downgraded.io.now_realtime_ns());
+    pump_sim_nodes(&world, &.{ server, downgraded }, 100);
+
+    try testing.expect(server.transport.stats.pq_downgrades_blocked >= 1);
+    try testing.expectEqual(@as(u32, 0), server.service.connected_count());
 }

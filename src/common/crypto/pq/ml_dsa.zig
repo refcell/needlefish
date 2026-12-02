@@ -981,8 +981,21 @@ fn sample_a_batch(
     inline for (0..lanes) |lane| assert(counts[lane] == n);
 }
 
+/// Branchless constant-time `2 - (nibble mod 5)` for `nibble in 0..15` (no secret-indexed LUT).
+inline fn ct_eta2_coeff(nibble: u8) i32 {
+    assert(nibble < 16);
+    var r: u64 = ct.barrier(nibble);
+    const ge5_a = ct.mask(@truncate(~((r -% 5) >> 63)));
+    r -%= 5 & ge5_a;
+    const ge5_b = ct.mask(@truncate(~((r -% 5) >> 63)));
+    r -%= 5 & ge5_b;
+    const coeff: i32 = 2 - @as(i32, @intCast(r));
+    assert(coeff >= -3 and coeff <= 2);
+    return coeff;
+}
+
 /// Branchless rejection sampling for secret polynomials (`eta = 2` or `eta = 4`).
-/// Writes into `out` (`n + 2` slots) without data-dependent branches on nibbles.
+/// Writes into `out` (`n + 2` slots) without data-dependent branches or secret-indexed LUTs.
 fn reject_eta_block(
     comptime eta: u8,
     block: *const [shake.Shake256.rate_bytes]u8,
@@ -992,14 +1005,13 @@ fn reject_eta_block(
     assert(count.* <= n);
     var idx = count.*;
     if (eta == 2) {
-        const mod5_lut = [16]i32{ 2, 1, 0, -1, -2, 2, 1, 0, -1, -2, 2, 1, 0, -1, -2, 0 };
         for (block) |byte| {
             if (idx >= n) break;
-            const t0: usize = byte & 0x0f;
-            const t1: usize = byte >> 4;
-            out[idx] = mod5_lut[t0];
+            const t0: u8 = byte & 0x0f;
+            const t1: u8 = byte >> 4;
+            out[idx] = ct_eta2_coeff(t0);
             idx += @intFromBool(t0 < 15);
-            out[idx] = mod5_lut[t1];
+            out[idx] = ct_eta2_coeff(t1);
             idx += @intFromBool(t1 < 15);
         }
     } else {
