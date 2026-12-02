@@ -202,6 +202,7 @@ pub const StepEnd = struct {
 pub const StaticWarmCache = struct {
     fork: Fork,
     upgrade: ?@import("op.zig").Upgrade,
+    post_quantum_precompiles: bool,
     warm: state_module.StaticWarm,
 };
 
@@ -442,8 +443,12 @@ pub const Evm = struct {
     /// state override made the address an ordinary account.
     fn is_precompile(evm: *const Evm, comptime fork: Fork, target: Address) bool {
         if (evm.state.is_ordinary(target)) return false;
-        return precompiles.lookup(fork, evm.op_upgrade(), target) != null or
-            native.lookup(evm.op_upgrade(), target) != null;
+        return precompiles.lookup_with_features(
+            fork,
+            evm.op_upgrade(),
+            evm.precompile_features(),
+            target,
+        ) != null or native.lookup(evm.op_upgrade(), target) != null;
     }
 
     /// Reports a failed deposit's top-level frame to the tracer, ending with `exit` and all
@@ -495,6 +500,11 @@ pub const Evm = struct {
     pub fn op_upgrade(evm: *const Evm) ?@import("op.zig").Upgrade {
         const context = evm.block.op orelse return null;
         return context.upgrade;
+    }
+
+    /// Block-level optional precompile feature gates.
+    pub fn precompile_features(evm: *const Evm) precompiles.Features {
+        return .{ .post_quantum_precompiles = evm.block.post_quantum_precompiles };
     }
 
     fn failed(gas_remaining: u64, exit: Exit) Step {
@@ -582,7 +592,12 @@ pub const Evm = struct {
         call: NativeCall,
     ) Error!?Step {
         if (evm.state.is_ordinary(request.target)) return null;
-        if (precompiles.lookup(fork, evm.op_upgrade(), request.target)) |precompile| {
+        if (precompiles.lookup_with_features(
+            fork,
+            evm.op_upgrade(),
+            evm.precompile_features(),
+            request.target,
+        )) |precompile| {
             return evm.run_precompile(precompile, request, checkpoint);
         }
         if (native.lookup(evm.op_upgrade(), request.target)) |contract| {

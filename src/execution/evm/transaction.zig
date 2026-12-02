@@ -331,29 +331,46 @@ pub fn warm_system_addresses(comptime fork: Fork, evm: *Evm) state_module.Error!
     evm.state.static_warm = .{};
     if (!fork.at_least(.berlin)) return;
     const op_upgrade = evm.op_upgrade();
+    const features = evm.precompile_features();
     const cached = if (evm.static_warm_cache) |cache|
-        cache.fork == fork and cache.upgrade == op_upgrade
+        cache.fork == fork and
+            cache.upgrade == op_upgrade and
+            cache.post_quantum_precompiles == features.post_quantum_precompiles
     else
         false;
     if (!cached) {
-        const warm = static_warm_set(fork, op_upgrade);
-        evm.static_warm_cache = .{ .fork = fork, .upgrade = op_upgrade, .warm = warm };
+        const warm = static_warm_set(fork, op_upgrade, features);
+        evm.static_warm_cache = .{
+            .fork = fork,
+            .upgrade = op_upgrade,
+            .post_quantum_precompiles = features.post_quantum_precompiles,
+            .warm = warm,
+        };
     }
     evm.state.static_warm = evm.static_warm_cache.?.warm;
     assert(evm.state.static_warm.coinbase == null);
     if (fork.at_least(.shanghai)) evm.state.static_warm.coinbase = evm.block.coinbase;
 }
 
-fn static_warm_set(comptime fork: Fork, op_upgrade: ?op.Upgrade) state_module.StaticWarm {
+fn static_warm_set(
+    comptime fork: Fork,
+    op_upgrade: ?op.Upgrade,
+    features: precompiles.Features,
+) state_module.StaticWarm {
     var warm: state_module.StaticWarm = .{ .natives = native.warm_addresses(op_upgrade) };
     var number: u32 = 1;
-    while (number <= 0x11) : (number += 1) {
+    while (number <= precompiles.low_address_max) : (number += 1) {
         const address = primitives.address_from_int(number);
-        if (precompiles.is_precompile(fork, op_upgrade, address)) {
+        if (precompiles.is_precompile_with_features(fork, op_upgrade, features, address)) {
             warm.precompiles |= @as(u32, 1) << @intCast(number);
         }
     }
-    warm.p256 = precompiles.is_precompile(fork, op_upgrade, primitives.address_from_int(0x100));
+    warm.p256 = precompiles.is_precompile_with_features(
+        fork,
+        op_upgrade,
+        features,
+        primitives.address_from_int(0x100),
+    );
     assert(warm.precompiles & 1 == 0);
     assert(warm.natives.len <= 16);
     return warm;

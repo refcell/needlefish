@@ -331,6 +331,9 @@ fn block(iterations: u32) u64 {
 }
 
 const keccak256 = @import("../../common/crypto/root.zig").keccak256;
+const pq = @import("../../common/crypto/root.zig").pq;
+const precompiles = @import("precompiles.zig");
+const op = @import("opcode.zig");
 const bench = @import("../../testing/bench.zig");
 const Case = bench.Case;
 
@@ -366,6 +369,70 @@ fn snailtracer(iterations: u32) u64 {
     }
     return gas_used;
 }
+
+fn mldsa_caller_code(comptime target: u8) [18]u8 {
+    return .{
+        op.CALLDATASIZE, op.PUSH0,  op.PUSH0, op.CALLDATACOPY,
+        op.PUSH1,        32,        op.PUSH0, op.CALLDATASIZE,
+        op.PUSH0,        op.PUSH1,  target,   op.GAS,
+        op.STATICCALL,   op.POP,    op.PUSH1, 32,
+        op.PUSH0,        op.RETURN,
+    };
+}
+
+fn MldsaBench(comptime Dsa: type, comptime target: u8) type {
+    const msg = "Hello world";
+    const input_len = Dsa.public_key_length + Dsa.signature_length + msg.len;
+    return struct {
+        var input: [input_len]u8 = undefined;
+        var ready = false;
+
+        fn init_input() []const u8 {
+            if (!ready) {
+                const seed: [32]u8 = @splat(target);
+                const kp = Dsa.keygen_deterministic(&seed);
+                const sig = Dsa.sign(&kp.secret_key, msg, null) catch @panic("bench: mldsa sign");
+                input[0..Dsa.public_key_length].* = kp.public_key;
+                input[Dsa.public_key_length..][0..Dsa.signature_length].* = sig;
+                input[Dsa.public_key_length + Dsa.signature_length ..].* = msg.*;
+                ready = true;
+            }
+            return &input;
+        }
+
+        fn run(iterations: u32) u64 {
+            assert(iterations > 0);
+            const h = harness();
+            const code = comptime mldsa_caller_code(target);
+            h.database.put_account(contract, 0, 1, &code) catch @panic("bench: put mldsa caller");
+            h.evm.block = .{ .post_quantum_precompiles = true };
+            defer h.evm.block = .{};
+            const calldata = init_input();
+            var gas_used: u64 = 0;
+            var iteration: u32 = 0;
+            while (iteration < iterations) : (iteration += 1) {
+                h.state.reset(h.database.interface());
+                h.state.begin_transaction();
+                transaction.warm_system_addresses(.osaka, &h.evm) catch @panic("bench: warm");
+                const outcome = h.evm.execute(.osaka, .{
+                    .kind = .call,
+                    .caller = caller,
+                    .target = contract,
+                    .input = calldata,
+                    .gas_limit = gas_limit,
+                }) catch @panic("bench: mldsa call");
+                assert(outcome.status == .success);
+                assert(outcome.output.len == 32 and outcome.output[31] == 1);
+                gas_used += gas_limit - outcome.gas_remaining;
+            }
+            return gas_used;
+        }
+    };
+}
+
+const bench_mldsa44 = MldsaBench(pq.MlDsa44, @intCast(precompiles.mldsa44_address)).run;
+const bench_mldsa65 = MldsaBench(pq.MlDsa65, @intCast(precompiles.mldsa65_address)).run;
+const bench_mldsa87 = MldsaBench(pq.MlDsa87, @intCast(precompiles.mldsa87_address)).run;
 
 const fixture_cases = [_]Case{
     .{ .name = "evm: snailtracer", .iterations = 20, .run = snailtracer },
@@ -409,6 +476,10 @@ pub const cases = [_]Case{
     .{ .name = "evm: erc20 transfer transaction", .iterations = 10_000, .run = erc20_transfer },
     // ~36M gas: 500 transfers + 500 erc20 transfers through the OP (Denim) tx envelope.
     .{ .name = "evm: block of 1000 transactions", .iterations = 20, .run = block },
+    // EIP-8355 ML-DSA verification precompiles via full EVM STATICCALL (11-byte message).
+    .{ .name = "evm/precompile mldsa44", .iterations = 100, .run = bench_mldsa44 },
+    .{ .name = "evm/precompile mldsa65", .iterations = 100, .run = bench_mldsa65 },
+    .{ .name = "evm/precompile mldsa87", .iterations = 100, .run = bench_mldsa87 },
 };
 
 test "evm bench: cases execute successfully" {

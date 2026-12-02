@@ -21,6 +21,8 @@ pub const BlockEnv = struct {
     blob_base_fee: u256 = 1,
     /// OP Stack / Base rules for this block; null runs plain Ethereum semantics.
     op: ?op.Context = null,
+    /// EIP-8355: enables post-quantum ML-DSA verification precompiles (0x12, 0x13, 0x14).
+    post_quantum_precompiles: bool = false,
 };
 
 /// Per-transaction values visible to the interpreter.

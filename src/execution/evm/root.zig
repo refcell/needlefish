@@ -36,6 +36,7 @@ pub const tx_check = @import("tx_check.zig");
 
 test {
     _ = @import("evm_test.zig");
+    _ = @import("eip8355_test.zig");
     _ = @import("coverage_edges.zig");
     _ = @import("op_test.zig");
     _ = @import("evm_fuzz.zig");

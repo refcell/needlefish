@@ -29,6 +29,34 @@ pub const Buffers = struct {
 
 pub const Precompile = *const fn (input: []const u8, gas_limit: u64, buffers: Buffers) Result;
 
+/// Highest low-numbered precompile address across all forks and optional features.
+pub const low_address_max: u16 = 0x14;
+
+/// EIP-8355 ML-DSA verification precompile addresses and gas constants.
+pub const mldsa44_address: u16 = 0x12;
+pub const mldsa65_address: u16 = 0x13;
+pub const mldsa87_address: u16 = 0x14;
+pub const mldsa44_base_gas: u64 = 6_500;
+pub const mldsa65_base_gas: u64 = 9_000;
+pub const mldsa87_base_gas: u64 = 13_500;
+pub const mldsa_word_gas: u64 = 6;
+
+/// Optional block-level precompile feature gates.
+pub const Features = struct {
+    post_quantum_precompiles: bool = false,
+};
+
+comptime {
+    assert(low_address_max < 32);
+    assert(mldsa44_address == 0x12 and mldsa65_address == 0x13 and mldsa87_address == 0x14);
+    assert(crypto.pq.MlDsa44.public_key_length == 1312);
+    assert(crypto.pq.MlDsa44.signature_length == 2420);
+    assert(crypto.pq.MlDsa65.public_key_length == 1952);
+    assert(crypto.pq.MlDsa65.signature_length == 3309);
+    assert(crypto.pq.MlDsa87.public_key_length == 2592);
+    assert(crypto.pq.MlDsa87.signature_length == 4627);
+}
+
 /// Highest precompile address number per fork (Osaka adds P256VERIFY at 0x100).
 fn last_address(comptime fork: Fork) u64 {
     if (fork.at_least(.prague)) return 0x11;
@@ -41,6 +69,16 @@ fn last_address(comptime fork: Fork) u64 {
 /// `op_upgrade` is the Base upgrade (null on Ethereum): Fjord adds RIP-7212 P256VERIFY,
 /// Granite/Isthmus/Jovian cap pairing and MSM input sizes.
 pub fn lookup(comptime fork: Fork, op_upgrade: ?op.Upgrade, address: Address) ?Precompile {
+    return lookup_with_features(fork, op_upgrade, .{}, address);
+}
+
+/// Like `lookup`, also checking optional block-level feature gates (e.g. EIP-8355).
+pub fn lookup_with_features(
+    comptime fork: Fork,
+    op_upgrade: ?op.Upgrade,
+    features: Features,
+    address: Address,
+) ?Precompile {
     for (address[0..18]) |b| {
         if (b != 0) return null;
     }
@@ -49,6 +87,14 @@ pub fn lookup(comptime fork: Fork, op_upgrade: ?op.Upgrade, address: Address) ?P
         if (fork.at_least(.osaka)) return p256verify(6900);
         const upgrade = op_upgrade orelse return null;
         return if (upgrade.at_least(.fjord)) p256verify(3450) else null;
+    }
+    if (features.post_quantum_precompiles) {
+        switch (number) {
+            mldsa44_address => return mldsa_verify(crypto.pq.MlDsa44, mldsa44_base_gas),
+            mldsa65_address => return mldsa_verify(crypto.pq.MlDsa65, mldsa65_base_gas),
+            mldsa87_address => return mldsa_verify(crypto.pq.MlDsa87, mldsa87_base_gas),
+            else => {},
+        }
     }
     if (number == 0 or number > last_address(fork)) return null;
     return switch (number) {
@@ -111,6 +157,15 @@ fn bls_capped(comptime address: Bls, op_upgrade: ?op.Upgrade) Precompile {
 
 pub fn is_precompile(comptime fork: Fork, op_upgrade: ?op.Upgrade, address: Address) bool {
     return lookup(fork, op_upgrade, address) != null;
+}
+
+pub fn is_precompile_with_features(
+    comptime fork: Fork,
+    op_upgrade: ?op.Upgrade,
+    features: Features,
+    address: Address,
+) bool {
+    return lookup_with_features(fork, op_upgrade, features, address) != null;
 }
 
 const bn254 = crypto.bn254;
@@ -278,6 +333,41 @@ fn p256verify(comptime cost: u64) Precompile {
             const word = crypto.precompile_p256verify(input) orelse {
                 return .{ .status = .success, .gas_used = cost };
             };
+            out[0..32].* = word;
+            return .{ .status = .success, .gas_used = cost, .output_len = 32 };
+        }
+    }.run;
+}
+
+/// EIP-8355 gas schedule: `base + 6 * ceil(msg_len / 32)` with saturating arithmetic.
+pub fn mldsa_gas(comptime Dsa: type, comptime base_gas: u64, input_len: usize) u64 {
+    const min_len: u64 = Dsa.public_key_length + Dsa.signature_length;
+    const len: u64 = @intCast(input_len);
+    const msg_len: u64 = len -| min_len;
+    const msg_words: u64 = (msg_len +| 31) / 32;
+    const cost: u64 = base_gas +| (mldsa_word_gas *| msg_words);
+    assert(cost >= base_gas);
+    assert((len <= min_len) == (cost == base_gas));
+    return cost;
+}
+
+/// EIP-8355 ML-DSA verification (0x12/0x13/0x14). Never reverts on invalid or short input:
+/// always writes 32 bytes (`0x00..01` valid, `0x00..00` otherwise) unless out of gas.
+fn mldsa_verify(comptime Dsa: type, comptime base_gas: u64) Precompile {
+    comptime {
+        assert(base_gas == mldsa44_base_gas or
+            base_gas == mldsa65_base_gas or
+            base_gas == mldsa87_base_gas);
+        assert(Dsa.public_key_length > 0 and Dsa.signature_length > 0);
+    }
+    return struct {
+        fn run(input: []const u8, gas_limit: u64, buffers: Buffers) Result {
+            const out = buffers.out;
+            assert(out.len >= 32);
+            const cost = mldsa_gas(Dsa, base_gas, input.len);
+            if (charge(gas_limit, cost)) |failure| return failure;
+            const word = Dsa.precompile_verify(input);
+            assert(word[31] == 0 or word[31] == 1);
             out[0..32].* = word;
             return .{ .status = .success, .gas_used = cost, .output_len = 32 };
         }
