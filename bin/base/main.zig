@@ -36,6 +36,7 @@ const state_check = @import("state_check.zig");
 const derive_check = @import("derive_check.zig");
 const https_bridge = @import("https_bridge.zig");
 const up = @import("up.zig");
+const pq = @import("pq.zig");
 
 const usage =
     \\usage: base <command> [args]
@@ -50,6 +51,7 @@ const usage =
     \\  node       execution node (--dev-l1 for a standalone L1 dev chain)
     \\  consensus  consensus (rollup) node: derivation, engine driving, optimism_* RPC
     \\  proof      fault-proof tooling (replay a recorded preimage archive)
+    \\  pq         post-quantum cryptography: keygen, sign, verify, encaps, decaps, audit
     \\  proposer   propose output-root dispute games
     \\  challenger dispute invalid output-root games, claim bonds
     \\  registrar  register TEE prover signers from Nitro attestations
@@ -115,6 +117,7 @@ test {
     _ = derive_check;
     _ = https_bridge;
     _ = up;
+    _ = pq;
     _ = @import("up.zig");
     _ = @import("up_check.zig");
     _ = @import("up_tar.zig");
@@ -175,6 +178,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, command, "proof")) {
         std.process.exit(try proof.main(init, args[2..]));
+    }
+    if (std.mem.eql(u8, command, "pq")) {
+        std.process.exit(try pq.main(init, args[2..]));
     }
     // Internal: el-run's stderr relay (`log_relay.zig`).
     if (std.mem.eql(u8, command, "log-relay")) std.process.exit(log_relay.main());

@@ -22,6 +22,7 @@ const usage =
     \\         [--sequencer [--sequencer.key-index N | --p2p.sequencer.key.path FILE]]
     \\         [--log.level LEVEL]
     \\         [--p2p.disabled | --p2p.NAME VALUE ...]
+    \\         [--p2p.pq.mode off|prefer|require] [--p2p.pq.seed.raw HEX]
     \\         [--upgrade-signal.contract ADDRESS] [--upgrade-signal.l1-block-tag TAG]
     \\         [--checkpoint.path FILE] [--safedb.path FILE]
     \\         [--metrics.enabled [--metrics.addr IP] [--metrics.port P]]
@@ -516,4 +517,48 @@ test "consensus: flags" {
     try std.testing.expectError(error.InvalidAddress, parse_url("http://1.2.3.4.5:1"));
     const address = try parse_url("http://10.0.0.1:8545/");
     try std.testing.expectEqual(@as(u8, 10), address.bytes[0]);
+}
+
+test "consensus: p2p pq flags" {
+    const required = [_][]const u8{
+        "--rollup-config", "r.json", "--l1", "http://127.0.0.1:1", "--l2", "http://127.0.0.1:2",
+        "--l2-jwt",        "j",
+    };
+    const defaults = try parse_flags(&required);
+    try std.testing.expectEqual(p2p.options.PqMode.off, defaults.p2p.pq_mode);
+    try std.testing.expect(defaults.p2p.pq_identity_seed == null);
+
+    const seed_hex = "0x" ++ "4242424242424242424242424242424242424242424242424242424242424242";
+    const required_pq = try parse_flags(&(required ++ [_][]const u8{
+        "--p2p.pq.mode=require", "--p2p.pq.seed.raw=" ++ seed_hex,
+    }));
+    try std.testing.expectEqual(p2p.options.PqMode.require, required_pq.p2p.pq_mode);
+    try std.testing.expectEqual(@as([32]u8, @splat(0x42)), required_pq.p2p.pq_identity_seed.?);
+
+    const ab_hex = "abababababababababababababababababababababababababababababababab";
+    const preferred_pq = try parse_flags(&(required ++ [_][]const u8{
+        "--p2p.pq.mode", "prefer", "--p2p.pq.seed.raw", ab_hex,
+    }));
+    try std.testing.expectEqual(p2p.options.PqMode.prefer, preferred_pq.p2p.pq_mode);
+    try std.testing.expectEqual(@as([32]u8, @splat(0xab)), preferred_pq.p2p.pq_identity_seed.?);
+
+    const off_pq = try parse_flags(&(required ++ [_][]const u8{"--p2p.pq.mode=off"}));
+    try std.testing.expectEqual(p2p.options.PqMode.off, off_pq.p2p.pq_mode);
+
+    try std.testing.expectError(
+        error.InvalidValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.mode=invalid"})),
+    );
+    try std.testing.expectError(
+        error.MissingValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.mode"})),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.seed.raw=deadbeef"})),
+    );
+    try std.testing.expectError(
+        error.MissingValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.seed.raw"})),
+    );
 }
