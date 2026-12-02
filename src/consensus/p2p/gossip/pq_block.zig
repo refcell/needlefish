@@ -8,6 +8,7 @@
 //!   payload        v1/v2: `ExecutionPayload` SSZ; v3/v4: `parent_beacon_block_root(32) || SSZ`
 //!   pq context     `"needlefish-pq-unsafe-block-v1"`
 //!   pq message     `chain_id(8 BE) || payload_hash(32)` (40 bytes)
+//!   canonical v    `secp256k1_sig[64]` MUST be `0` or `1` (rejects 27/28/EIP-155 re-encodings)
 //!
 //! Signing uses deterministic ML-DSA-87 (`noise = null`) so deterministic simulation
 //! testing (DST) produces bit-identical wire messages across runs.
@@ -135,7 +136,8 @@ pub fn decode_decompressed(version: Version, bytes: []const u8) DecodeError!Enve
 
 fn decode_fields(version: Version, bytes: []const u8) DecodeError!Envelope {
     if (bytes.len < decompressed_length_min(version)) return error.InvalidLength;
-    const y_parity = block.parse_v(bytes[64]) orelse return error.InvalidSignature;
+    if (bytes[64] > 1) return error.InvalidSignature;
+    const y_parity: u1 = @intCast(bytes[64]);
     const signed = bytes[hybrid_signature_length..];
     var parent_beacon_block_root: ?B256 = null;
     var ssz_bytes = signed;
@@ -344,6 +346,42 @@ test "pq_block: encode_signed round trips and verifies both classical and ML-DSA
         envelope.pq_signature[123] ^= 0x01;
         try testing.expect(block.recover_signer(&envelope.base, chain_id).?.eql(signer));
         try testing.expect(!verify_pq_signer(&envelope, chain_id, &kp.public_key));
+    }
+}
+
+test "pq_block: strict canonical v byte rejects non-canonical parity encodings" {
+    var prng = Prng.init(0x765f_6361);
+    var seed: [MlDsa87.seed_length]u8 = undefined;
+    prng.fill(&seed);
+    const kp = MlDsa87.keygen_deterministic(&seed);
+    const secp_secret = random_secp_secret(&prng);
+    var storage: [4096]u8 = undefined;
+    const payload = ssz.random_payload(&prng, .v3, &storage);
+    const root: B256 = .{ .bytes = @splat(0xaa) };
+    var compressor: snappy.Compressor = .{};
+    const scratch = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(scratch);
+    const out = try testing.allocator.alloc(u8, snappy.max_compressed_length(16384));
+    defer testing.allocator.free(out);
+    const raw_buf = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(raw_buf);
+    const message = try encode_signed(
+        8453,
+        secp_secret,
+        &kp.secret_key,
+        root,
+        payload,
+        scratch,
+        &compressor,
+        out,
+    );
+    const decompressed = try snappy.decompress(message, raw_buf, snappy.gossip_size_max);
+    try testing.expect(decompressed[64] <= 1);
+    const canonical = try decode_decompressed(.v3, decompressed);
+    try testing.expectEqual(@as(u1, @intCast(decompressed[64])), canonical.base.y_parity);
+    for ([_]u8{ 2, 27, 28, 35, 36, 255 }) |bad_v| {
+        raw_buf[64] = bad_v;
+        try testing.expectError(error.InvalidSignature, decode_decompressed(.v3, decompressed));
     }
 }
 

@@ -27,6 +27,13 @@ const rollup_config = @import("../../protocol/rollup_config.zig");
 pub const Router = router_module.Router;
 pub const Id = router_module.Id;
 pub const Slot = router_module.Slot;
+/// Post-quantum unsafe-block gossip mode:
+/// - `.off`: classical secp256k1 block topics only.
+/// - `.hybrid`: transition/dual-publish mode subscribing to both classical and PQ topics;
+///   classical and PQ seen-hash caches are isolated, and consensus MUST inspect
+///   `envelope.pq_authenticated` for post-quantum authentication guarantees.
+/// - `.require`: PQ-only mode; every accepted block passed ML-DSA-87 + secp256k1 validation
+///   (`envelope.pq_authenticated == true`).
 pub const PqGossipMode = enum { off, hybrid, require };
 
 const ns_per_s = std.time.ns_per_s;
@@ -77,6 +84,8 @@ pub const Stats = struct {
     pq_accepted: u64 = 0,
     pq_rejected: u64 = 0,
     pq_published: u64 = 0,
+    /// Hybrid-mode classical dual-publishes that failed after the PQ publish already succeeded.
+    hybrid_classical_publish_failed: u64 = 0,
     /// Messages that did not decode as a payload envelope (rejected before validation).
     decode_failed: u64 = 0,
     /// Validation attempts per block version (base/base `block_version`).
@@ -110,6 +119,8 @@ pub const BlockGossip = struct {
     /// The payload hash validation computed for each queued id, so `pop_block` does
     /// not hash the payload a second time.
     accepted_hashes: [accepted_max]primitives.B256 = undefined,
+    /// Whether each queued accepted block passed ML-DSA-87 PQ gossip validation.
+    accepted_is_pq: [accepted_max]bool = @splat(false),
     /// Set by `check` for the message it just accepted.
     checked_hash: primitives.B256 = undefined,
     accepted_head: u32 = 0,
@@ -267,7 +278,7 @@ pub const BlockGossip = struct {
                 .accept => {
                     gossip.stats.accepted += 1;
                     if (info.is_pq) gossip.stats.pq_accepted += 1;
-                    gossip.queue_accepted(&event, gossip.checked_hash);
+                    gossip.queue_accepted(&event, gossip.checked_hash, info.is_pq);
                 },
                 .reject => {
                     gossip.stats.rejected += 1;
@@ -377,6 +388,7 @@ pub const BlockGossip = struct {
         gossip: *BlockGossip,
         event: *const router_module.Event,
         payload_hash: primitives.B256,
+        is_pq: bool,
     ) void {
         const id = &event.id;
         // `check` just decoded these bytes from the router's cache.
@@ -393,6 +405,7 @@ pub const BlockGossip = struct {
         const tail = (gossip.accepted_head + gossip.accepted_count) % accepted_max;
         gossip.accepted[tail] = id.*;
         gossip.accepted_hashes[tail] = payload_hash;
+        gossip.accepted_is_pq[tail] = is_pq;
         gossip.accepted_count += 1;
         assert(gossip.accepted_count <= accepted_max);
     }
@@ -404,6 +417,7 @@ pub const BlockGossip = struct {
         while (gossip.accepted_count > 0) {
             const id = gossip.accepted[gossip.accepted_head];
             const payload_hash = gossip.accepted_hashes[gossip.accepted_head];
+            const is_pq = gossip.accepted_is_pq[gossip.accepted_head];
             gossip.accepted_head = (gossip.accepted_head + 1) % accepted_max;
             gossip.accepted_count -= 1;
             const entry = gossip.accepted_store.find(&id) orelse {
@@ -412,22 +426,28 @@ pub const BlockGossip = struct {
             };
             const data = gossip.accepted_store.data(entry);
             const info = gossip.topic_info(entry.topic);
+            assert(info.is_pq == is_pq);
             // The envelope borrows `scratch`, so the stored copy can go now; its bytes are
             // reclaimed when it reaches the store's head.
             gossip.accepted_store.forget(entry);
             assert(gossip.accepted_store.find(&id) == null);
             // Validation already decoded this exact message successfully.
-            if (info.is_pq) {
-                const envelope = pq_block.decode_known_hash(
+            if (is_pq) {
+                var envelope = pq_block.decode_known_hash(
                     info.version,
                     data,
                     scratch,
                     payload_hash,
                 ) catch unreachable;
+                envelope.base.pq_authenticated = true;
+                assert(envelope.base.pq_authenticated);
                 return envelope.base;
             }
-            return block.decode_known_hash(info.version, data, scratch, payload_hash) catch
+            var envelope = block.decode_known_hash(info.version, data, scratch, payload_hash) catch
                 unreachable;
+            envelope.pq_authenticated = false;
+            assert(!envelope.pq_authenticated);
+            return envelope;
         }
         return null;
     }
@@ -501,15 +521,19 @@ pub const BlockGossip = struct {
             &gossip.compressor,
             gossip.publish_output,
         );
-        const seen = &gossip.validator.seen;
-        if (seen.check(payload.block_number, payload.block_hash)) |_| {
-            seen.insert(payload.block_number, payload.block_hash);
+        const pq_seen = &gossip.validator.pq_seen;
+        if (pq_seen.check(payload.block_number, payload.block_hash)) |_| {
+            pq_seen.insert(payload.block_number, payload.block_hash);
         } else |_| {}
         const id = try gossip.router.publish(pq_topic, message, now_ns);
         gossip.stats.published += 1;
         gossip.stats.pq_published += 1;
         if (gossip.pq_mode == .hybrid) {
-            _ = try gossip.publish(secp_secret, parent_beacon_block_root, payload, now_ns);
+            // PQ already succeeded; do not fail the call if the classical dual-publish fails,
+            // so a caller retry never double-publishes on the PQ topic.
+            _ = gossip.publish(secp_secret, parent_beacon_block_root, payload, now_ns) catch {
+                gossip.stats.hybrid_classical_publish_failed += 1;
+            };
         }
         return id;
     }
@@ -653,7 +677,16 @@ test "gossip: PQ modes off, hybrid, require, key rotation, and PQ topic retireme
     defer testing.allocator.free(scratch);
     const popped = sub_r.pop_block(scratch).?;
     try testing.expect(popped.payload.block_hash.eql(payload.block_hash));
+    try testing.expect(popped.pq_authenticated);
     try testing.expectEqual(@as(u64, 1), sub_r.stats.pq_accepted);
+    // Partial-publish in `.hybrid` mode: if classical topic is unsubscribed after PQ succeeds,
+    // `publish_pq` still succeeds and records `hybrid_classical_publish_failed`.
+    _ = pub_h.router.unsubscribe(pub_h.topics[2], now_ns);
+    payload.block_number = 2;
+    payload.block_hash = try validity.block_hash(&rollup, &payload, root);
+    _ = try pub_h.publish_pq(secret, &kp.secret_key, root, payload, now_ns);
+    try testing.expectEqual(@as(u64, 2), pub_h.stats.pq_published);
+    try testing.expectEqual(@as(u64, 1), pub_h.stats.hybrid_classical_publish_failed);
     // Heartbeat already retired v1/v2 PQ topics past ecotones age window.
     try testing.expectEqual([4]u64{ 1, 1, 0, 0 }, sub_r.stats.retirements);
     try testing.expect(!sub_r.router.is_subscribed(sub_r.pq_topics[0].?));

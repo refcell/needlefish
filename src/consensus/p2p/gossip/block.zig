@@ -165,6 +165,8 @@ pub const Envelope = struct {
     payload: ExecutionPayload,
     /// keccak256 of the signed payload bytes (beacon root included for v3/v4).
     payload_hash: B256,
+    /// True when this block passed ML-DSA-87 PQ gossip validation; false for classical-only.
+    pq_authenticated: bool = false,
 };
 
 pub const DecodeError = snappy.Error || ssz.Error || error{

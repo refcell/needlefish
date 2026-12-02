@@ -88,9 +88,13 @@ pub const seen_heights_max: u32 = 1000;
 /// Distinct blocks accepted per height (base/base `MAX_BLOCKS_TO_KEEP`).
 pub const blocks_per_height_max: u32 = 5;
 
-/// Maps a validation result to gossipsub acceptance: only `BlockSeen` is Ignore.
+/// Maps a validation result to gossipsub acceptance: `BlockSeen` and unconfigured
+/// `PqSigner` are Ignore (so honest peers are never graylisted during rollout/rotation).
 pub fn acceptance(result: Error!void) Acceptance {
-    result catch |err| return if (err == error.BlockSeen) .ignore else .reject;
+    result catch |err| return switch (err) {
+        error.BlockSeen, error.PqSigner => .ignore,
+        else => .reject,
+    };
     return .accept;
 }
 
@@ -335,13 +339,16 @@ pub fn check_base_time(
     assert(expected_millis_part < 1_000);
 }
 
-/// Stateful validator: rollup config, current unsafe block signer, seen-hash table.
-/// About 170 KiB; keep it in long-lived memory.
+/// Stateful validator: rollup config, current unsafe block signers, and isolated classical/PQ
+/// seen-hash tables. About 340 KiB; keep it in long-lived memory.
 pub const Validator = struct {
     config: *const RollupConfig,
     unsafe_block_signer: Address,
     unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
     seen: SeenHashes = .{},
+    /// Dedicated seen-hash table for PQ topics so classical-only floods cannot trigger
+    /// `TooManyBlocks` against honest ML-DSA-87 blocks in `.hybrid` mode.
+    pq_seen: SeenHashes = .{},
 
     /// Validates `envelope` at local time `now_seconds` and records it as seen on success.
     pub fn validate(
@@ -350,31 +357,41 @@ pub const Validator = struct {
         now_seconds: u64,
     ) Error!void {
         const payload = &envelope.payload;
+        assert(payload.version == envelope.version);
         try check_timestamp(payload.timestamp, now_seconds);
         const chain_id = validator.config.l2_chain_id;
         const signer = block.recover_signer(envelope, chain_id) orelse return error.Signature;
         if (!signer.eql(validator.unsafe_block_signer)) return error.Signer;
-        try validator.validate_payload(envelope);
+        try validator.validate_payload(envelope, &validator.seen);
+        assert(validator.seen.len > 0 or seen_heights_max == 1);
     }
 
     /// Validates a PQ-authenticated `envelope` (classical secp256k1 + CNSA 2.0 ML-DSA-87)
-    /// at local time `now_seconds` and records it as seen on success.
+    /// at local time `now_seconds` and records it in `pq_seen` on success. Runs `pq_seen.check`
+    /// before public-key cryptography to prevent duplicate/flood CPU amplification.
     pub fn validate_pq(
         validator: *Validator,
         envelope: *const pq_block.Envelope,
         now_seconds: u64,
     ) Error!void {
         const payload = &envelope.base.payload;
+        assert(payload.version == envelope.base.version);
         try check_timestamp(payload.timestamp, now_seconds);
+        const pq_signer = &(validator.unsafe_block_pq_signer orelse return error.PqSigner);
+        try validator.pq_seen.check(payload.block_number, payload.block_hash);
         const chain_id = validator.config.l2_chain_id;
         const signer = block.recover_signer(&envelope.base, chain_id) orelse return error.Signature;
         if (!signer.eql(validator.unsafe_block_signer)) return error.Signer;
-        const pq_signer = &(validator.unsafe_block_pq_signer orelse return error.PqSigner);
         if (!pq_block.verify_pq_signer(envelope, chain_id, pq_signer)) return error.PqSignature;
-        try validator.validate_payload(&envelope.base);
+        try validator.validate_payload(&envelope.base, &validator.pq_seen);
+        assert(validator.pq_seen.len > 0 or seen_heights_max == 1);
     }
 
-    fn validate_payload(validator: *Validator, envelope: *const block.Envelope) Error!void {
+    fn validate_payload(
+        validator: *const Validator,
+        envelope: *const block.Envelope,
+        seen: *SeenHashes,
+    ) Error!void {
         const payload = &envelope.payload;
         assert(payload.version == envelope.version);
         const computed = try block_hash(
@@ -385,9 +402,9 @@ pub const Validator = struct {
         if (!computed.eql(payload.block_hash)) return error.BlockHash;
         try check_version_fields(validator.config, envelope);
         try check_base_time(validator.config, payload);
-        try validator.seen.check(payload.block_number, payload.block_hash);
-        validator.seen.insert(payload.block_number, payload.block_hash);
-        assert(validator.seen.len > 0 or seen_heights_max == 1);
+        try seen.check(payload.block_number, payload.block_hash);
+        seen.insert(payload.block_number, payload.block_hash);
+        assert(seen.len > 0 or seen_heights_max == 1);
     }
 };
 
@@ -954,9 +971,11 @@ test "validity: validate_pq enforces CNSA 2.0 ML-DSA-87 even with valid secp256k
         pq_out,
     );
     var envelope = try pq_block.decode(.v3, message, pq_decoded);
-    // Missing PQ signer fails with error.PqSigner.
+    // Missing PQ signer fails with error.PqSigner and maps to Ignore (no peer penalty).
     var validator = context.validator();
-    try testing.expectError(error.PqSigner, validator.validate_pq(&envelope, now_test));
+    const missing_signer = validator.validate_pq(&envelope, now_test);
+    try testing.expectError(error.PqSigner, missing_signer);
+    try testing.expectEqual(Acceptance.ignore, acceptance(missing_signer));
     try testing.expectEqual(
         Reason.invalid_pq_signature,
         reason_of(error.PqSigner, now_test, now_test),
@@ -980,10 +999,63 @@ test "validity: validate_pq enforces CNSA 2.0 ML-DSA-87 even with valid secp256k
     );
     var forged = try pq_block.decode(.v3, forged_msg, pq_decoded);
     forged.pq_signature[0] ^= 0x80;
-    try testing.expectError(error.PqSignature, validator.validate_pq(&forged, now_test));
+    const bad_pq = validator.validate_pq(&forged, now_test);
+    try testing.expectError(error.PqSignature, bad_pq);
+    try testing.expectEqual(Acceptance.reject, acceptance(bad_pq));
     try testing.expectEqual(
         Reason.invalid_pq_signature,
         reason_of(error.PqSignature, now_test, now_test),
     );
-    try testing.expectEqual(@as(u32, 1), validator.seen.len);
+    try testing.expectEqual(@as(u32, 1), validator.pq_seen.len);
+    try testing.expectEqual(@as(u32, 0), validator.seen.len);
+}
+
+test "validity: pq_seen is isolated from classical seen and checked before crypto" {
+    var context: TestContext = undefined;
+    try context.init(&.{.ecotone});
+    const seed: [pq.MlDsa87.seed_length]u8 = @splat(0x66);
+    const kp = pq.MlDsa87.keygen_deterministic(&seed);
+    var validator = context.validator();
+    validator.unsafe_block_pq_signer = kp.public_key;
+    // Flood 5 distinct classical blocks at height 99 to fill classical `seen`.
+    for (0..blocks_per_height_max) |index| {
+        var value = context.payload(.v3, 99);
+        value.gas_used = index + 1;
+        try context.rehash(&value);
+        const env = try context.sign(value);
+        try validator.validate(&env, now_test);
+    }
+    // A 6th classical block at height 99 fails with TooManyBlocks, but PQ height 99 still passes.
+    var extra_classical = context.payload(.v3, 99);
+    extra_classical.gas_used = 999;
+    try context.rehash(&extra_classical);
+    const sixth = try context.sign(extra_classical);
+    try testing.expectError(error.TooManyBlocks, validator.validate(&sixth, now_test));
+    const pq_scratch = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(pq_scratch);
+    const pq_out = try testing.allocator.alloc(u8, snappy.max_compressed_length(16384));
+    defer testing.allocator.free(pq_out);
+    const pq_decoded = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(pq_decoded);
+    var pq_payload = context.payload(.v3, 99);
+    pq_payload.gas_used = 500;
+    try context.rehash(&pq_payload);
+    const pq_msg = try pq_block.encode_signed(
+        chain_id_test,
+        context.secret,
+        &kp.secret_key,
+        TestContext.root_for(.v3),
+        pq_payload,
+        pq_scratch,
+        &context.compressor,
+        pq_out,
+    );
+    var pq_env = try pq_block.decode(.v3, pq_msg, pq_decoded);
+    try validator.validate_pq(&pq_env, now_test);
+    try testing.expectEqual(@as(u32, 1), validator.pq_seen.len);
+    // Corrupt both secp256k1 and ML-DSA-87 signatures on the already-seen block: early pq_seen
+    // check must return BlockSeen BEFORE signature verification runs.
+    pq_env.base.signature[0..32].* = @splat(0);
+    pq_env.pq_signature[0] ^= 0xff;
+    try testing.expectError(error.BlockSeen, validator.validate_pq(&pq_env, now_test));
 }
