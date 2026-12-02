@@ -15,6 +15,8 @@ const enr = @import("peers/enr.zig");
 const secp256k1 = @import("peers/secp256k1.zig");
 const pq_identity = @import("libp2p/pq_identity.zig");
 const ssz = @import("gossip/ssz_payload.zig");
+const gossip_block = @import("gossip/block.zig");
+const pq = @import("../../common/crypto/pq/root.zig");
 const validity = @import("gossip/validity.zig");
 const primitives = @import("../../common/primitives/root.zig");
 const common_secp256k1 = @import("../../common/crypto/secp256k1/root.zig");
@@ -68,10 +70,24 @@ const Pair = struct {
     flags: [2][3][64]u8,
     boot_flags: [2][enr.text_length_max + 16]u8,
     pq_mode_flag: ?[]const u8 = null,
+    pq_gossip_flag: ?[]const u8 = null,
+    pq_runtime: [2]network_module.PqRuntimeConfig = .{ .{}, .{} },
 
     fn init(pair: *Pair, family: Family, pq_mode_flag: ?[]const u8) !void {
+        return pair.init_with_pq(family, pq_mode_flag, null, .{ .{}, .{} });
+    }
+
+    fn init_with_pq(
+        pair: *Pair,
+        family: Family,
+        pq_mode_flag: ?[]const u8,
+        pq_gossip_flag: ?[]const u8,
+        pq_runtime: [2]network_module.PqRuntimeConfig,
+    ) !void {
         pair.family = family;
         pair.pq_mode_flag = pq_mode_flag;
+        pair.pq_gossip_flag = pq_gossip_flag;
+        pair.pq_runtime = pq_runtime;
         pair.io = try io_module.init_for_test();
         errdefer pair.io.deinit();
         pair.rollup = .{ .l2_chain_id = chain_id, .block_time = 2 };
@@ -93,7 +109,7 @@ const Pair = struct {
 
     fn init_network(pair: *Pair, index: usize) !void {
         const ports = pair.ports[index];
-        var arguments: [5][]const u8 = undefined;
+        var arguments: [6][]const u8 = undefined;
         var arg_count: usize = 4;
         arguments[0] = switch (pair.family) {
             .ip4 => "--p2p.listen.ip=127.0.0.1",
@@ -124,8 +140,12 @@ const Pair = struct {
             arguments[arg_count] = flag;
             arg_count += 1;
         }
+        if (pair.pq_gossip_flag) |flag| {
+            arguments[arg_count] = flag;
+            arg_count += 1;
+        }
         const options = try options_module.parse(arguments[0..arg_count]);
-        try pair.networks[index].init(
+        try pair.networks[index].init_pq(
             testing.allocator,
             &pair.io,
             &pair.rollup,
@@ -134,6 +154,7 @@ const Pair = struct {
             pair.signer,
             pair.prngs[index].random(),
             index,
+            pair.pq_runtime[index],
         );
     }
 
@@ -196,6 +217,32 @@ const Pair = struct {
         }
         return error.BlockNotDelivered;
     }
+
+    /// Publishes an ML-DSA-87 hybrid-signed block from `from` until the peer pops it with
+    /// `pq_authenticated == true`.
+    fn deliver_pq(
+        pair: *Pair,
+        from: usize,
+        pq_secret: *const pq.MlDsa87.SecretKey,
+        number: u64,
+        scratch: []u8,
+    ) !void {
+        assert(from < 2);
+        assert(pq_secret.len == pq.MlDsa87.secret_key_length);
+        for (0..10) |variant| {
+            const sent = try pair.payload(number, variant);
+            const network = &pair.networks[from];
+            _ = try network.publish_block_pq(pair.sequencer_key, pq_secret, beacon_root, sent);
+            try pair.run(500 * ns_per_ms);
+            while (pair.networks[1 - from].pop_block(scratch)) |envelope| {
+                if (envelope.payload.block_number == number) {
+                    try testing.expect(envelope.pq_authenticated);
+                    return;
+                }
+            }
+        }
+        return error.BlockNotDelivered;
+    }
 };
 
 test "p2p loopback: real UDP discovery, TCP libp2p, and gossip on the OS IO backend" {
@@ -208,6 +255,92 @@ test "p2p loopback: the same over IPv6 (::1)" {
 
 test "p2p loopback: post-quantum Noise XXhfs require mode over real OS sockets" {
     try expect_loopback(.ip4, "--p2p.pq.mode=require");
+}
+
+test "p2p loopback: post-quantum Noise XXhfs and ML-DSA-87 gossip require mode" {
+    const pq_seed: [32]u8 = @splat(0x73);
+    const pq_kp = pq.MlDsa87.keygen_deterministic(&pq_seed);
+    var entropy0: [32]u8 = @splat(0x19);
+    var entropy1: [32]u8 = @splat(0x8c);
+    entropy0[0] = 0xa1;
+    entropy1[0] = 0xb2;
+    const pair = try testing.allocator.create(Pair);
+    defer testing.allocator.destroy(pair);
+    try pair.init_with_pq(.ip4, "--p2p.pq.mode=require", "--p2p.pq.gossip=require", .{
+        .{ .handshake_entropy = entropy0, .unsafe_block_pq_signer = pq_kp.public_key },
+        .{ .handshake_entropy = entropy1, .unsafe_block_pq_signer = pq_kp.public_key },
+    });
+    defer pair.deinit();
+    try wait_connected(pair);
+    try expect_pq_established(pair);
+    const scratch = try testing.allocator.alloc(u8, 10 << 20);
+    defer testing.allocator.free(scratch);
+    try pair.deliver_pq(0, &pq_kp.secret_key, 11, scratch);
+    try pair.deliver_pq(1, &pq_kp.secret_key, 12, scratch);
+    try testing.expect(pair.networks[0].service.gossip.stats.pq_published >= 1);
+    try testing.expect(pair.networks[1].service.gossip.stats.pq_accepted >= 1);
+    try expect_forged_blocks_rejected(pair, scratch);
+}
+
+fn wait_connected(pair: *Pair) !void {
+    const start = pair.io.now_realtime_ns();
+    while (!pair.connected()) {
+        if (pair.io.now_realtime_ns() - start > connect_deadline_ns) {
+            return error.NotConnected;
+        }
+        try pair.run(100 * ns_per_ms);
+    }
+    assert(pair.connected());
+    for (&pair.networks) |*network| {
+        try testing.expect(network.transport.stats.datagrams_received > 0);
+        try testing.expect(network.transport.stats.datagrams_sent > 0);
+        try testing.expectEqual(@as(u64, 0), network.transport.stats.datagram_receive_errors);
+    }
+}
+
+fn expect_forged_blocks_rejected(pair: *Pair, scratch: []u8) !void {
+    assert(pair.networks[0].options.pq_gossip == .require);
+    assert(pair.networks[1].options.pq_gossip == .require);
+    const forged_classical = try pair.payload(13, 0);
+    // Classical-only outbound publish is refused in PQ require mode.
+    try testing.expectError(
+        error.NotSubscribed,
+        pair.networks[0].publish_block(pair.sequencer_key, beacon_root, forged_classical),
+    );
+    // Even if a classical-only signed block is injected onto the PQ topic over the wire,
+    // the remote peer rejects it and never queues it for consensus.
+    const rejected_before = pair.networks[1].service.gossip.stats.pq_rejected;
+    const sender_gossip = pair.networks[0].service.gossip;
+    const raw_classical = try gossip_block.encode_signed(
+        chain_id,
+        pair.sequencer_key,
+        beacon_root,
+        forged_classical,
+        sender_gossip.publish_scratch,
+        &sender_gossip.compressor,
+        sender_gossip.publish_output,
+    );
+    const pq_v3_topic = sender_gossip.pq_topics[2].?;
+    _ = try sender_gossip.router.publish(pq_v3_topic, raw_classical, pair.io.now_realtime_ns());
+    pair.networks[0].transport.pump_all();
+    try pair.run(300 * ns_per_ms);
+    try testing.expect(pair.networks[1].service.gossip.stats.pq_rejected > rejected_before);
+    try testing.expect(pair.networks[1].pop_block(scratch) == null);
+    // A quantum adversary with the classical key but wrong ML-DSA-87 key is also rejected.
+    const rejected_after_classical = pair.networks[1].service.gossip.stats.pq_rejected;
+    const wrong_seed: [32]u8 = @splat(0xee);
+    const wrong_kp = pq.MlDsa87.keygen_deterministic(&wrong_seed);
+    const forged_pq = try pair.payload(14, 0);
+    _ = try pair.networks[0].publish_block_pq(
+        pair.sequencer_key,
+        &wrong_kp.secret_key,
+        beacon_root,
+        forged_pq,
+    );
+    try pair.run(300 * ns_per_ms);
+    const pq_rejected = pair.networks[1].service.gossip.stats.pq_rejected;
+    try testing.expect(pq_rejected > rejected_after_classical);
+    try testing.expect(pair.networks[1].pop_block(scratch) == null);
 }
 
 fn expect_loopback(family: Family, pq_mode_flag: ?[]const u8) !void {

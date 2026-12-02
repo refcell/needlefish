@@ -23,6 +23,8 @@ const usage =
     \\         [--log.level LEVEL]
     \\         [--p2p.disabled | --p2p.NAME VALUE ...]
     \\         [--p2p.pq.mode off|prefer|require] [--p2p.pq.seed.raw HEX]
+    \\         [--p2p.pq.gossip off|hybrid|require]
+    \\         [--p2p.pq.unsafe-block-signer.path FILE] [--p2p.pq.sequencer.key.path FILE]
     \\         [--upgrade-signal.contract ADDRESS] [--upgrade-signal.l1-block-tag TAG]
     \\         [--checkpoint.path FILE] [--safedb.path FILE]
     \\         [--metrics.enabled [--metrics.addr IP] [--metrics.port P]]
@@ -277,7 +279,8 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
         .sink = log.stderr_sink(),
         .time = .{ .context = &os_io, .now_ns = now_ns },
     };
-    const p2p_config = try p2p_settings(init, &flags, &rollup, &logger);
+    var p2p_config = try p2p_settings(init, &flags, &rollup, &logger);
+    errdefer scrub_p2p_config(&p2p_config);
     const addresses = server_addresses(&flags);
     const node = try init.gpa.create(Node);
     defer init.gpa.destroy(node);
@@ -308,6 +311,7 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
         .ws_address = addresses.ws,
         .metrics_address = addresses.metrics,
     });
+    scrub_p2p_config(&p2p_config);
     defer node.deinit();
     _ = try node.start();
     logger.log(.info, "consensus", "started", .{
@@ -384,31 +388,137 @@ fn p2p_settings(
         logger.log(.warn, "consensus", "p2p disabled: no unsafe block signer", .{});
         return null;
     };
+    var pq_seq: ?PqSequencerKey = if (flags.sequencer) blk: {
+        if (flags.p2p.pq_sequencer_key_path) |path| {
+            break :blk try read_pq_sequencer_key(init, path);
+        }
+        break :blk null;
+    } else null;
+    defer if (pq_seq) |*loaded| std.crypto.secureZero(u8, &loaded.secret);
+    const pq_signer: ?base.common.crypto.pq.MlDsa87.PublicKey =
+        if (flags.p2p.pq_unsafe_block_signer_path) |path|
+            try read_pq_public_key(init, path)
+        else if (pq_seq) |loaded|
+            loaded.public
+        else
+            null;
     var key_buffer: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buffer);
     const key_file = if (flags.p2p.priv_path) |path|
         try Io.Dir.cwd().readFile(init.io, path, &key_buffer)
     else
         null;
+    var handshake_entropy: [32]u8 = undefined;
+    init.io.random(&handshake_entropy);
+    defer std.crypto.secureZero(u8, &handshake_entropy);
     var seed_bytes: [8]u8 = undefined;
     init.io.random(&seed_bytes);
+    defer std.crypto.secureZero(u8, &seed_bytes);
     const seed = std.mem.readInt(u64, &seed_bytes, .little);
     var prng = std.Random.DefaultPrng.init(seed);
+    std.debug.assert(handshake_entropy.len == 32);
+    std.debug.assert(!flags.p2p_disabled);
     return .{
         .options = flags.p2p,
         .node_secret = try p2p.network.node_secret(&flags.p2p, key_file, prng.random()),
         .unsafe_block_signer = signer,
         .sequencer_key = sequencer_key,
         .seed = seed,
+        .handshake_entropy = handshake_entropy,
+        .unsafe_block_pq_signer = pq_signer,
+        .sequencer_pq_secret = if (pq_seq) |loaded| loaded.secret else null,
     };
+}
+
+fn scrub_p2p_config(config: *?consensus.service.node.P2p) void {
+    if (config.*) |*p2p_cfg| {
+        if (p2p_cfg.handshake_entropy) |*entropy| {
+            std.crypto.secureZero(u8, entropy);
+            p2p_cfg.handshake_entropy = null;
+        }
+        if (p2p_cfg.sequencer_pq_secret) |*secret| {
+            std.crypto.secureZero(u8, secret);
+            p2p_cfg.sequencer_pq_secret = null;
+        }
+        if (p2p_cfg.sequencer_key) |*key| {
+            std.crypto.secureZero(u8, key);
+            p2p_cfg.sequencer_key = null;
+        }
+        std.crypto.secureZero(u8, &p2p_cfg.node_secret);
+        std.debug.assert(p2p_cfg.handshake_entropy == null);
+        std.debug.assert(p2p_cfg.sequencer_pq_secret == null);
+    }
 }
 
 /// A 32-byte hex key file (optional `0x`, surrounding whitespace ignored).
 fn read_sequencer_key(init: std.process.Init, path: []const u8) ![32]u8 {
     var buffer: [128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
     const text = try Io.Dir.cwd().readFile(init.io, path, &buffer);
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     std.debug.assert(trimmed.len <= buffer.len);
     return base.common.primitives.hex.decode_array(32, trimmed);
+}
+
+const PqSequencerKey = struct {
+    secret: base.common.crypto.pq.MlDsa87.SecretKey,
+    public: ?base.common.crypto.pq.MlDsa87.PublicKey = null,
+};
+
+/// Parses a hex ML-DSA-87 public key (2592 bytes, optional `0x`, surrounding whitespace).
+fn parse_pq_public_key_hex(text: []const u8) !base.common.crypto.pq.MlDsa87.PublicKey {
+    const MlDsa87 = base.common.crypto.pq.MlDsa87;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    std.debug.assert(trimmed.len <= text.len);
+    const key = try base.common.primitives.hex.decode_array(MlDsa87.public_key_length, trimmed);
+    std.debug.assert(key.len == MlDsa87.public_key_length);
+    return key;
+}
+
+/// Reads a hex ML-DSA-87 public key file (2592 bytes).
+fn read_pq_public_key(
+    init: std.process.Init,
+    path: []const u8,
+) !base.common.crypto.pq.MlDsa87.PublicKey {
+    const MlDsa87 = base.common.crypto.pq.MlDsa87;
+    var buffer: [MlDsa87.public_key_length * 2 + 128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const text = try Io.Dir.cwd().readFile(init.io, path, &buffer);
+    std.debug.assert(text.len <= buffer.len);
+    return parse_pq_public_key_hex(text);
+}
+
+/// Parses a hex ML-DSA-87 secret key (4896 bytes) or 32-byte seed expanded deterministically.
+fn parse_pq_sequencer_key_hex(text: []const u8) !PqSequencerKey {
+    const MlDsa87 = base.common.crypto.pq.MlDsa87;
+    const hex = base.common.primitives.hex;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const byte_len = try hex.decoded_length(trimmed);
+    if (byte_len == MlDsa87.secret_key_length) {
+        var sk = try hex.decode_array(MlDsa87.secret_key_length, trimmed);
+        defer std.crypto.secureZero(u8, &sk);
+        std.debug.assert(sk.len == MlDsa87.secret_key_length);
+        return .{ .secret = sk };
+    }
+    if (byte_len == MlDsa87.seed_length) {
+        var seed = try hex.decode_array(MlDsa87.seed_length, trimmed);
+        defer std.crypto.secureZero(u8, &seed);
+        var kp = MlDsa87.keygen_deterministic(&seed);
+        defer std.crypto.secureZero(u8, &kp.secret_key);
+        std.debug.assert(kp.secret_key.len == MlDsa87.secret_key_length);
+        return .{ .secret = kp.secret_key, .public = kp.public_key };
+    }
+    return error.InvalidLength;
+}
+
+/// Reads a hex ML-DSA-87 secret key (4896 bytes) or 32-byte seed file.
+fn read_pq_sequencer_key(init: std.process.Init, path: []const u8) !PqSequencerKey {
+    const MlDsa87 = base.common.crypto.pq.MlDsa87;
+    var buffer: [MlDsa87.secret_key_length * 2 + 128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const text = try Io.Dir.cwd().readFile(init.io, path, &buffer);
+    std.debug.assert(text.len <= buffer.len);
+    return parse_pq_sequencer_key_hex(text);
 }
 
 test "consensus: flags" {
@@ -561,4 +671,79 @@ test "consensus: p2p pq flags" {
         error.MissingValue,
         parse_flags(&(required ++ [_][]const u8{"--p2p.pq.seed.raw"})),
     );
+    try std.testing.expectEqual(p2p.options.PqGossipMode.off, defaults.p2p.pq_gossip);
+    try std.testing.expect(defaults.p2p.pq_unsafe_block_signer_path == null);
+    try std.testing.expect(defaults.p2p.pq_sequencer_key_path == null);
+
+    const pq_gossip_req = try parse_flags(&(required ++ [_][]const u8{
+        "--p2p.pq.gossip=require",
+        "--p2p.pq.unsafe-block-signer.path=pq_signer.pk",
+        "--p2p.pq.sequencer.key.path=pq_seq.sk",
+    }));
+    try std.testing.expectEqual(p2p.options.PqGossipMode.require, pq_gossip_req.p2p.pq_gossip);
+    try std.testing.expectEqualStrings(
+        "pq_signer.pk",
+        pq_gossip_req.p2p.pq_unsafe_block_signer_path.?,
+    );
+    try std.testing.expectEqualStrings(
+        "pq_seq.sk",
+        pq_gossip_req.p2p.pq_sequencer_key_path.?,
+    );
+
+    const pq_gossip_hybrid = try parse_flags(&(required ++ [_][]const u8{
+        "--p2p.pq.gossip",                   "hybrid",
+        "--p2p.pq.unsafe-block-signer.path", "signer.hex",
+        "--p2p.pq.sequencer.key.path",       "seed.hex",
+    }));
+    try std.testing.expectEqual(p2p.options.PqGossipMode.hybrid, pq_gossip_hybrid.p2p.pq_gossip);
+    try std.testing.expectEqualStrings(
+        "signer.hex",
+        pq_gossip_hybrid.p2p.pq_unsafe_block_signer_path.?,
+    );
+    try std.testing.expectEqualStrings(
+        "seed.hex",
+        pq_gossip_hybrid.p2p.pq_sequencer_key_path.?,
+    );
+
+    try std.testing.expectError(
+        error.InvalidValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.gossip=bogus"})),
+    );
+    try std.testing.expectError(
+        error.MissingValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.gossip"})),
+    );
+    try std.testing.expectError(
+        error.MissingValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.unsafe-block-signer.path"})),
+    );
+    try std.testing.expectError(
+        error.MissingValue,
+        parse_flags(&(required ++ [_][]const u8{"--p2p.pq.sequencer.key.path"})),
+    );
+
+    // Verify hex decoding for ML-DSA-87 public keys, 4896-byte secret keys, and 32-byte seeds.
+    const MlDsa87 = base.common.crypto.pq.MlDsa87;
+    const test_seed: [32]u8 = @splat(0x5a);
+    const expected_kp = MlDsa87.keygen_deterministic(&test_seed);
+    var pk_hex: [MlDsa87.public_key_length * 2 + 3]u8 = undefined;
+    pk_hex[0] = '0';
+    pk_hex[1] = 'x';
+    _ = std.fmt.bufPrint(pk_hex[2..], "{x}\n", .{&expected_kp.public_key}) catch unreachable;
+    const parsed_pk = try parse_pq_public_key_hex(&pk_hex);
+    try std.testing.expectEqualSlices(u8, &expected_kp.public_key, &parsed_pk);
+    var sk_hex: [MlDsa87.secret_key_length * 2]u8 = undefined;
+    _ = std.fmt.bufPrint(&sk_hex, "{x}", .{&expected_kp.secret_key}) catch unreachable;
+    var parsed_sk = try parse_pq_sequencer_key_hex(&sk_hex);
+    defer std.crypto.secureZero(u8, &parsed_sk.secret);
+    try std.testing.expectEqualSlices(u8, &expected_kp.secret_key, &parsed_sk.secret);
+    try std.testing.expect(parsed_sk.public == null);
+    var seed_hex_buf: [66]u8 = undefined;
+    _ = std.fmt.bufPrint(&seed_hex_buf, "0x{x}", .{&test_seed}) catch unreachable;
+    var parsed_from_seed = try parse_pq_sequencer_key_hex(&seed_hex_buf);
+    defer std.crypto.secureZero(u8, &parsed_from_seed.secret);
+    try std.testing.expectEqualSlices(u8, &expected_kp.secret_key, &parsed_from_seed.secret);
+    try std.testing.expectEqualSlices(u8, &expected_kp.public_key, &parsed_from_seed.public.?);
+    try std.testing.expectError(error.InvalidLength, parse_pq_public_key_hex("deadbeef"));
+    try std.testing.expectError(error.InvalidLength, parse_pq_sequencer_key_hex("deadbeef"));
 }

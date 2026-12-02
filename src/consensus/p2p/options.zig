@@ -15,6 +15,8 @@ const connection_module = @import("libp2p/connection.zig");
 const pq_identity = @import("libp2p/pq_identity.zig");
 
 pub const PqMode = connection_module.PqMode;
+const gossip_handler = @import("gossip/handler.zig");
+pub const PqGossipMode = gossip_handler.PqGossipMode;
 
 pub const bootnodes_max = 64;
 
@@ -68,6 +70,14 @@ pub const Options = struct {
     pq_mode: PqMode = .off,
     /// Optional 32-byte ML-DSA-87 PQ identity seed (`--p2p.pq.seed.raw=<64-hex-chars>`).
     pq_identity_seed: ?pq_identity.Seed = null,
+    /// Post-quantum unsafe-block gossip mode (`--p2p.pq.gossip=off|hybrid|require`).
+    pq_gossip: PqGossipMode = .off,
+    /// Hex ML-DSA-87 public key file (2592 bytes) for PQ unsafe-block validation
+    /// (`--p2p.pq.unsafe-block-signer.path=<file>`).
+    pq_unsafe_block_signer_path: ?[]const u8 = null,
+    /// Hex ML-DSA-87 secret key (4896 bytes) or 32-byte seed file for PQ sequencer signing
+    /// (`--p2p.pq.sequencer.key.path=<file>`).
+    pq_sequencer_key_path: ?[]const u8 = null,
 
     pub fn bootnode_slice(options: *const Options) []const []const u8 {
         assert(options.bootnodes_count <= bootnodes_max);
@@ -217,6 +227,15 @@ fn apply(options: *Options, name: []const u8, value: ?[]const u8) Error!void {
     } else if (eql(name, "pq.seed.raw")) {
         options.pq_identity_seed = pq_identity.parse_seed_hex(text) catch
             return error.InvalidValue;
+    } else if (eql(name, "pq.gossip")) {
+        options.pq_gossip = std.meta.stringToEnum(PqGossipMode, text) orelse
+            return error.InvalidValue;
+    } else if (eql(name, "pq.unsafe-block-signer.path")) {
+        if (text.len == 0) return error.InvalidValue;
+        options.pq_unsafe_block_signer_path = text;
+    } else if (eql(name, "pq.sequencer.key.path")) {
+        if (text.len == 0) return error.InvalidValue;
+        options.pq_sequencer_key_path = text;
     } else return error.UnknownFlag;
 }
 
@@ -405,6 +424,40 @@ test "options: post-quantum mode and seed flags" {
     try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.mode=invalid"}));
     try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.seed.raw=abcd"}));
     try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.seed.raw=zz"}));
+}
+
+test "options: post-quantum gossip and key path flags" {
+    const defaults = try parse(&.{});
+    try testing.expectEqual(PqGossipMode.off, defaults.pq_gossip);
+    try testing.expect(defaults.pq_unsafe_block_signer_path == null);
+    try testing.expect(defaults.pq_sequencer_key_path == null);
+    const required = try parse(&.{
+        "--p2p.pq.gossip=require",
+        "--p2p.pq.unsafe-block-signer.path=pq_signer.pk",
+        "--p2p.pq.sequencer.key.path=pq_seq.sk",
+    });
+    try testing.expectEqual(PqGossipMode.require, required.pq_gossip);
+    try testing.expectEqualStrings("pq_signer.pk", required.pq_unsafe_block_signer_path.?);
+    try testing.expectEqualStrings("pq_seq.sk", required.pq_sequencer_key_path.?);
+    const hybrid = try parse(&.{
+        "--p2p.pq.gossip",
+        "hybrid",
+        "--p2p.pq.unsafe-block-signer.path",
+        "signer.hex",
+        "--p2p.pq.sequencer.key.path",
+        "seed.hex",
+    });
+    try testing.expectEqual(PqGossipMode.hybrid, hybrid.pq_gossip);
+    try testing.expectEqualStrings("signer.hex", hybrid.pq_unsafe_block_signer_path.?);
+    try testing.expectEqualStrings("seed.hex", hybrid.pq_sequencer_key_path.?);
+    const off = try parse(&.{"--p2p.pq.gossip=off"});
+    try testing.expectEqual(PqGossipMode.off, off.pq_gossip);
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.gossip=invalid"}));
+    try testing.expectError(error.MissingValue, parse(&.{"--p2p.pq.gossip"}));
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.unsafe-block-signer.path="}));
+    try testing.expectError(error.MissingValue, parse(&.{"--p2p.pq.unsafe-block-signer.path"}));
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.sequencer.key.path="}));
+    try testing.expectError(error.MissingValue, parse(&.{"--p2p.pq.sequencer.key.path"}));
 }
 
 test "options: bootnodes file as lines or a JSON array" {

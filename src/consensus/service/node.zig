@@ -42,6 +42,7 @@ const secp256k1 = @import("../p2p/peers/secp256k1.zig");
 const enr = @import("../p2p/peers/enr.zig");
 const snappy = @import("../p2p/gossip/snappy.zig");
 const primitives = @import("../../common/primitives/root.zig");
+const pq = @import("../../common/crypto/pq/root.zig");
 const gossip_bridge = @import("gossip_bridge.zig");
 const engine_json = @import("../sources/engine_json.zig");
 const signer_watcher = @import("signer_watcher.zig");
@@ -78,6 +79,12 @@ pub const P2p = struct {
     sequencer_key: ?[32]u8 = null,
     /// Seeds connection keys and the service's randomness; from OS entropy in production.
     seed: u64,
+    /// Independent 256-bit OS entropy for forward-secret Noise/ML-KEM handshakes.
+    handshake_entropy: ?[32]u8 = null,
+    /// Optional ML-DSA-87 public key for post-quantum unsafe-block gossip validation.
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
+    /// Optional ML-DSA-87 secret key for post-quantum sequencer signing; null on verifiers.
+    sequencer_pq_secret: ?pq.MlDsa87.SecretKey = null,
 };
 
 /// The L1 `ProtocolVersions` upgrade-signal contract (base/base `--upgrade-signal.*`): the
@@ -426,6 +433,7 @@ pub fn Node(comptime IO: type) type {
                 .gossip_arena = .init(allocator),
             };
             errdefer node.safe_db.deinit(allocator);
+            errdefer node.scrub_p2p_secrets();
             node.init_blob_schedule();
             try node.init_sources();
             errdefer node.deinit_sources();
@@ -452,7 +460,7 @@ pub fn Node(comptime IO: type) type {
             errdefer node.deinit_conductor();
             if (options.ws_address != null) try node.init_ws_rpc();
             errdefer node.deinit_ws_rpc();
-            if (options.p2p) |p2p| try node.init_p2p(&p2p);
+            if (node.options.p2p) |*p2p| try node.init_p2p(p2p);
         }
 
         /// The L1's blob schedule prices L1 info deposits; an unknown L1 keeps Cancun's.
@@ -770,7 +778,7 @@ pub fn Node(comptime IO: type) type {
             });
         }
 
-        fn init_p2p(node: *Self, p2p: *const P2p) !void {
+        fn init_p2p(node: *Self, p2p: *P2p) !void {
             const allocator = node.allocator;
             node.gossip_scratch = try allocator.alloc(u8, snappy.gossip_size_max);
             errdefer allocator.free(node.gossip_scratch);
@@ -779,7 +787,7 @@ pub fn Node(comptime IO: type) type {
             const network = try allocator.create(Network);
             errdefer allocator.destroy(network);
             node.p2p_random = .init(p2p.seed);
-            try network.init(
+            try network.init_pq(
                 allocator,
                 node.io,
                 node.rollup,
@@ -788,7 +796,17 @@ pub fn Node(comptime IO: type) type {
                 p2p.unsafe_block_signer,
                 node.p2p_random.random(),
                 p2p.seed,
+                .{
+                    .handshake_entropy = p2p.handshake_entropy,
+                    .unsafe_block_pq_signer = p2p.unsafe_block_pq_signer,
+                },
             );
+            // Scrub raw 256-bit handshake entropy immediately once absorbed by Transport CSPRNG.
+            if (p2p.handshake_entropy) |*entropy| {
+                std.crypto.secureZero(u8, entropy);
+                p2p.handshake_entropy = null;
+            }
+            assert(p2p.handshake_entropy == null);
             node.network = network;
             errdefer node.network = null;
             const system_config = node.rollup.l1_system_config_address;
@@ -803,7 +821,28 @@ pub fn Node(comptime IO: type) type {
             assert(node.gossip_scratch.len >= snappy.gossip_size_max);
         }
 
+        fn scrub_p2p_secrets(node: *Self) void {
+            if (node.options.p2p) |*p2p| {
+                if (p2p.handshake_entropy) |*entropy| {
+                    std.crypto.secureZero(u8, entropy);
+                    p2p.handshake_entropy = null;
+                }
+                if (p2p.sequencer_pq_secret) |*secret| {
+                    std.crypto.secureZero(u8, secret);
+                    p2p.sequencer_pq_secret = null;
+                }
+                if (p2p.sequencer_key) |*key| {
+                    std.crypto.secureZero(u8, key);
+                    p2p.sequencer_key = null;
+                }
+                std.crypto.secureZero(u8, &p2p.node_secret);
+                assert(p2p.handshake_entropy == null);
+                assert(p2p.sequencer_pq_secret == null);
+            }
+        }
+
         fn deinit_p2p(node: *Self) void {
+            defer node.scrub_p2p_secrets();
             if (node.signer) |signer| {
                 signer.deinit();
                 node.allocator.destroy(signer);
@@ -1052,11 +1091,23 @@ pub fn Node(comptime IO: type) type {
             sealed: *const gossip_bridge.Envelope,
         ) void {
             assert(node.publish_storage.len > 0);
+            assert(node.network == network);
             const storage = node.publish_storage;
-            const result = if (gossip_bridge.encode_gossip(node.rollup, sealed, storage)) |payload|
-                network.publish_block(key, sealed.parent_beacon_block_root, payload)
-            else |err|
-                err;
+            const p2p = &node.options.p2p.?;
+            const encoded = gossip_bridge.encode_gossip(node.rollup, sealed, storage);
+            const result = if (encoded) |payload| blk: {
+                if (p2p.options.pq_gossip != .off) {
+                    if (p2p.sequencer_pq_secret) |*pq_secret| {
+                        break :blk network.publish_block_pq(
+                            key,
+                            pq_secret,
+                            sealed.parent_beacon_block_root,
+                            payload,
+                        );
+                    }
+                }
+                break :blk network.publish_block(key, sealed.parent_beacon_block_root, payload);
+            } else |err| err;
             if (result) |_| {
                 node.gossip.published += 1;
             } else |err| {

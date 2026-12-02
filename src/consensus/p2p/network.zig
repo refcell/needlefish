@@ -33,6 +33,14 @@ pub const bootnodes_file_size_max = 64 * 1024;
 
 pub const Error = error{ NoUnsafeBlockSigner, InvalidNodeKey, InvalidBootnode };
 
+/// Post-quantum runtime configuration supplied by the binary or test harness.
+/// `handshake_entropy` provides full 256-bit OS entropy to the forward-secret Noise/ML-KEM
+/// CSPRNG (falling back to domain-separated mixing when null).
+pub const PqRuntimeConfig = struct {
+    handshake_entropy: ?[32]u8 = null,
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
+};
+
 /// The node's secp256k1 key: `--p2p.priv.raw`, else the contents of `--p2p.priv.path`
 /// (read by the caller), else a fresh key from `random`.
 pub fn node_secret(
@@ -54,10 +62,22 @@ pub fn service_config(
     rollup: *const rollup_config.RollupConfig,
     unsafe_block_signer: primitives.Address,
 ) service_module.Config {
+    return service_config_pq(options, rollup, unsafe_block_signer, null);
+}
+
+/// Maps options and an optional PQ gossip signer to the service configuration.
+pub fn service_config_pq(
+    options: *const Options,
+    rollup: *const rollup_config.RollupConfig,
+    unsafe_block_signer: primitives.Address,
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey,
+) service_module.Config {
     assert(options.redial_period_min > 0);
-    return .{
+    const config: service_module.Config = .{
         .rollup = rollup,
         .unsafe_block_signer = options.unsafe_block_signer orelse unsafe_block_signer,
+        .pq_mode = options.pq_gossip,
+        .unsafe_block_pq_signer = unsafe_block_pq_signer,
         .block_time_s = rollup.block_time,
         .disc = .{
             .chain_id = rollup.l2_chain_id,
@@ -90,6 +110,24 @@ pub fn service_config(
         .score_level = options.scoring,
         .topic_scoring = options.topic_scoring,
     };
+    assert(config.pq_mode == options.pq_gossip);
+    return config;
+}
+
+fn derive_fallback_handshake_entropy(random: std.Random, seed: u64) [32]u8 {
+    var handshake_entropy: [32]u8 = undefined;
+    random.bytes(&handshake_entropy);
+    var entropy_xof = pq.shake.Shake256.init();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&entropy_xof));
+    entropy_xof.update("needlefish-network-handshake-entropy-v1");
+    entropy_xof.update(&handshake_entropy);
+    var seed_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &seed_bytes, seed, .little);
+    entropy_xof.update(&seed_bytes);
+    entropy_xof.squeeze(&handshake_entropy);
+    assert(handshake_entropy.len == 32);
+    assert(seed_bytes.len == 8);
+    return handshake_entropy;
 }
 
 /// The local record: advertised address and ports, falling back to the listen ones.
@@ -146,7 +184,7 @@ pub fn Network(comptime IO: type) type {
         });
 
         /// `self` must not move afterwards. `seed` feeds per-connection noise keys and must
-        /// come from OS entropy in production.
+        /// come from OS entropy in production; prefer `init_pq` with 256-bit OS entropy.
         pub fn init(
             self: *Self,
             allocator: std.mem.Allocator,
@@ -158,9 +196,41 @@ pub fn Network(comptime IO: type) type {
             random: std.Random,
             seed: u64,
         ) !void {
+            return self.init_pq(
+                allocator,
+                io,
+                rollup,
+                options,
+                secret,
+                unsafe_block_signer,
+                random,
+                seed,
+                .{},
+            );
+        }
+
+        /// `self` must not move afterwards. Passes full 256-bit `pq_runtime.handshake_entropy`
+        /// directly to the transport CSPRNG and wires PQ gossip mode and signer into `Service`.
+        pub fn init_pq(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            io: *IO,
+            rollup: *const rollup_config.RollupConfig,
+            options: Options,
+            secret: secp256k1.SecretKey,
+            unsafe_block_signer: primitives.Address,
+            random: std.Random,
+            seed: u64,
+            pq_runtime: PqRuntimeConfig,
+        ) !void {
             self.options = options;
             self.record = try local_record(&options, secret, rollup.l2_chain_id);
-            const config = service_config(&options, rollup, unsafe_block_signer);
+            const config = service_config_pq(
+                &options,
+                rollup,
+                unsafe_block_signer,
+                pq_runtime.unsafe_block_pq_signer,
+            );
             self.service = try Service.create(allocator, config, secret, self.record, random);
             errdefer self.service.destroy(allocator);
             const listen = switch (options.listen_ip) {
@@ -194,17 +264,11 @@ pub fn Network(comptime IO: type) type {
                 try self.bootnodes_file.?.init(allocator, io, self, path, size, ns_per_s);
             }
             errdefer if (self.bootnodes_file) |*file| file.deinit(allocator);
-            var handshake_entropy: [32]u8 = undefined;
+            var handshake_entropy: [32]u8 = pq_runtime.handshake_entropy orelse
+                derive_fallback_handshake_entropy(random, seed);
             defer std.crypto.secureZero(u8, &handshake_entropy);
-            random.bytes(&handshake_entropy);
-            var entropy_xof = pq.shake.Shake256.init();
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&entropy_xof));
-            entropy_xof.update("needlefish-network-handshake-entropy-v1");
-            entropy_xof.update(&handshake_entropy);
-            var seed_bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &seed_bytes, seed, .little);
-            entropy_xof.update(&seed_bytes);
-            entropy_xof.squeeze(&handshake_entropy);
+            assert(handshake_entropy.len == 32);
+            assert(self.service.config.pq_mode == options.pq_gossip);
             try self.transport.init(allocator, io, self.service, .{
                 .listen = listen,
                 .identity_secret = secret,
@@ -330,6 +394,28 @@ pub fn Network(comptime IO: type) type {
             return id;
         }
 
+        /// Signs and gossips an unsafe block with secp256k1 + ML-DSA-87 (sequencer).
+        pub fn publish_block_pq(
+            self: *Self,
+            secret_key: [32]u8,
+            pq_secret: *const pq.MlDsa87.SecretKey,
+            parent_beacon_block_root: ?primitives.B256,
+            payload: block.ExecutionPayload,
+        ) !router_module.Id {
+            assert(pq_secret.len == pq.MlDsa87.secret_key_length);
+            const now = self.transport.io.now_realtime_ns();
+            const id = try self.service.publish_block_pq(
+                secret_key,
+                pq_secret,
+                parent_beacon_block_root,
+                payload,
+                now,
+            );
+            self.transport.pump_all();
+            assert(self.service.gossip.stats.pq_published > 0);
+            return id;
+        }
+
         /// The next validated unsafe block from the network, decoded into `scratch`.
         pub fn pop_block(self: *Self, scratch: []u8) ?block.Envelope {
             return self.service.pop_block(scratch);
@@ -434,6 +520,21 @@ test "network: options map to the service configuration" {
     try testing.expectEqual(@as(?u32, 3), config.gater.peer_redialing);
     try testing.expectEqual(@as(u32, 6), config.mesh.d);
     try testing.expectEqual(@as(u64, 8453), config.disc.chain_id);
+}
+
+test "network: service_config_pq wires PQ gossip mode and signer" {
+    const options = try options_module.parse(&.{"--p2p.pq.gossip=require"});
+    var rollup: rollup_config.RollupConfig = .{ .l2_chain_id = 8453 };
+    rollup.block_time = 2;
+    const seed: [32]u8 = @splat(0x37);
+    const kp = pq.MlDsa87.keygen_deterministic(&seed);
+    const pq_cfg = service_config_pq(&options, &rollup, .zero, kp.public_key);
+    try testing.expectEqual(options_module.PqGossipMode.require, pq_cfg.pq_mode);
+    try testing.expectEqualSlices(u8, &kp.public_key, &pq_cfg.unsafe_block_pq_signer.?);
+    const defaults = try options_module.parse(&.{});
+    const base_cfg = service_config(&defaults, &rollup, .zero);
+    try testing.expectEqual(options_module.PqGossipMode.off, base_cfg.pq_mode);
+    try testing.expect(base_cfg.unsafe_block_pq_signer == null);
 }
 
 test "network: local record advertises the configured address and ports" {
