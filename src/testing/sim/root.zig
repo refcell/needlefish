@@ -16,5 +16,6 @@ pub const swarm = @import("swarm.zig");
 pub const Cluster = cluster.Cluster;
 
 test {
+    _ = @import("pq_dst_test.zig");
     std.testing.refAllDecls(@This());
 }

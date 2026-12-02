@@ -34,6 +34,7 @@ const peerstore_module = @import("peers/peerstore.zig");
 const peer_id = @import("peers/peer_id.zig");
 const secp256k1 = @import("peers/secp256k1.zig");
 const primitives = @import("../../common/primitives/root.zig");
+const pq = @import("../../common/crypto/pq/root.zig");
 const rollup_config = @import("../protocol/rollup_config.zig");
 
 const ns_per_s = std.time.ns_per_s;
@@ -41,10 +42,13 @@ const ns_per_ms = std.time.ns_per_ms;
 
 pub const Slot = router_module.Slot;
 pub const BlockGossip = gossip_handler.BlockGossip;
+pub const PqGossipMode = gossip_handler.PqGossipMode;
 
 pub const Config = struct {
     rollup: *const rollup_config.RollupConfig,
     unsafe_block_signer: primitives.Address,
+    pq_mode: PqGossipMode = .off,
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
     block_time_s: u64 = 2,
     disc: disc.service.Config,
     /// base/base CLI defaults: 500 redials per 60 min (`--p2p.redial`, `.period`).
@@ -251,6 +255,8 @@ pub const Service = struct {
         service.gossip = try BlockGossip.create(allocator, .{
             .rollup = config.rollup,
             .unsafe_block_signer = config.unsafe_block_signer,
+            .pq_mode = config.pq_mode,
+            .unsafe_block_pq_signer = config.unsafe_block_pq_signer,
             .block_time_s = config.block_time_s,
             .mcache = config.mcache,
             .accepted_bytes = config.accepted_bytes,
@@ -532,6 +538,33 @@ pub const Service = struct {
         now_ns: u64,
     ) BlockGossip.PublishError!router_module.Id {
         return service.gossip.publish(secret_key, parent_beacon_block_root, payload, now_ns);
+    }
+
+    pub fn publish_block_pq(
+        service: *Service,
+        secret_key: [32]u8,
+        pq_secret: *const pq.MlDsa87.SecretKey,
+        parent_beacon_block_root: ?primitives.B256,
+        payload: block.ExecutionPayload,
+        now_ns: u64,
+    ) BlockGossip.PublishPqError!router_module.Id {
+        assert(pq_secret.len == pq.MlDsa87.secret_key_length);
+        assert(service.gossip.chain_id == service.config.rollup.l2_chain_id);
+        return service.gossip.publish_pq(
+            secret_key,
+            pq_secret,
+            parent_beacon_block_root,
+            payload,
+            now_ns,
+        );
+    }
+
+    pub fn set_unsafe_block_pq_signer(
+        service: *Service,
+        pq_signer: ?pq.MlDsa87.PublicKey,
+    ) void {
+        assert(service.gossip.chain_id == service.config.rollup.l2_chain_id);
+        service.gossip.set_unsafe_block_pq_signer(pq_signer);
     }
 
     pub fn pop_block(service: *Service, scratch: []u8) ?block.Envelope {

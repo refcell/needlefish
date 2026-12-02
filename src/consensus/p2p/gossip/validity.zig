@@ -27,6 +27,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const primitives = @import("../../../common/primitives/root.zig");
+const pq = @import("../../../common/crypto/pq/root.zig");
 const consensus_types = @import("../../../common/consensus/root.zig");
 const common_block = @import("../../../common/consensus/block.zig");
 const ordered = @import("../../../execution/trie/ordered.zig");
@@ -34,6 +35,7 @@ const Nibbles = @import("../../../execution/trie/nibbles.zig").Nibbles;
 const rollup_config = @import("../../protocol/rollup_config.zig");
 const base_time = consensus_types.base_time;
 const block = @import("block.zig");
+const pq_block = @import("pq_block.zig");
 const ssz = @import("ssz_payload.zig");
 
 const Address = primitives.Address;
@@ -51,6 +53,10 @@ pub const Error = error{
     Signature,
     /// Recovered signer is not the unsafe block signer.
     Signer,
+    /// The CNSA 2.0 ML-DSA-87 PQ signature failed verification.
+    PqSignature,
+    /// No expected ML-DSA-87 PQ unsafe-block signer public key is configured.
+    PqSigner,
     /// Extra data longer than 32 bytes.
     ExtraData,
     /// Base fee does not fit in u64.
@@ -95,6 +101,7 @@ pub const Reason = enum(u8) {
     invalid_hash,
     invalid_signature,
     invalid_signer,
+    invalid_pq_signature,
     too_many_blocks,
     block_seen,
     invalid_block,
@@ -114,6 +121,7 @@ pub fn reason_of(err: Error, timestamp: u64, now_seconds: u64) Reason {
             .timestamp_past,
         error.Signature => .invalid_signature,
         error.Signer => .invalid_signer,
+        error.PqSignature, error.PqSigner => .invalid_pq_signature,
         error.ExtraData, error.BaseFeeOverflow, error.Transaction => .invalid_block,
         error.BlockHash => .invalid_hash,
         error.Withdrawals => .withdrawals_root,
@@ -332,6 +340,7 @@ pub fn check_base_time(
 pub const Validator = struct {
     config: *const RollupConfig,
     unsafe_block_signer: Address,
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
     seen: SeenHashes = .{},
 
     /// Validates `envelope` at local time `now_seconds` and records it as seen on success.
@@ -345,6 +354,29 @@ pub const Validator = struct {
         const chain_id = validator.config.l2_chain_id;
         const signer = block.recover_signer(envelope, chain_id) orelse return error.Signature;
         if (!signer.eql(validator.unsafe_block_signer)) return error.Signer;
+        try validator.validate_payload(envelope);
+    }
+
+    /// Validates a PQ-authenticated `envelope` (classical secp256k1 + CNSA 2.0 ML-DSA-87)
+    /// at local time `now_seconds` and records it as seen on success.
+    pub fn validate_pq(
+        validator: *Validator,
+        envelope: *const pq_block.Envelope,
+        now_seconds: u64,
+    ) Error!void {
+        const payload = &envelope.base.payload;
+        try check_timestamp(payload.timestamp, now_seconds);
+        const chain_id = validator.config.l2_chain_id;
+        const signer = block.recover_signer(&envelope.base, chain_id) orelse return error.Signature;
+        if (!signer.eql(validator.unsafe_block_signer)) return error.Signer;
+        const pq_signer = &(validator.unsafe_block_pq_signer orelse return error.PqSigner);
+        if (!pq_block.verify_pq_signer(envelope, chain_id, pq_signer)) return error.PqSignature;
+        try validator.validate_payload(&envelope.base);
+    }
+
+    fn validate_payload(validator: *Validator, envelope: *const block.Envelope) Error!void {
+        const payload = &envelope.payload;
+        assert(payload.version == envelope.version);
         const computed = try block_hash(
             validator.config,
             payload,
@@ -896,4 +928,62 @@ test "validity: reason_of follows base/base labels" {
         Reason.invalid_base_time_schedule,
         reason_of(error.BaseTimeSchedule, now, now),
     );
+}
+
+test "validity: validate_pq enforces CNSA 2.0 ML-DSA-87 even with valid secp256k1 key" {
+    var context: TestContext = undefined;
+    try context.init(&.{.ecotone});
+    const seed: [pq.MlDsa87.seed_length]u8 = @splat(0x55);
+    const kp = pq.MlDsa87.keygen_deterministic(&seed);
+    var payload = context.payload(.v3, 42);
+    try context.rehash(&payload);
+    const pq_scratch = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(pq_scratch);
+    const pq_out = try testing.allocator.alloc(u8, snappy.max_compressed_length(16384));
+    defer testing.allocator.free(pq_out);
+    const pq_decoded = try testing.allocator.alloc(u8, 16384);
+    defer testing.allocator.free(pq_decoded);
+    const message = try pq_block.encode_signed(
+        chain_id_test,
+        context.secret,
+        &kp.secret_key,
+        TestContext.root_for(.v3),
+        payload,
+        pq_scratch,
+        &context.compressor,
+        pq_out,
+    );
+    var envelope = try pq_block.decode(.v3, message, pq_decoded);
+    // Missing PQ signer fails with error.PqSigner.
+    var validator = context.validator();
+    try testing.expectError(error.PqSigner, validator.validate_pq(&envelope, now_test));
+    try testing.expectEqual(
+        Reason.invalid_pq_signature,
+        reason_of(error.PqSigner, now_test, now_test),
+    );
+    // Valid hybrid block is accepted, then duplicate is ignored.
+    validator.unsafe_block_pq_signer = kp.public_key;
+    try validator.validate_pq(&envelope, now_test);
+    try testing.expectError(error.BlockSeen, validator.validate_pq(&envelope, now_test));
+    // Quantum-forged block: valid real secp256k1 sig + mutated ML-DSA-87 sig is rejected.
+    var payload_forged = context.payload(.v3, 43);
+    try context.rehash(&payload_forged);
+    const forged_msg = try pq_block.encode_signed(
+        chain_id_test,
+        context.secret,
+        &kp.secret_key,
+        TestContext.root_for(.v3),
+        payload_forged,
+        pq_scratch,
+        &context.compressor,
+        pq_out,
+    );
+    var forged = try pq_block.decode(.v3, forged_msg, pq_decoded);
+    forged.pq_signature[0] ^= 0x80;
+    try testing.expectError(error.PqSignature, validator.validate_pq(&forged, now_test));
+    try testing.expectEqual(
+        Reason.invalid_pq_signature,
+        reason_of(error.PqSignature, now_test, now_test),
+    );
+    try testing.expectEqual(@as(u32, 1), validator.seen.len);
 }

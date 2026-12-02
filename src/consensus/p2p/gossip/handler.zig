@@ -16,15 +16,18 @@ const std = @import("std");
 const assert = std.debug.assert;
 const router_module = @import("router.zig");
 const block = @import("block.zig");
+const pq_block = @import("pq_block.zig");
 const validity = @import("validity.zig");
 const snappy = @import("snappy.zig");
 const score = @import("../peers/score.zig");
 const primitives = @import("../../../common/primitives/root.zig");
+const pq = @import("../../../common/crypto/pq/root.zig");
 const rollup_config = @import("../../protocol/rollup_config.zig");
 
 pub const Router = router_module.Router;
 pub const Id = router_module.Id;
 pub const Slot = router_module.Slot;
+pub const PqGossipMode = enum { off, hybrid, require };
 
 const ns_per_s = std.time.ns_per_s;
 const versions = [_]block.Version{ .v1, .v2, .v3, .v4 };
@@ -36,6 +39,8 @@ const publish_size_max = snappy.gossip_size_max;
 pub const Config = struct {
     rollup: *const rollup_config.RollupConfig,
     unsafe_block_signer: primitives.Address,
+    pq_mode: PqGossipMode = .off,
+    unsafe_block_pq_signer: ?pq.MlDsa87.PublicKey = null,
     /// L2 block time (seconds) for scoring parameters.
     block_time_s: u64 = 2,
     score_level: score.Level = .light,
@@ -69,6 +74,9 @@ pub const Stats = struct {
     /// Accepted blocks pushed out of the accepted store before consensus popped them.
     accepted_evicted: u64 = 0,
     published: u64 = 0,
+    pq_accepted: u64 = 0,
+    pq_rejected: u64 = 0,
+    pq_published: u64 = 0,
     /// Messages that did not decode as a payload envelope (rejected before validation).
     decode_failed: u64 = 0,
     /// Validation attempts per block version (base/base `block_version`).
@@ -87,6 +95,9 @@ pub const BlockGossip = struct {
     chain_id: u64,
     /// Router topic index for each block version.
     topics: [versions.len]u8,
+    pq_mode: PqGossipMode,
+    /// Router topic index for each PQ block version, or null when `pq_mode == .off`.
+    pq_topics: [versions.len]?u8 = @splat(null),
     scratch: []u8,
     /// The message whose decompressed bytes `scratch[0..scratch_length]` hold, so
     /// validation right after the message-id hash does not decompress it again.
@@ -131,9 +142,11 @@ pub const BlockGossip = struct {
             .validator = .{
                 .config = config.rollup,
                 .unsafe_block_signer = config.unsafe_block_signer,
+                .unsafe_block_pq_signer = config.unsafe_block_pq_signer,
             },
             .chain_id = config.rollup.l2_chain_id,
             .topics = undefined,
+            .pq_mode = config.pq_mode,
             .scratch = scratch,
             .publish_scratch = publish_scratch,
             .publish_output = publish_output,
@@ -158,12 +171,29 @@ pub const BlockGossip = struct {
             .mcache = config.mcache,
         }, random);
         errdefer gossip.router.deinit(allocator);
+        gossip.subscribe_topics();
+        return gossip;
+    }
+
+    fn subscribe_topics(gossip: *BlockGossip) void {
+        assert(gossip.router.topics_count == 0);
         for (versions, 0..) |version, index| {
             var buffer: [block.topic_length_max]u8 = undefined;
             const name = block.topic(&buffer, gossip.chain_id, version);
             gossip.topics[index] = gossip.router.subscribe(name) catch unreachable; // 4 <= 8.
+            if (gossip.pq_mode == .require) {
+                _ = gossip.router.unsubscribe(gossip.topics[index], 0);
+            }
         }
-        return gossip;
+        if (gossip.pq_mode != .off) {
+            for (versions, 0..) |version, index| {
+                var pq_buffer: [pq_block.topic_length_max]u8 = undefined;
+                const pq_name = pq_block.topic(&pq_buffer, gossip.chain_id, version);
+                gossip.pq_topics[index] = gossip.router.subscribe(pq_name) catch
+                    unreachable; // 4 classical + 4 PQ <= 8.
+            }
+        }
+        assert(gossip.router.topics_count <= router_module.topics_max);
     }
 
     pub fn destroy(gossip: *BlockGossip, allocator: std.mem.Allocator) void {
@@ -183,16 +213,36 @@ pub const BlockGossip = struct {
         return result.id;
     }
 
-    fn version_of(gossip: *const BlockGossip, topic: u8) block.Version {
+    const TopicInfo = struct {
+        version: block.Version,
+        is_pq: bool,
+    };
+
+    fn topic_info(gossip: *const BlockGossip, topic: u8) TopicInfo {
+        assert(topic < gossip.router.topics_count);
         for (gossip.topics, 0..) |index, version| {
-            if (index == topic) return versions[version];
+            if (index == topic) return .{ .version = versions[version], .is_pq = false };
         }
-        unreachable; // The router only reports topics we subscribed.
+        for (gossip.pq_topics, 0..) |maybe_index, version| {
+            if (maybe_index) |index| {
+                if (index == topic) return .{ .version = versions[version], .is_pq = true };
+            }
+        }
+        unreachable; // The router only reports topics we registered.
     }
 
     /// The signer key changes through the L1 system config.
     pub fn set_unsafe_block_signer(gossip: *BlockGossip, signer: primitives.Address) void {
         gossip.validator.unsafe_block_signer = signer;
+    }
+
+    /// Updates the expected CNSA 2.0 ML-DSA-87 unsafe-block signer public key.
+    pub fn set_unsafe_block_pq_signer(
+        gossip: *BlockGossip,
+        pq_signer: ?pq.MlDsa87.PublicKey,
+    ) void {
+        assert(gossip.chain_id == gossip.validator.config.l2_chain_id);
+        gossip.validator.unsafe_block_pq_signer = pq_signer;
     }
 
     /// Feeds one inbound gossipsub RPC frame from `slot`, then validates the blocks it
@@ -211,13 +261,18 @@ pub const BlockGossip = struct {
         var processed: u32 = 0;
         while (gossip.router.pop_event()) |event| : (processed += 1) {
             assert(processed < 1024);
+            const info = gossip.topic_info(event.topic);
             const verdict = gossip.check(&event, now_ns);
             switch (verdict) {
                 .accept => {
                     gossip.stats.accepted += 1;
+                    if (info.is_pq) gossip.stats.pq_accepted += 1;
                     gossip.queue_accepted(&event, gossip.checked_hash);
                 },
-                .reject => gossip.stats.rejected += 1,
+                .reject => {
+                    gossip.stats.rejected += 1;
+                    if (info.is_pq or gossip.pq_mode == .require) gossip.stats.pq_rejected += 1;
+                },
                 .ignore => gossip.stats.ignored += 1,
             }
             gossip.router.validate(&event.id, switch (verdict) {
@@ -234,12 +289,17 @@ pub const BlockGossip = struct {
         now_ns: u64,
     ) validity.Acceptance {
         const data = gossip.router.message_data(&event.id) orelse return .ignore;
-        const version = gossip.version_of(event.topic);
-        const envelope = gossip.decode_event(version, &event.id, data) catch {
+        const info = gossip.topic_info(event.topic);
+        if (info.is_pq) return gossip.check_pq(info.version, &event.id, data, now_ns);
+        if (gossip.pq_mode == .require) {
+            gossip.stats.failed[@backingInt(validity.Reason.invalid_pq_signature)] += 1;
+            return .reject;
+        }
+        const envelope = gossip.decode_event(info.version, &event.id, data) catch {
             gossip.stats.decode_failed += 1;
             return .reject;
         };
-        gossip.stats.versions[@backingInt(version) - 1] += 1;
+        gossip.stats.versions[@backingInt(info.version) - 1] += 1;
         const now_seconds = now_ns / ns_per_s;
         const result = gossip.validator.validate(&envelope, now_seconds);
         result catch |err| {
@@ -247,6 +307,29 @@ pub const BlockGossip = struct {
             gossip.stats.failed[@backingInt(validity.reason_of(err, timestamp, now_seconds))] += 1;
         };
         gossip.checked_hash = envelope.payload_hash;
+        return validity.acceptance(result);
+    }
+
+    fn check_pq(
+        gossip: *BlockGossip,
+        version: block.Version,
+        id: *const Id,
+        data: []const u8,
+        now_ns: u64,
+    ) validity.Acceptance {
+        assert(gossip.pq_mode != .off);
+        const envelope = gossip.decode_pq_event(version, id, data) catch {
+            gossip.stats.decode_failed += 1;
+            return .reject;
+        };
+        gossip.stats.versions[@backingInt(version) - 1] += 1;
+        const now_seconds = now_ns / ns_per_s;
+        const result = gossip.validator.validate_pq(&envelope, now_seconds);
+        result catch |err| {
+            const timestamp = envelope.base.payload.timestamp;
+            gossip.stats.failed[@backingInt(validity.reason_of(err, timestamp, now_seconds))] += 1;
+        };
+        gossip.checked_hash = envelope.base.payload_hash;
         return validity.acceptance(result);
     }
 
@@ -269,6 +352,25 @@ pub const BlockGossip = struct {
         }
         gossip.scratch_id = null;
         return block.decode(version, data, gossip.scratch);
+    }
+
+    fn decode_pq_event(
+        gossip: *BlockGossip,
+        version: block.Version,
+        id: *const Id,
+        data: []const u8,
+    ) pq_block.DecodeError!pq_block.Envelope {
+        if (gossip.scratch_id) |held| {
+            if (std.mem.eql(u8, &held, id)) {
+                const bytes = gossip.scratch[0..gossip.scratch_length];
+                const header = snappy.decode_header(data) catch unreachable; // Hashed valid.
+                assert(header.decoded_length == bytes.len);
+                gossip.stats.decompress_reused += 1;
+                return pq_block.decode_decompressed(version, bytes);
+            }
+        }
+        gossip.scratch_id = null;
+        return pq_block.decode(version, data, gossip.scratch);
     }
 
     fn queue_accepted(
@@ -309,13 +411,22 @@ pub const BlockGossip = struct {
                 continue;
             };
             const data = gossip.accepted_store.data(entry);
-            const version = gossip.version_of(entry.topic);
+            const info = gossip.topic_info(entry.topic);
             // The envelope borrows `scratch`, so the stored copy can go now; its bytes are
             // reclaimed when it reaches the store's head.
             gossip.accepted_store.forget(entry);
             assert(gossip.accepted_store.find(&id) == null);
             // Validation already decoded this exact message successfully.
-            return block.decode_known_hash(version, data, scratch, payload_hash) catch
+            if (info.is_pq) {
+                const envelope = pq_block.decode_known_hash(
+                    info.version,
+                    data,
+                    scratch,
+                    payload_hash,
+                ) catch unreachable;
+                return envelope.base;
+            }
+            return block.decode_known_hash(info.version, data, scratch, payload_hash) catch
                 unreachable;
         }
         return null;
@@ -359,6 +470,50 @@ pub const BlockGossip = struct {
         return id;
     }
 
+    pub const PublishPqError = pq_block.EncodeError || Router.PublishError;
+
+    /// Signs a sequencer block with both secp256k1 and CNSA 2.0 ML-DSA-87 and publishes it.
+    /// In `.hybrid` mode also publishes the classical message on the classical topic.
+    pub fn publish_pq(
+        gossip: *BlockGossip,
+        secp_secret: [32]u8,
+        pq_secret: *const pq.MlDsa87.SecretKey,
+        parent_beacon_block_root: ?primitives.B256,
+        payload: block.ExecutionPayload,
+        now_ns: u64,
+    ) PublishPqError!Id {
+        assert(pq_secret.len == pq.MlDsa87.secret_key_length);
+        const index = @backingInt(payload.version) - 1;
+        assert(index < versions.len);
+        const pq_topic = gossip.pq_topics[index] orelse return error.NotSubscribed;
+        if (!gossip.router.is_subscribed(pq_topic)) {
+            gossip.stats.blocked_outbound[index] += 1;
+            return error.NotSubscribed;
+        }
+        if (pq_block.signed_length(payload) > publish_size_max) return error.TooLarge;
+        const message = try pq_block.encode_signed(
+            gossip.chain_id,
+            secp_secret,
+            pq_secret,
+            parent_beacon_block_root,
+            payload,
+            gossip.publish_scratch,
+            &gossip.compressor,
+            gossip.publish_output,
+        );
+        const seen = &gossip.validator.seen;
+        if (seen.check(payload.block_number, payload.block_hash)) |_| {
+            seen.insert(payload.block_number, payload.block_hash);
+        } else |_| {}
+        const id = try gossip.router.publish(pq_topic, message, now_ns);
+        gossip.stats.published += 1;
+        gossip.stats.pq_published += 1;
+        if (gossip.pq_mode == .hybrid) {
+            _ = try gossip.publish(secp_secret, parent_beacon_block_root, payload, now_ns);
+        }
+        return id;
+    }
+
     pub fn heartbeat(gossip: *BlockGossip, now_ns: u64) void {
         _ = gossip.retire_topics(now_ns);
         gossip.router.heartbeat(now_ns);
@@ -373,7 +528,12 @@ pub const BlockGossip = struct {
             if (!block.is_topic_retired(gossip.validator.config, version, now_ns / ns_per_s)) {
                 continue;
             }
-            if (!gossip.router.unsubscribe(topic, now_ns)) continue;
+            const retired_classical = gossip.router.unsubscribe(topic, now_ns);
+            const retired_pq = if (gossip.pq_topics[index]) |pq_topic|
+                gossip.router.unsubscribe(pq_topic, now_ns)
+            else
+                false;
+            if (!retired_classical and !retired_pq) continue;
             gossip.stats.retirements[index] += 1;
             retired += 1;
         }
@@ -384,4 +544,119 @@ pub const BlockGossip = struct {
 
 test {
     _ = @import("handler_test.zig");
+}
+
+test "gossip: PQ modes off, hybrid, require, key rotation, and PQ topic retirement" {
+    const testing = std.testing;
+    const Prng = @import("../../../testing/prng.zig").Prng;
+    const common_secp = @import("../../../common/crypto/secp256k1/root.zig");
+    const consensus_types = @import("../../../common/consensus/root.zig");
+    const ssz = @import("ssz_payload.zig");
+    const peer_id_mod = @import("../peers/peer_id.zig");
+    const rpc_mod = @import("rpc.zig");
+    var rollup: rollup_config.RollupConfig = .{ .l2_chain_id = 8453 };
+    rollup.upgrades.set(.ecotone, 0);
+    var secret: [32]u8 = @splat(0);
+    secret[31] = 5;
+    const signer: primitives.Address = .{ .bytes = try common_secp.address(secret) };
+    const pq_seed: [pq.MlDsa87.seed_length]u8 = @splat(0x21);
+    const kp = pq.MlDsa87.keygen_deterministic(&pq_seed);
+    var prng_a = Prng.init(1);
+    var prng_b = Prng.init(2);
+    const off_gossip = try BlockGossip.create(testing.allocator, .{
+        .rollup = &rollup,
+        .unsafe_block_signer = signer,
+        .mcache = .{ .entries_max = 16, .arena_bytes = 64 * 1024 },
+        .accepted_bytes = 64 * 1024,
+    }, prng_a.random());
+    defer off_gossip.destroy(testing.allocator);
+    var tx_buf: [512]u8 = undefined;
+    const dep: consensus_types.Envelope = .{ .deposit = .{
+        .source_hash = .zero,
+        .from = .zero,
+        .to = .create,
+        .mint = 0,
+        .value = 0,
+        .gas_limit = 1_000_000,
+        .is_system_transaction = false,
+        .input = "hybrid",
+    } };
+    const enc = dep.encode_to(tx_buf[256..]);
+    const root: primitives.B256 = .{ .bytes = @splat(0xcc) };
+    var payload: ssz.ExecutionPayload = .{
+        .version = .v3,
+        .block_number = 1,
+        .timestamp = 2_000_000,
+        .gas_limit = 30_000_000,
+        .base_fee_per_gas = 1,
+        .extra_data = "base",
+        .transactions = ssz.Transactions.encode(tx_buf[0..256], &.{enc}),
+    };
+    payload.block_hash = try validity.block_hash(&rollup, &payload, root);
+    const now_ns: u64 = 2_000_000 * ns_per_s;
+    // `.off` refuses `publish_pq`.
+    try testing.expectError(
+        error.NotSubscribed,
+        off_gossip.publish_pq(secret, &kp.secret_key, root, payload, now_ns),
+    );
+    // `.hybrid` publishes on both PQ and classical topics; receiver accepts after PQ key rotation.
+    const pub_h = try BlockGossip.create(testing.allocator, .{
+        .rollup = &rollup,
+        .unsafe_block_signer = signer,
+        .pq_mode = .hybrid,
+        .mcache = .{ .entries_max = 16, .arena_bytes = 64 * 1024 },
+        .accepted_bytes = 64 * 1024,
+        .mesh = .{ .flood_publish = true },
+    }, prng_a.random());
+    defer pub_h.destroy(testing.allocator);
+    const sub_r = try BlockGossip.create(testing.allocator, .{
+        .rollup = &rollup,
+        .unsafe_block_signer = signer,
+        .pq_mode = .require,
+        .mcache = .{ .entries_max = 16, .arena_bytes = 64 * 1024 },
+        .accepted_bytes = 64 * 1024,
+    }, prng_b.random());
+    defer sub_r.destroy(testing.allocator);
+    sub_r.set_unsafe_block_pq_signer(kp.public_key);
+    var id_a: [34]u8 = @splat(1);
+    var id_b: [34]u8 = @splat(2);
+    id_a[0] = 0x12;
+    id_a[1] = 32;
+    id_b[0] = 0x12;
+    id_b[1] = 32;
+    const peer_b = peer_id_mod.from_bytes(&id_b) catch unreachable;
+    const peer_a = peer_id_mod.from_bytes(&id_a) catch unreachable;
+    const sa = pub_h.router.add_peer(peer_b, true, null, 0).?;
+    const sb = sub_r.router.add_peer(peer_a, false, null, 0).?;
+    const buf = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(buf);
+    for (0..4) |_| {
+        while (pub_h.router.drain(sa, buf)) |f| {
+            const h = (try rpc_mod.frame_decode(f, rpc_mod.frame_size_max_default)).?;
+            try sub_r.on_rpc(sb, h.payload, now_ns);
+        }
+        while (sub_r.router.drain(sb, buf)) |f| {
+            const h = (try rpc_mod.frame_decode(f, rpc_mod.frame_size_max_default)).?;
+            try pub_h.on_rpc(sa, h.payload, now_ns);
+        }
+        pub_h.heartbeat(now_ns);
+        sub_r.heartbeat(now_ns);
+    }
+    _ = try pub_h.publish_pq(secret, &kp.secret_key, root, payload, now_ns);
+    try testing.expectEqual(@as(u64, 1), pub_h.stats.pq_published);
+    try testing.expectEqual(@as(u64, 2), pub_h.stats.published);
+    while (pub_h.router.drain(sa, buf)) |f| {
+        const h = (try rpc_mod.frame_decode(f, rpc_mod.frame_size_max_default)).?;
+        try sub_r.on_rpc(sb, h.payload, now_ns);
+    }
+    const scratch = try testing.allocator.alloc(u8, snappy.gossip_size_max);
+    defer testing.allocator.free(scratch);
+    const popped = sub_r.pop_block(scratch).?;
+    try testing.expect(popped.payload.block_hash.eql(payload.block_hash));
+    try testing.expectEqual(@as(u64, 1), sub_r.stats.pq_accepted);
+    // Heartbeat already retired v1/v2 PQ topics past ecotones age window.
+    try testing.expectEqual([4]u64{ 1, 1, 0, 0 }, sub_r.stats.retirements);
+    try testing.expect(!sub_r.router.is_subscribed(sub_r.pq_topics[0].?));
+    try testing.expect(!sub_r.router.is_subscribed(sub_r.pq_topics[1].?));
+    try testing.expect(sub_r.router.is_subscribed(sub_r.pq_topics[2].?));
 }
