@@ -11,6 +11,8 @@ pub const hybrid_kem = @import("hybrid_kem.zig");
 pub const ml_dsa = @import("ml_dsa.zig");
 pub const bench_kem = @import("bench_kem.zig");
 pub const bench_dsa = @import("bench_dsa.zig");
+pub const lms = @import("lms.zig");
+pub const bench_lms = @import("bench_lms.zig");
 
 pub const Sha3_256 = shake.Sha3_256;
 pub const Sha3_512 = shake.Sha3_512;
@@ -27,6 +29,9 @@ pub const X25519MlKem1024 = hybrid_kem.X25519MlKem1024;
 pub const MlDsa44 = ml_dsa.MlDsa44;
 pub const MlDsa65 = ml_dsa.MlDsa65;
 pub const MlDsa87 = ml_dsa.MlDsa87;
+
+pub const LmsCnsa2 = lms.Cnsa2;
+pub const LmsCnsa2Small = lms.Cnsa2Small;
 
 test {
     std.testing.refAllDecls(@This());
