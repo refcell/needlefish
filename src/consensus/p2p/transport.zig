@@ -24,6 +24,7 @@ const assert = std.debug.assert;
 const io_module = @import("../../utilities/io/root.zig");
 const service_module = @import("service.zig");
 const connection_module = @import("libp2p/connection.zig");
+const pq_identity = @import("libp2p/pq_identity.zig");
 const multiaddr = @import("peers/multiaddr.zig");
 const ip = @import("peers/ip.zig");
 const peer_id = @import("peers/peer_id.zig");
@@ -45,6 +46,10 @@ pub const Config = struct {
     backlog: u31 = 64,
     /// UDP address for discv5; null leaves datagrams to the caller.
     discovery_listen: ?io_module.Address = null,
+    /// Post-quantum Noise transport mode (`off`, `prefer`, or `require`).
+    pq_mode: connection_module.PqMode = .off,
+    /// Optional 32-byte ML-DSA-87 PQ identity seed; null derives from `identity_secret`.
+    pq_identity_seed: ?pq_identity.Seed = null,
 };
 
 /// Datagrams moved each way per timer tick (bounds the work of one tick).
@@ -110,6 +115,8 @@ pub fn Transport(comptime IO: type) type {
         pub const Stats = struct {
             accepted: u64 = 0,
             dialed: u64 = 0,
+            /// Connections established over post-quantum Noise (`/noise-pq/1.0.0`).
+            pq_established: u64 = 0,
             dial_failures: u64 = 0,
             closed: u64 = 0,
             bytes_received: u64 = 0,
@@ -474,9 +481,15 @@ pub fn Transport(comptime IO: type) type {
                 .now_ns = transport.now_ns(),
                 .gossip_frame_size_max = transport.config.gossip_frame_size_max,
                 .gossip_send_queue_bytes = 2 * transport.config.gossip_frame_size_max,
+                .pq_mode = transport.config.pq_mode,
+                .pq_identity_seed = transport.config.pq_identity_seed,
+                .pq_kem_seed = undefined,
+                .pq_encaps_seed = undefined,
             };
             random.bytes(&config.static_seed);
             random.bytes(&config.ephemeral_seed);
+            random.bytes(&config.pq_kem_seed);
+            random.bytes(&config.pq_encaps_seed);
             link.connection = Connection.init(transport.allocator, role, config) catch {
                 return transport.teardown(link);
             };
@@ -565,6 +578,9 @@ pub fn Transport(comptime IO: type) type {
                         // The service already released the pending reservation.
                         return transport.teardown_quiet(link);
                     };
+                    if (link.connection.is_post_quantum()) {
+                        transport.stats.pq_established += 1;
+                    }
                 },
                 .gossip_frame => |frame| {
                     const slot = link.slot orelse return;

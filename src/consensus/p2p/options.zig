@@ -11,6 +11,10 @@ const assert = std.debug.assert;
 const ip = @import("peers/ip.zig");
 const score = @import("peers/score.zig");
 const primitives = @import("../../common/primitives/root.zig");
+const connection_module = @import("libp2p/connection.zig");
+const pq_identity = @import("libp2p/pq_identity.zig");
+
+pub const PqMode = connection_module.PqMode;
 
 pub const bootnodes_max = 64;
 
@@ -60,6 +64,10 @@ pub const Options = struct {
     /// `redial.known-interval` also re-dials chain nodes found by lookups that did not fit
     /// the discovery table (needlefish only: most Base nodes are such nodes).
     redial_discovered: bool = false,
+    /// Post-quantum Noise transport mode (`--p2p.pq.mode=off|prefer|require`).
+    pq_mode: PqMode = .off,
+    /// Optional 32-byte ML-DSA-87 PQ identity seed (`--p2p.pq.seed.raw=<64-hex-chars>`).
+    pq_identity_seed: ?pq_identity.Seed = null,
 
     pub fn bootnode_slice(options: *const Options) []const []const u8 {
         assert(options.bootnodes_count <= bootnodes_max);
@@ -202,6 +210,12 @@ fn apply(options: *Options, name: []const u8, value: ?[]const u8) Error!void {
         _ = try profile_of(text);
     } else if (eql(name, "unsafe.block.signer")) {
         options.unsafe_block_signer = primitives.Address.from_hex(text) catch
+            return error.InvalidValue;
+    } else if (eql(name, "pq.mode")) {
+        options.pq_mode = std.meta.stringToEnum(PqMode, text) orelse
+            return error.InvalidValue;
+    } else if (eql(name, "pq.seed.raw")) {
+        options.pq_identity_seed = pq_identity.parse_seed_hex(text) catch
             return error.InvalidValue;
     } else return error.UnknownFlag;
 }
@@ -367,6 +381,30 @@ test "options: rejects unknown flags, bad values, and missing values" {
     try testing.expectError(error.InvalidValue, parse(&.{"--p2p.ban.peers=maybe"}));
     try testing.expectError(error.MissingValue, parse(&.{"--p2p.listen.tcp"}));
     try testing.expectError(error.InvalidValue, parse(&.{"--p2p.scoring=heavy"}));
+}
+
+test "options: post-quantum mode and seed flags" {
+    const defaults = try parse(&.{});
+    try testing.expectEqual(PqMode.off, defaults.pq_mode);
+    try testing.expectEqual(@as(?pq_identity.Seed, null), defaults.pq_identity_seed);
+    const seed_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const parsed = try parse(&.{
+        "--p2p.pq.mode=require",
+        "--p2p.pq.seed.raw=" ++ seed_hex,
+    });
+    try testing.expectEqual(PqMode.require, parsed.pq_mode);
+    try testing.expectEqual(@as(u8, 0x01), parsed.pq_identity_seed.?[0]);
+    try testing.expectEqual(@as(u8, 0xef), parsed.pq_identity_seed.?[31]);
+    const preferred = try parse(&.{
+        "--p2p.pq.mode",
+        "prefer",
+        "--p2p.pq.seed.raw=0x" ++ seed_hex,
+    });
+    try testing.expectEqual(PqMode.prefer, preferred.pq_mode);
+    try testing.expectEqual(parsed.pq_identity_seed.?, preferred.pq_identity_seed.?);
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.mode=invalid"}));
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.seed.raw=abcd"}));
+    try testing.expectError(error.InvalidValue, parse(&.{"--p2p.pq.seed.raw=zz"}));
 }
 
 test "options: bootnodes file as lines or a JSON array" {

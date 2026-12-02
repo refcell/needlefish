@@ -26,6 +26,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const multistream = @import("multistream.zig");
 const noise = @import("noise.zig");
+const noise_pq = @import("noise_pq.zig");
+const pq_identity = @import("pq_identity.zig");
 const yamux = @import("yamux.zig");
 const identify = @import("identify.zig");
 const ping = @import("ping.zig");
@@ -56,14 +58,26 @@ const event_reserve = 4;
 /// Per-stream outbound buffer for negotiation, identify, and ping bytes.
 pub const stream_buffer_bytes = 8 * 1024;
 /// Outbound buffers for the connection-level negotiations and noise handshake.
-const upgrade_buffer_bytes = 8 * 1024;
+const upgrade_buffer_bytes = 16 * 1024;
 /// Smallest buffer `flush` accepts.
 pub const flush_length_min = 64;
 const identify_framed_max = identify.message_size_max + varint.length_max;
 
 pub const Session = yamux.Session(stream_count_max);
 
-const security_protocols = [_][]const u8{noise.protocol_id};
+pub const PqMode = enum { off, prefer, require };
+
+const security_protocols_off = [_][]const u8{noise.protocol_id};
+const security_protocols_prefer = [_][]const u8{ noise_pq.protocol_id, noise.protocol_id };
+const security_protocols_require = [_][]const u8{noise_pq.protocol_id};
+
+fn security_protocols_for(mode: PqMode) []const []const u8 {
+    return switch (mode) {
+        .off => &security_protocols_off,
+        .prefer => &security_protocols_prefer,
+        .require => &security_protocols_require,
+    };
+}
 const muxer_protocols = [_][]const u8{yamux.protocol_id};
 const gossip_protocols = [_][]const u8{ meshsub_v1_1, meshsub_v1_0 };
 const identify_protocols = [_][]const u8{identify.protocol_id};
@@ -77,7 +91,7 @@ comptime {
     assert(event_reserve < event_count_max);
     assert(stream_buffer_bytes >= 2 * multistream.frame_length_max + identify_framed_max);
     assert(upgrade_buffer_bytes >= 2 * multistream.frame_length_max +
-        noise.handshake_output_length_max);
+        noise_pq.handshake_output_length_max);
     assert(flush_length_min > noise.prefix_length + noise.tag_length + yamux.header_length);
 }
 
@@ -104,6 +118,14 @@ pub const Config = struct {
     gossip_frame_size_max: u32 = rpc.frame_size_max_default,
     /// Outbound gossip queue; null means one maximum frame.
     gossip_send_queue_bytes: ?u32 = null,
+    /// Post-quantum Noise transport agility mode (`off`, `prefer`, or `require`).
+    pq_mode: PqMode = .off,
+    /// Optional 32-byte ML-DSA-87 identity seed; null derives from `identity_secret`.
+    pq_identity_seed: ?pq_identity.Seed = null,
+    /// Ephemeral ML-KEM-1024 keygen seed (must be fresh randomness per connection).
+    pq_kem_seed: [noise_pq.kem_seed_length]u8 = @splat(0),
+    /// ML-KEM-1024 encapsulation seed (must be fresh randomness per connection).
+    pq_encaps_seed: [noise_pq.kem_encaps_seed_length]u8 = @splat(0),
 };
 
 pub const CloseReason = enum {
@@ -232,6 +254,90 @@ const Linear = struct {
     }
 };
 
+const HandshakeSeeds = struct {
+    identity_secret: identity.SecretKey,
+    static_seed: [32]u8,
+    ephemeral_seed: [32]u8,
+    pq_identity_seed: ?pq_identity.Seed,
+    pq_kem_seed: [noise_pq.kem_seed_length]u8,
+    pq_encaps_seed: [noise_pq.kem_encaps_seed_length]u8,
+};
+
+const Regions = struct {
+    memory: []u8,
+    session: []u8,
+    cipher_rx: []u8,
+    plaintext: []u8,
+    raw_tx: []u8,
+    secure_tx: []u8,
+    stream_tx: []u8,
+    identify_rx: []u8,
+    gossip_rx: []u8,
+    gossip_tx: []u8,
+    handshake_output: []u8,
+    pq_handshake: ?*noise_pq.Handshake,
+    remote_pq_key: ?*pq_identity.PublicKey,
+};
+
+fn allocate_regions(allocator: std.mem.Allocator, config: Config) !Regions {
+    const frame_bytes = config.gossip_frame_size_max + rpc.varint_length_max;
+    const queue_bytes = config.gossip_send_queue_bytes orelse frame_bytes;
+    assert(queue_bytes >= frame_bytes);
+    const pq_enabled = config.pq_mode != .off;
+    const pq_align = @alignOf(noise_pq.Handshake);
+    const sizes = [_]usize{
+        Session.memory_length,
+        noise.prefix_length + noise.message_length_max,
+        noise.message_length_max,
+        upgrade_buffer_bytes,
+        upgrade_buffer_bytes,
+        stream_count_max * stream_buffer_bytes,
+        identify_framed_max,
+        frame_bytes,
+        queue_bytes,
+        if (pq_enabled) noise_pq.handshake_output_length_max else noise.handshake_output_length_max,
+        if (pq_enabled) @sizeOf(noise_pq.Handshake) + pq_align else 0,
+        if (pq_enabled) @sizeOf(pq_identity.PublicKey) else 0,
+    };
+    var total: usize = 0;
+    for (sizes) |size| total += size;
+    const memory = try allocator.alloc(u8, total);
+    var parts: [sizes.len][]u8 = undefined;
+    var offset: usize = 0;
+    for (sizes, &parts) |size, *part| {
+        part.* = memory[offset..][0..size];
+        offset += size;
+    }
+    assert(offset == total);
+    return .{
+        .memory = memory,
+        .session = parts[0],
+        .cipher_rx = parts[1],
+        .plaintext = parts[2],
+        .raw_tx = parts[3],
+        .secure_tx = parts[4],
+        .stream_tx = parts[5],
+        .identify_rx = parts[6],
+        .gossip_rx = parts[7],
+        .gossip_tx = parts[8],
+        .handshake_output = parts[9],
+        .pq_handshake = aligned_pq_handshake(parts[10]),
+        .remote_pq_key = if (parts[11].len > 0)
+            @ptrCast(parts[11].ptr)
+        else
+            null,
+    };
+}
+
+fn aligned_pq_handshake(region: []u8) ?*noise_pq.Handshake {
+    if (region.len == 0) return null;
+    const base = @intFromPtr(region.ptr);
+    const aligned = std.mem.alignForward(usize, base, @alignOf(noise_pq.Handshake));
+    assert(aligned >= base);
+    assert(aligned - base + @sizeOf(noise_pq.Handshake) <= region.len);
+    return @ptrFromInt(aligned);
+}
+
 pub const Connection = struct {
     allocator: std.mem.Allocator,
     role: Role,
@@ -242,7 +348,14 @@ pub const Connection = struct {
     gossip_frame_size_max: u32,
 
     security: Negotiator,
-    handshake: noise.Handshake,
+    pq_mode: PqMode,
+    use_pq: bool = false,
+    has_remote_pq_key: bool = false,
+    seeds: HandshakeSeeds,
+    handshake: noise.Handshake = undefined,
+    pq_handshake: ?*noise_pq.Handshake = null,
+    remote_pq_key_storage: ?*pq_identity.PublicKey = null,
+    handshake_output: []u8,
     transport: noise.Transport = undefined,
     remote: ?PeerId = null,
     local: PeerId,
@@ -291,31 +404,8 @@ pub const Connection = struct {
     pub fn init(allocator: std.mem.Allocator, role: Role, config: Config) !Connection {
         assert(config.gossip_frame_size_max > 0);
         assert(config.listen_addresses.len <= identify.listen_addresses_max);
-        const frame_bytes = config.gossip_frame_size_max + rpc.varint_length_max;
-        const queue_bytes = config.gossip_send_queue_bytes orelse frame_bytes;
-        assert(queue_bytes >= frame_bytes);
-        const sizes = [_]usize{
-            Session.memory_length,
-            noise.prefix_length + noise.message_length_max,
-            noise.message_length_max,
-            upgrade_buffer_bytes,
-            upgrade_buffer_bytes,
-            stream_count_max * stream_buffer_bytes,
-            identify_framed_max,
-            frame_bytes,
-            queue_bytes,
-        };
-        var total: usize = 0;
-        for (sizes) |size| total += size;
-        const memory = try allocator.alloc(u8, total);
-        errdefer allocator.free(memory);
-        var regions: [sizes.len][]u8 = undefined;
-        var offset: usize = 0;
-        for (sizes, &regions) |size, *region| {
-            region.* = memory[offset..][0..size];
-            offset += size;
-        }
-        assert(offset == total);
+        const regions = try allocate_regions(allocator, config);
+        errdefer allocator.free(regions.memory);
         var connection: Connection = .{
             .allocator = allocator,
             .role = role,
@@ -324,31 +414,35 @@ pub const Connection = struct {
             .now_ns = config.now_ns,
             .gossip_frame_size_max = config.gossip_frame_size_max,
             .security = .none,
-            .handshake = try noise.Handshake.init(
-                if (role == .dialer) .initiator else .responder,
-                .{
-                    .identity_secret = config.identity_secret,
-                    .static_seed = config.static_seed,
-                    .ephemeral_seed = config.ephemeral_seed,
-                },
-            ),
+            .pq_mode = config.pq_mode,
+            .seeds = .{
+                .identity_secret = config.identity_secret,
+                .static_seed = config.static_seed,
+                .ephemeral_seed = config.ephemeral_seed,
+                .pq_identity_seed = config.pq_identity_seed,
+                .pq_kem_seed = config.pq_kem_seed,
+                .pq_encaps_seed = config.pq_encaps_seed,
+            },
+            .pq_handshake = regions.pq_handshake,
+            .remote_pq_key_storage = regions.remote_pq_key,
+            .handshake_output = regions.handshake_output,
             .local = peer_id.from_public_key(try secp256k1.public_key(config.identity_secret)),
-            .session = Session.init(if (role == .dialer) .client else .server, regions[0]),
-            .memory = memory,
-            .cipher_rx = regions[1],
-            .plaintext = regions[2],
-            .raw_tx = regions[3],
-            .secure_tx = regions[4],
-            .stream_tx = regions[5],
-            .identify_rx = regions[6],
-            .gossip_rx = regions[7],
-            .gossip_tx = regions[8],
+            .session = Session.init(if (role == .dialer) .client else .server, regions.session),
+            .memory = regions.memory,
+            .cipher_rx = regions.cipher_rx,
+            .plaintext = regions.plaintext,
+            .raw_tx = regions.raw_tx,
+            .secure_tx = regions.secure_tx,
+            .stream_tx = regions.stream_tx,
+            .identify_rx = regions.identify_rx,
+            .gossip_rx = regions.gossip_rx,
+            .gossip_tx = regions.gossip_tx,
             .prng = std.Random.DefaultPrng.init(config.random_seed),
         };
         try connection.encode_local_identify(config);
         connection.security = start_negotiator(
             role,
-            &security_protocols,
+            security_protocols_for(config.pq_mode),
             connection.raw_tx,
             &connection.raw_tx_length,
         );
@@ -419,6 +513,19 @@ pub const Connection = struct {
 
     pub fn is_established(connection: *const Connection) bool {
         return connection.phase == .established;
+    }
+
+    /// True when the connection completed the post-quantum `/noise-pq/1.0.0` handshake.
+    pub fn is_post_quantum(connection: *const Connection) bool {
+        assert(!connection.has_remote_pq_key or connection.use_pq);
+        return connection.use_pq and connection.has_remote_pq_key;
+    }
+
+    /// The verified remote ML-DSA-87 public key, or null for classical / unestablished links.
+    pub fn remote_pq_public_key(connection: *const Connection) ?pq_identity.PublicKey {
+        if (!connection.has_remote_pq_key) return null;
+        assert(connection.use_pq);
+        return connection.remote_pq_key_storage.?.*;
     }
 
     pub fn closed_reason(connection: *const Connection) ?CloseReason {
@@ -520,30 +627,80 @@ pub const Connection = struct {
         };
         if (!connection.append_raw(step.output)) return 0;
         if (step.outcome == .selected) {
-            assert(std.mem.eql(u8, connection.security.selected(), noise.protocol_id));
-            var output: [noise.handshake_output_length_max]u8 = undefined;
-            const first = connection.handshake.start(&output) catch {
-                connection.fail(.handshake_failed);
-                return 0;
-            };
-            if (!connection.append_raw(first)) return 0;
-            connection.security = .none;
-            connection.phase = .handshake;
+            if (!connection.start_selected_handshake()) return 0;
         }
         assert(step.consumed > 0);
         return step.consumed;
     }
 
+    fn start_selected_handshake(connection: *Connection) bool {
+        assert(connection.phase == .security);
+        const selected = connection.security.selected();
+        const role: noise.Role = if (connection.role == .dialer) .initiator else .responder;
+        const first = if (std.mem.eql(u8, selected, noise_pq.protocol_id)) blk: {
+            assert(connection.pq_mode != .off);
+            const hs = connection.pq_handshake.?;
+            connection.use_pq = true;
+            hs.init_in_place(role, .{
+                .identity_secret = connection.seeds.identity_secret,
+                .pq_identity_seed = connection.seeds.pq_identity_seed,
+                .static_seed = connection.seeds.static_seed,
+                .ephemeral_seed = connection.seeds.ephemeral_seed,
+                .kem_seed = connection.seeds.pq_kem_seed,
+                .encaps_seed = connection.seeds.pq_encaps_seed,
+            }) catch {
+                connection.fail(.handshake_failed);
+                return false;
+            };
+            break :blk hs.start(connection.handshake_output) catch {
+                connection.fail(.handshake_failed);
+                return false;
+            };
+        } else blk: {
+            assert(std.mem.eql(u8, selected, noise.protocol_id));
+            assert(connection.pq_mode != .require);
+            connection.use_pq = false;
+            connection.handshake = noise.Handshake.init(role, .{
+                .identity_secret = connection.seeds.identity_secret,
+                .static_seed = connection.seeds.static_seed,
+                .ephemeral_seed = connection.seeds.ephemeral_seed,
+            }) catch {
+                connection.fail(.handshake_failed);
+                return false;
+            };
+            break :blk connection.handshake.start(connection.handshake_output) catch {
+                connection.fail(.handshake_failed);
+                return false;
+            };
+        };
+        if (!connection.append_raw(first)) return false;
+        connection.security = .none;
+        connection.phase = .handshake;
+        assert(connection.phase == .handshake);
+        return true;
+    }
+
     fn step_handshake(connection: *Connection, input: []const u8) usize {
         assert(connection.phase == .handshake);
-        var output: [noise.handshake_output_length_max]u8 = undefined;
-        const step = connection.handshake.receive(input, &output) catch {
+        const result = if (connection.use_pq)
+            connection.pq_handshake.?.receive(input, connection.handshake_output)
+        else
+            connection.handshake.receive(input, connection.handshake_output);
+        const step = result catch {
             connection.fail(.handshake_failed);
             return 0;
         };
         if (!connection.append_raw(step.output)) return 0;
         if (step.done) {
-            connection.transport = connection.handshake.finish();
+            if (connection.use_pq) {
+                connection.pq_handshake.?.finish_into(
+                    &connection.transport,
+                    connection.remote_pq_key_storage.?,
+                );
+                connection.has_remote_pq_key = true;
+            } else {
+                connection.transport = connection.handshake.finish();
+            }
             connection.remote = connection.transport.remote_peer;
             connection.phase = .muxer;
             connection.muxer = start_negotiator(

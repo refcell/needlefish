@@ -13,6 +13,7 @@ const network_module = @import("network.zig");
 const options_module = @import("options.zig");
 const enr = @import("peers/enr.zig");
 const secp256k1 = @import("peers/secp256k1.zig");
+const pq_identity = @import("libp2p/pq_identity.zig");
 const ssz = @import("gossip/ssz_payload.zig");
 const validity = @import("gossip/validity.zig");
 const primitives = @import("../../common/primitives/root.zig");
@@ -66,9 +67,11 @@ const Pair = struct {
     /// `Options` borrows its argument strings, so they live as long as the networks.
     flags: [2][3][64]u8,
     boot_flags: [2][enr.text_length_max + 16]u8,
+    pq_mode_flag: ?[]const u8 = null,
 
-    fn init(pair: *Pair, family: Family) !void {
+    fn init(pair: *Pair, family: Family, pq_mode_flag: ?[]const u8) !void {
         pair.family = family;
+        pair.pq_mode_flag = pq_mode_flag;
         pair.io = try io_module.init_for_test();
         errdefer pair.io.deinit();
         pair.rollup = .{ .l2_chain_id = chain_id, .block_time = 2 };
@@ -90,7 +93,8 @@ const Pair = struct {
 
     fn init_network(pair: *Pair, index: usize) !void {
         const ports = pair.ports[index];
-        var arguments: [4][]const u8 = undefined;
+        var arguments: [5][]const u8 = undefined;
+        var arg_count: usize = 4;
         arguments[0] = switch (pair.family) {
             .ip4 => "--p2p.listen.ip=127.0.0.1",
             .ip6 => "--p2p.listen.ip=::1",
@@ -116,7 +120,11 @@ const Pair = struct {
         arguments[3] = try std.fmt.bufPrint(&pair.boot_flags[index], "--p2p.bootnodes={s}", .{
             enr.encode_text(&text, &boot),
         });
-        const options = try options_module.parse(&arguments);
+        if (pair.pq_mode_flag) |flag| {
+            arguments[arg_count] = flag;
+            arg_count += 1;
+        }
+        const options = try options_module.parse(arguments[0..arg_count]);
         try pair.networks[index].init(
             testing.allocator,
             &pair.io,
@@ -191,17 +199,21 @@ const Pair = struct {
 };
 
 test "p2p loopback: real UDP discovery, TCP libp2p, and gossip on the OS IO backend" {
-    try expect_loopback(.ip4);
+    try expect_loopback(.ip4, null);
 }
 
 test "p2p loopback: the same over IPv6 (::1)" {
-    try expect_loopback(.ip6);
+    try expect_loopback(.ip6, null);
 }
 
-fn expect_loopback(family: Family) !void {
+test "p2p loopback: post-quantum Noise XXhfs require mode over real OS sockets" {
+    try expect_loopback(.ip4, "--p2p.pq.mode=require");
+}
+
+fn expect_loopback(family: Family, pq_mode_flag: ?[]const u8) !void {
     const pair = try testing.allocator.create(Pair);
     defer testing.allocator.destroy(pair);
-    try pair.init(family);
+    try pair.init(family, pq_mode_flag);
     defer pair.deinit();
     const start = pair.io.now_realtime_ns();
     while (!pair.connected()) {
@@ -216,8 +228,29 @@ fn expect_loopback(family: Family) !void {
         try testing.expect(network.transport.stats.datagrams_sent > 0);
         try testing.expectEqual(@as(u64, 0), network.transport.stats.datagram_receive_errors);
     }
+    if (pq_mode_flag != null) {
+        try expect_pq_established(pair);
+    }
     const scratch = try testing.allocator.alloc(u8, 10 << 20);
     defer testing.allocator.free(scratch);
     try pair.deliver(0, 7, scratch);
     try pair.deliver(1, 8, scratch);
+}
+
+fn expect_pq_established(pair: *const Pair) !void {
+    assert(pair.pq_mode_flag != null);
+    for (&pair.networks, 0..) |*network, index| {
+        try testing.expect(network.transport.stats.pq_established >= 1);
+        const other_seed = pq_identity.derive_seed_from_secp256k1(pair.secrets[1 - index]);
+        const other_pq = pq_identity.keypair_from_seed(&other_seed);
+        var verified_links: u32 = 0;
+        for (network.transport.links) |*link| {
+            if (!link.connection_live or !link.connection.is_established()) continue;
+            try testing.expect(link.connection.is_post_quantum());
+            const remote_key = link.connection.remote_pq_public_key().?;
+            try testing.expectEqualSlices(u8, &other_pq.public_key, &remote_key);
+            verified_links += 1;
+        }
+        try testing.expect(verified_links >= 1);
+    }
 }

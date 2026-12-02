@@ -199,6 +199,8 @@ pub fn Network(comptime IO: type) type {
                 .seed = seed,
                 .links_max = options.peers_hi + options.max_pending_outgoing,
                 .discovery_listen = discovery_listen,
+                .pq_mode = options.pq_mode,
+                .pq_identity_seed = options.pq_identity_seed,
             });
         }
 
