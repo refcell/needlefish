@@ -981,6 +981,7 @@ fn audit_conn_config(prng: *Prng, mode: libp2p.connection.PqMode) libp2p.connect
         .now_ns = 0,
         .gossip_frame_size_max = 64 * 1024,
         .pq_mode = mode,
+        .pq_identity_seed = null,
         .pq_kem_seed = undefined,
         .pq_encaps_seed = undefined,
     };
@@ -995,6 +996,11 @@ fn audit_conn_config(prng: *Prng, mode: libp2p.connection.PqMode) libp2p.connect
     prng.fill(&cfg.ephemeral_seed);
     prng.fill(&cfg.pq_kem_seed);
     prng.fill(&cfg.pq_encaps_seed);
+    if (mode != .off) {
+        var id_seed: libp2p.pq_identity.Seed = undefined;
+        prng.fill(&id_seed);
+        cfg.pq_identity_seed = id_seed;
+    }
     assert(cfg.pq_mode == mode);
     return cfg;
 }
@@ -1045,7 +1051,7 @@ fn check_noise_pq_handshake(allocator: std.mem.Allocator, prng: *Prng) !bool {
     if (!dialer.is_established() or !listener.is_established()) return false;
     if (!dialer.is_post_quantum() or !listener.is_post_quantum()) return false;
 
-    const l_seed = libp2p.pq_identity.derive_seed_from_secp256k1(l_cfg.identity_secret);
+    const l_seed = l_cfg.pq_identity_seed.?;
     const l_pk = libp2p.pq_identity.keypair_from_seed(&l_seed).public_key;
     const remote_pk = dialer.remote_pq_public_key() orelse return false;
     if (!std.mem.eql(u8, &l_pk, &remote_pk)) return false;

@@ -283,6 +283,7 @@ const NodeState = struct {
     peer: peer_id.PeerId,
     node_id: enr.NodeId,
     record: enr.Record,
+    pq_keypair: pq_identity.KeyPair,
     pq_public_key: pq_identity.PublicKey,
     service: ?*Service = null,
     prng: Prng,
@@ -314,7 +315,14 @@ fn make_conn_config(
     prng: *Prng,
     now_ns: u64,
     pq_mode: connection_module.PqMode,
+    pq_keypair: ?*const pq_identity.KeyPair,
 ) connection_module.Config {
+    var pq_seed: ?pq_identity.Seed = null;
+    if (pq_mode != .off and pq_keypair == null) {
+        var seed: pq_identity.Seed = undefined;
+        prng.fill(&seed);
+        pq_seed = seed;
+    }
     var cfg: connection_module.Config = .{
         .identity_secret = secret,
         .static_seed = undefined,
@@ -323,6 +331,8 @@ fn make_conn_config(
         .now_ns = now_ns,
         .gossip_frame_size_max = 64 * 1024,
         .pq_mode = pq_mode,
+        .pq_keypair = pq_keypair,
+        .pq_identity_seed = pq_seed,
         .pq_kem_seed = undefined,
         .pq_encaps_seed = undefined,
     };
@@ -431,8 +441,10 @@ const SimWorld = struct {
                 .tcp = 9222,
                 .opstack = .{ .chain_id = chain_id },
             });
-            const pq_seed = pq_identity.derive_seed_from_secp256k1(secret);
-            const pq_pk = pq_identity.keypair_from_seed(&pq_seed).public_key;
+            var pq_seed: pq_identity.Seed = undefined;
+            w.prng.fill(&pq_seed);
+            const pq_kp = pq_identity.keypair_from_seed(&pq_seed);
+            const pq_pk = pq_kp.public_key;
             const skew_ms: i64 = if (idx >= node_verifier_first and idx < node_adversary)
                 @as(i64, @intCast(w.prng.below(4001))) - 2000
             else
@@ -442,6 +454,7 @@ const SimWorld = struct {
                 .peer = id,
                 .node_id = nid,
                 .record = record,
+                .pq_keypair = pq_kp,
                 .pq_public_key = pq_pk,
                 .service = null,
                 .prng = Prng.init(w.prng.int(u64)),
@@ -557,12 +570,14 @@ const SimWorld = struct {
             &w.prng,
             w.node_now_ns(link.a),
             .require,
+            &w.nodes[link.a].pq_keypair,
         );
         const l_cfg = make_conn_config(
             w.nodes[link.b].secret,
             &w.prng,
             w.node_now_ns(link.b),
             .require,
+            &w.nodes[link.b].pq_keypair,
         );
         link.dialer = try Connection.init(w.allocator, .dialer, d_cfg);
         errdefer {
@@ -1166,7 +1181,7 @@ fn run_mitm_downgrade_attacks(
         var dialer = try Connection.init(
             allocator,
             .dialer,
-            make_conn_config(d_secret, prng, 1, .require),
+            make_conn_config(d_secret, prng, 1, .require, null),
         );
         defer dialer.deinit();
         var flush_buf: [4 * multistream.frame_length_max]u8 = undefined;
@@ -1198,13 +1213,13 @@ fn run_mitm_downgrade_attacks(
         var dialer = try Connection.init(
             allocator,
             .dialer,
-            make_conn_config(s_a, prng, 1, pair[0]),
+            make_conn_config(s_a, prng, 1, pair[0], null),
         );
         defer dialer.deinit();
         var listener = try Connection.init(
             allocator,
             .listener,
-            make_conn_config(s_b, prng, 1, pair[1]),
+            make_conn_config(s_b, prng, 1, pair[1], null),
         );
         defer listener.deinit();
         pump_raw_pair(&dialer, &listener, scratch);
@@ -1234,13 +1249,13 @@ fn run_handshake_corruption_attacks(
         var dialer = try Connection.init(
             allocator,
             .dialer,
-            make_conn_config(s_a, prng, 1, .require),
+            make_conn_config(s_a, prng, 1, .require, null),
         );
         defer dialer.deinit();
         var listener = try Connection.init(
             allocator,
             .listener,
-            make_conn_config(s_b, prng, 1, .require),
+            make_conn_config(s_b, prng, 1, .require, null),
         );
         defer listener.deinit();
 
