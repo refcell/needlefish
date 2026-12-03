@@ -21,6 +21,7 @@ pub const state = @import("state.zig");
 pub const overlay = @import("overlay.zig");
 pub const chain = @import("chain.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const pq_snapshot = @import("pq_snapshot.zig");
 pub const evm_backend = @import("evm_backend.zig");
 pub const history = @import("history.zig");
 pub const path_index = @import("path_index.zig");

@@ -17,5 +17,6 @@ pub const Cluster = cluster.Cluster;
 
 test {
     _ = @import("pq_dst_test.zig");
+    _ = @import("pq_fullstack_dst_test.zig");
     std.testing.refAllDecls(@This());
 }

@@ -11,6 +11,7 @@ pub const pq_identity = @import("pq_identity.zig");
 pub const chacha_poly = @import("chacha_poly.zig");
 pub const noise = @import("noise.zig");
 pub const noise_pq = @import("noise_pq.zig");
+pub const pq_suite_transport = @import("pq_suite_transport.zig");
 pub const yamux = @import("yamux.zig");
 pub const identify = @import("identify.zig");
 pub const ping = @import("ping.zig");
