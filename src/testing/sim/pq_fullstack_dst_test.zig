@@ -498,7 +498,7 @@ fn simulate_lms_snapshot_lifecycle(
 
     var lms_kp = Lms.keygen(&lms_id, &lms_seed);
     defer lms_kp.state.zeroize();
-    const lms_fp = pq_snapshot.signer_fingerprint(&lms_kp.public_key);
+    const lms_fp = pq_snapshot.signer_fingerprint_for(.lms_sha256_m24_h5_w4, &lms_kp.public_key);
 
     var manifest_buf: [pq_snapshot.max_manifest_length]u8 = undefined;
     const m0 = try pq_snapshot.sign_snapshot_lms(
@@ -595,7 +595,7 @@ fn simulate_attestations(
     const verifier = try pq_attestation.ThresholdVerifier(4).init(&.{
         MlDsa87.public_key_fingerprint(&kp1.public_key),
         Hybrid.public_key_fingerprint(&kp2.public_key),
-        pq_attestation.signer_fingerprint(&kp3.public_key),
+        pq_attestation.signer_fingerprint(.lms_sha256_m24_h5_w4, &kp3.public_key),
     }, 2);
 
     const a1 = try pq_attestation.attest(MlDsa87, &kp1.secret_key, &kp1.public_key, claim, null);

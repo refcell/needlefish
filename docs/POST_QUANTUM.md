@@ -19,6 +19,11 @@ block replay, and classical libp2p peers:
 | Digital Signatures | ML-DSA-87 (+ 44/65) | NIST FIPS 204 | P2P peer authentication, PQ unsafe-block gossip, EVM precompiles |
 | Stateful Hash Signatures | LMS SHA-256/192 (+ SHA-256/256) | NIST SP 800-208 / RFC 8554 | CNSA 2.0 software, genesis, snapshot, and upgrade artifact signing |
 | EVM Verification | `VERIFY_MLDSA44` (`0x12`), `VERIFY_MLDSA65` (`0x13`), `VERIFY_MLDSA87` (`0x14`) | EIP-8355 (Draft) | On-chain PQ smart accounts and bridges (opt-in gated) |
+| Composable Traits | `SignatureScheme`, `Hybrid`, `KemScheme`, `CommitmentScheme`, `CryptoSuite` | Commonware-style zero-cost traits + wire registries | Algorithm agility across execution, consensus, batcher, proofs, snapshots, P2P |
+| Native PQ Execution | `TxType.pq = 0x7a` + `ChainSpec.post_quantum_time` | Algorithm-agile EIP-2718 (stateless PQ schemes) | On-chain PQ transactions, txpool, span-batching, RPC, and executor |
+| PQ EL & CL Networking | `PqRlpx(Kem, Signer)` + `PqDisc(Kem, Signer)` / `PqEnr` + `PqHandshake(Kem, Signer)` | Composable KEM + PQ-auth handshakes | Post-quantum execution RLPx, discv5/ENR, and libp2p transport |
+| PQ Batcher & DA | `PqChannelBuilder(Signer, Commitment)`, `derivation_version_pq = 0x01`, `Sha3MerkleCommitment`, `PqBatchAuthenticator` | Hash-based SHA3-256 Merkle DA + PQ channel auth | Reorg-safe PQ L1 derivation authentication without BLS12-381 KZG |
+| PQ Snapshots & Proofs | `pq_snapshot` + `pq_attestation` (`ThresholdVerifier`) | ML-DSA / Hybrid / CNSA 2.0 LMS SHA-256/192 | Authenticated state checkpoints and heterogeneous k-of-n fault-proof quorums |
 
 ## Recorded Assumptions & Design Decisions
 
@@ -142,3 +147,9 @@ block replay, and classical libp2p peers:
   - OS-socket TCP/UDP loopback test (`loopback_test.zig`) establishes `/noise-pq/1.0.0` + `--p2p.pq.gossip=require` with independent 256-bit `handshake_entropy`, gossips an ML-DSA-87 block (`pq_authenticated == true`), and rejects forged classical-only and wrong-ML-DSA blocks.
   - Offline Base mainnet replay (`src/infra/replay/testdata/base-mainnet-53715983-10.nfrp`): 10/10 blocks (253 txs, 46.5 Mgas) bit-identical.
   - `base pq audit`: 8/8 checks passing.
+- **Commonware-Style Full-Stack PQ & Wave 4/5 Hardening Verification:**
+  - `src/common/crypto/scheme/`: comptime trait validation across 7 signature schemes (including `Hybrid(Classical, Pq)` with canonical secp256k1 `recovery_id` anti-malleability and algorithm-bound `SHA3-256("needlefish-pk-fp-v1:" || alg_id || pk)` fingerprints), 5 KEM schemes, strict `Sha3MerkleCommitment` chunk bounds, and 4 pre-built `CryptoSuite` bundles (`Cnsa2Suite`, `HybridCnsa2Suite`, `FastPqSuite`, `TransitionSuite`).
+  - Native PQ Execution (`TxType.pq = 0x7a` + `ChainSpec.post_quantum_time`): 4 swappable schemes (`MlDsa44`, `MlDsa65`, `MlDsa87`, `HybridSecp256k1MlDsa87`) executed in one block with contract deployment invoking EIP-8355 `0x14`, stateful LMS rejection on `0x7a`, full `rpc_types`, `batcher/source`, and `span_batch_tx_data` round-trips, fork isolation, and canonical RLP fuzzing.
+  - Composable PQ RLPx + PQ discv5/ENR (`pq_rlpx.zig`, `pq_crypto.zig`): algorithm-swap proofs across `Cnsa2`, `HybridCnsa2`, and `FastPq`, full MITM/tamper/implicit-rejection checks, and fuzzing.
+  - PQ Batcher & Derivation (`pq_frame.zig`, `pq_channel.zig`, `pq_auth.zig`): 16-seed Quantum-Adversary DST with key rotation, algorithm swaps, L1-sender flood defense, non-clearing conflict handling, and L1-block-anchored reorg-safe replay guard (`rewind_to_l1_block` / `reset`).
+  - PQ Snapshots, Fault Proofs, & Full-Stack Suite DST (`pq_snapshot.zig`, `pq_attestation.zig`, `pq_suite_transport.zig`, `pq_fullstack_dst_test.zig`): ML-DSA/Hybrid/CNSA 2.0 LMS snapshot authentication (`error.StateRootMismatch` on tampered root), 2-of-3 heterogeneous PQ fault-proof quorums, and 3-suite x 8-seed deterministic full-stack DST with exact SHA3-256 `trace_hash` verification.
