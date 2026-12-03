@@ -78,7 +78,7 @@ pub const Config = struct {
     schedule_buckets_max: u32 = 1 << 20,
     schedule_entries_max: u32 = 1 << 13,
     /// Maximum compiled native JIT programs retained in cache (LRU).
-    jit_cache_capacity: u32 = 128,
+    jit_cache_capacity: u32 = 512,
 
     pub fn validate(config: Config) void {
         assert(config.depth_max >= 1 and config.depth_max <= 1024);

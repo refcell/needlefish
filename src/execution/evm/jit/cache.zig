@@ -77,6 +77,7 @@ pub const JitCache = struct {
     tick: u64 = 0,
     native_frames: u64 = 0,
     compile_count: u64 = 0,
+    eviction_epoch: u64 = 0,
 
     const max_probes: usize = 16;
 
@@ -125,6 +126,7 @@ pub const JitCache = struct {
         self.tick = 0;
         self.native_frames = 0;
         self.compile_count = 0;
+        self.eviction_epoch +%= 1;
     }
 
     fn slot_index(self: *const JitCache, hash: *const [32]u8, fork: Fork) usize {
@@ -139,6 +141,7 @@ pub const JitCache = struct {
         fork: Fork,
         code: []const u8,
         eager: bool,
+        allow_evict: bool,
     ) ?*const Program {
         if (comptime !native_supported) return null;
         if (code.len == 0 or code.len > analysis.max_code_size) return null;
@@ -149,7 +152,7 @@ pub const JitCache = struct {
             }
         }
         self.tick += 1;
-        return self.lookup_probe(hash, fork, code, eager);
+        return self.lookup_probe(hash, fork, code, eager, allow_evict);
     }
 
     fn lookup_probe(
@@ -158,6 +161,7 @@ pub const JitCache = struct {
         fork: Fork,
         code: []const u8,
         eager: bool,
+        allow_evict: bool,
     ) ?*const Program {
         const start = self.slot_index(hash, fork);
         const limit = @min(self.entries.len, max_probes);
@@ -179,10 +183,14 @@ pub const JitCache = struct {
                 lru_idx = idx;
             }
         }
-        const slot_idx = free_idx orelse lru_idx;
+        const slot_idx = free_idx orelse blk: {
+            if (!allow_evict) return null;
+            break :blk lru_idx;
+        };
         const slot = &self.entries[slot_idx];
         if (slot.occupied) {
             if (slot.program) |*p| p.deinit();
+            self.eviction_epoch +%= 1;
         }
         slot.* = .{
             .hash = hash.*,
@@ -232,3 +240,30 @@ pub const JitCache = struct {
         return null;
     }
 };
+
+test "JitCache: allow_evict false preserves active entries and eviction bumps epoch" {
+    const testing = std.testing;
+    if (!native_supported) return error.SkipZigTest;
+    var cache = try JitCache.init(testing.allocator, 16, 1);
+    defer cache.deinit();
+    const code = [_]u8{ 0x60, 0x01, 0x00 };
+    var h0: [32]u8 = @splat(0);
+    const p0 = cache.lookup(&h0, .cancun, &code, true, true) orelse
+        return error.TestUnexpectedResult;
+    const orig_entry = p0.entry;
+    // Fill all 16 slots + probe beyond capacity with allow_evict=false: p0 must stay intact.
+    for (1..32) |i| {
+        var h: [32]u8 = @splat(0);
+        h[0] = @intCast(i);
+        _ = cache.lookup(&h, .cancun, &code, true, false);
+    }
+    try testing.expectEqual(@as(u64, 0), cache.eviction_epoch);
+    const p0_again = cache.lookup(&h0, .cancun, &code, true, false) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(orig_entry, p0_again.entry);
+    // With allow_evict=true, inserting beyond capacity evicts and bumps eviction_epoch.
+    var h_evict: [32]u8 = @splat(0);
+    h_evict[0] = 0xfe;
+    _ = cache.lookup(&h_evict, .cancun, &code, true, true);
+    try testing.expect(cache.eviction_epoch >= 1);
+}

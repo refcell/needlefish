@@ -1221,6 +1221,10 @@ fn h_keccak256(
     var g = sub[0];
     const size = sp[1];
     const next_sp = sp + 1;
+    if (size == 0) {
+        const empty = primitives.b256_to_u256(crypto.keccak.empty_digest);
+        return dispatch_word(ctx, pc, next_sp, g, empty);
+    }
     if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32) and size <= std.math.maxInt(u32)) {
         const sz: u64 = @intCast(size);
         const words = (sz + 31) >> 5;
@@ -1228,8 +1232,8 @@ fn h_keccak256(
         if (g >= word_cost) {
             g -= word_cost;
             const mem = &ctx.frame.memory;
-            if (sz == 0 or t0 + sz <= mem.len or expand_mem(mem, &g, t0 + sz)) {
-                const slice = if (sz == 0) &[_]u8{} else mem.bytes[@intCast(t0)..][0..@intCast(sz)];
+            if (t0 + sz <= mem.len or expand_mem(mem, &g, t0 + sz)) {
+                const slice = mem.bytes[@intCast(t0)..][0..@intCast(sz)];
                 const word: u256 = if (comptime crypto.keccak.arm64.supported) blk: {
                     if (ctx.evm.keccak_memo.entries.len == 0) {
                         var out: u256 = undefined;
@@ -1696,4 +1700,39 @@ pub fn run(comptime fork: Fork, evm: *Evm, frame: *Frame, allow_osr: bool) RunRe
     );
     if (ctx.osr_promoted) return .{ .osr_promote = ctx.osr_target };
     return .{ .exit = exit };
+}
+
+test "tco_cold: zero-size KECCAK256 with huge offset returns empty digest without OOG" {
+    const testing = std.testing;
+    const MemoryDatabase = @import("memory_db.zig").MemoryDatabase;
+    const State = @import("state.zig").State;
+    const state_mod = @import("state.zig");
+    const transaction = @import("transaction.zig");
+    var db = MemoryDatabase.init(testing.allocator);
+    defer db.deinit();
+    const code = [_]u8{
+        0x60, 0x00, 0x64, 0xff, 0xff, 0xff, 0xff, 0xff, 0x20,
+        0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    };
+    var target: [20]u8 = @splat(0);
+    target[19] = 0x42;
+    var caller: [20]u8 = @splat(0);
+    caller[19] = 0x01;
+    try db.put_account(target, 0, 0, &code);
+    try db.put_account(caller, 1_000_000_000, 0, &.{});
+    const limits = state_mod.Limits.for_block_gas(100_000);
+    var state = try State.init(testing.allocator, db.interface(), limits);
+    defer state.deinit(testing.allocator);
+    var machine = try Evm.init(testing.allocator, .{ .tier_mode = .cold_only }, &state);
+    defer machine.deinit(testing.allocator);
+    machine.block = .{ .base_fee = 0, .gas_limit = 100_000 };
+    const tx = transaction.TxEnv{
+        .caller = caller,
+        .to = target,
+        .gas_limit = 100_000,
+    };
+    const res = try transaction.transact(&machine, .cancun, &tx);
+    try testing.expect(res == .executed);
+    try testing.expect(res.executed.exit == .return_);
+    try testing.expectEqualSlices(u8, &crypto.keccak.empty_digest, res.executed.output);
 }

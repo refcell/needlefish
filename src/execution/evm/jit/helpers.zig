@@ -625,6 +625,7 @@ fn lookup_leaf_static(
     if (evm.last_static) |cached| {
         if (cached.fork == fork and cached.tx_id == tx_id and
             cached.reset_epoch == evm.state.reset_epoch and
+            cached.jit_epoch == evm.jit_cache.eviction_epoch and
             std.mem.eql(u8, &cached.address, &target) and
             cached.account.warm_tx == tx_id and
             std.mem.eql(u8, &cached.account.info.code_hash, &cached.code_hash))
@@ -647,7 +648,13 @@ fn lookup_leaf_static(
     if (comptime fork.at_least(.prague)) {
         if (bytecode.delegation_target(code) != null) return null;
     }
-    const prog = evm.jit_cache.lookup(&acc.info.code_hash, fork, code, false) orelse return null;
+    const prog = evm.jit_cache.lookup(
+        &acc.info.code_hash,
+        fork,
+        code,
+        false,
+        false,
+    ) orelse return null;
     if (!prog.is_leaf) return null;
     const entry = evm_module.StaticCalleeCache{
         .address = target,
@@ -658,6 +665,7 @@ fn lookup_leaf_static(
         .program = prog,
         .tx_id = tx_id,
         .reset_epoch = evm.state.reset_epoch,
+        .jit_epoch = evm.jit_cache.eviction_epoch,
     };
     evm.last_static = entry;
     return entry;

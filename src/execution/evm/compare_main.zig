@@ -338,7 +338,14 @@ fn measure_jit_compile(io: Io, prepared: *Prepared) ?u64 {
     const code = acc.code orelse return null;
     if (code.len == 0) return null;
     const c0 = now_ns(io);
-    if (prepared.machine.jit_cache.lookup(&acc.code_hash, prepared.fork, code, true) != null) {
+    const compiled = prepared.machine.jit_cache.lookup(
+        &acc.code_hash,
+        prepared.fork,
+        code,
+        true,
+        true,
+    );
+    if (compiled != null) {
         return now_ns(io) - c0;
     }
     return null;

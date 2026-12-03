@@ -232,6 +232,7 @@ pub const StaticCalleeCache = struct {
     program: *const jit.Program,
     tx_id: u32,
     reset_epoch: u64,
+    jit_epoch: u64,
 };
 
 /// 1-entry inline cache for hot leaf STATICCALL targets in Tier 0 / Tier 1.
@@ -470,7 +471,9 @@ pub const Evm = struct {
         const jit_allowed = (mode == .adaptive or mode == .jit_eager) and
             frame.gas <= std.math.maxInt(i64) and evm.tracer == null;
         if (jit_allowed) {
-            if (evm.jit_cache.lookup(&hash, fork, frame.raw_code, mode == .jit_eager)) |prog| {
+            const allow_evict = frame.depth == 0;
+            const eager = mode == .jit_eager;
+            if (evm.jit_cache.lookup(&hash, fork, frame.raw_code, eager, allow_evict)) |prog| {
                 return jit.execute_frame(fork, evm, frame, prog);
             }
         }
