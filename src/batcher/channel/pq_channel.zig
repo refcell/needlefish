@@ -41,6 +41,7 @@ pub fn PqChannelBuilder(comptime Signer: type, comptime Commitment: type) type {
         scheme.commitment.validate(Commitment);
         assert(Signer.is_post_quantum);
         assert(Signer.algorithm_id.is_post_quantum());
+        assert(!Signer.algorithm_id.is_stateful());
         assert(Commitment.is_post_quantum);
         assert(Commitment.commitment_id.is_post_quantum());
         assert(Commitment.Commitment == pq_frame.DaCommitment);
@@ -295,6 +296,8 @@ pub fn PqChannelBuilder(comptime Signer: type, comptime Commitment: type) type {
 
         /// Stateless verifier checking a single sampled chunk against its DA commitment.
         pub fn verify_chunk_sample(sample: *const ChunkSample) bool {
+            if (sample.chunk_data.len > Commitment.chunk_bytes) return false;
+            if (sample.commitment.chunk_count > Commitment.max_chunks) return false;
             assert(sample.chunk_data.len <= Commitment.chunk_bytes);
             assert(sample.commitment.chunk_count <= Commitment.max_chunks);
             return Commitment.verify_chunk(
@@ -420,7 +423,7 @@ fn verify_reassembled_and_samples(
     try testing.expectEqualSlices(u8, sealed.envelope_bytes, reassembled);
 
     const decoded = try PqChannelEnvelope.decode(reassembled);
-    const fp = S.public_key_fingerprint(&kp.public_key);
+    const fp = pq_frame.public_key_fingerprint(S.algorithm_id, &kp.public_key);
     try pq_frame.verify_envelope(&decoded, chain_id, &fp);
     try testing.expectEqualSlices(u8, builder.compressed_payload(), decoded.payload);
 
@@ -459,7 +462,7 @@ test "pq_channel: reset reuses buffers across channels without reallocating" {
     var builder = try FastPqChannelBuilder.init(testing.allocator, config, @splat(0x01));
     defer builder.deinit(testing.allocator);
 
-    const fp = S.public_key_fingerprint(&kp.public_key);
+    const fp = pq_frame.public_key_fingerprint(S.algorithm_id, &kp.public_key);
     for (0..3) |round| {
         const cid: ChannelId = @splat(@intCast(round + 1));
         if (round > 0) builder.reset(cid);
@@ -471,4 +474,46 @@ test "pq_channel: reset reuses buffers across channels without reallocating" {
         const sample = try builder.prove_chunk(0);
         try testing.expect(FastPqChannelBuilder.verify_chunk_sample(&sample));
     }
+}
+
+test "pq_channel: verify_chunk_sample rejects oversized chunk_data and inflated chunk_count" {
+    var oversized_chunk: [scheme.Sha3MerkleCommitment.chunk_bytes + 1]u8 = @splat(0xab);
+    const empty_proof: FastPqChannelBuilder.DaProof = .{ .chunk_index = 0, .depth = 0 };
+    const valid_commitment: FastPqChannelBuilder.DaCommitment = .{
+        .root = @splat(0x11),
+        .data_length = 64,
+        .chunk_count = 1,
+    };
+
+    // Oversized chunk_data (> 4096 bytes) must return false without panicking.
+    const oversized_sample: FastPqChannelBuilder.ChunkSample = .{
+        .channel_id = @splat(0x01),
+        .commitment = valid_commitment,
+        .chunk_index = 0,
+        .chunk_data = &oversized_chunk,
+        .proof = empty_proof,
+    };
+    try testing.expect(!FastPqChannelBuilder.verify_chunk_sample(&oversized_sample));
+
+    // Inflated chunk_count = 999 (> Commitment.max_chunks) must return false without panicking.
+    var inflated_commitment = valid_commitment;
+    inflated_commitment.chunk_count = 999;
+    const inflated_sample: FastPqChannelBuilder.ChunkSample = .{
+        .channel_id = @splat(0x02),
+        .commitment = inflated_commitment,
+        .chunk_index = 0,
+        .chunk_data = oversized_chunk[0..64],
+        .proof = empty_proof,
+    };
+    try testing.expect(!FastPqChannelBuilder.verify_chunk_sample(&inflated_sample));
+
+    // Both oversized chunk_data and inflated chunk_count together must also return false cleanly.
+    const both_bad_sample: FastPqChannelBuilder.ChunkSample = .{
+        .channel_id = @splat(0x03),
+        .commitment = inflated_commitment,
+        .chunk_index = 0,
+        .chunk_data = &oversized_chunk,
+        .proof = empty_proof,
+    };
+    try testing.expect(!FastPqChannelBuilder.verify_chunk_sample(&both_bad_sample));
 }

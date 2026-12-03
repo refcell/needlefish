@@ -161,10 +161,15 @@ fn lms_algorithm_id(comptime Lms: type) AlgorithmId {
         @compileError("unsupported LMS parameter set for pq_attestation");
 }
 
-/// Computes the SHA3-256 fingerprint of an attester public key.
-pub fn signer_fingerprint(public_key_bytes: []const u8) [32]u8 {
+/// Computes the algorithm-bound SHA3-256 fingerprint of an attester public key:
+/// `SHA3-256("needlefish-pk-fp-v1:" || alg_id || public_key_bytes)`.
+pub fn signer_fingerprint(alg_id: AlgorithmId, public_key_bytes: []const u8) [32]u8 {
     assert(public_key_bytes.len > 0);
-    const digest = shake.sha3_256(public_key_bytes);
+    var h = shake.Sha3_256.Hasher.init();
+    h.update("needlefish-pk-fp-v1:");
+    h.update(&[_]u8{@backingInt(alg_id)});
+    h.update(public_key_bytes);
+    const digest = h.final();
     assert(digest.len == 32);
     return digest;
 }
@@ -190,7 +195,8 @@ pub const OutputAttestation = struct {
 
     pub fn fingerprint(self: *const OutputAttestation) [32]u8 {
         assert(self.public_key_len > 0);
-        return signer_fingerprint(self.public_key_slice());
+        assert(self.public_key_len <= max_public_key_length);
+        return signer_fingerprint(self.alg_id, self.public_key_slice());
     }
 
     /// Verifies the PQ signature over `claim` and `alg_id` under `attestation_namespace`.
@@ -473,9 +479,9 @@ test "pq_attestation: heterogeneous 2-of-3 quorum (ML-DSA-87 + Hybrid + CNSA 2.0
     defer kp3.state.zeroize();
 
     const verifier = try ThresholdVerifier(8).init(&.{
-        MlDsa87.public_key_fingerprint(&kp1.public_key),
-        Hybrid.public_key_fingerprint(&kp2.public_key),
-        signer_fingerprint(&kp3.public_key),
+        signer_fingerprint(MlDsa87.algorithm_id, &kp1.public_key),
+        signer_fingerprint(Hybrid.algorithm_id, &kp2.public_key),
+        signer_fingerprint(lms_algorithm_id(Lms), &kp3.public_key),
     }, 2);
 
     const a1 = try attest(MlDsa87, &kp1.secret_key, &kp1.public_key, claim, null);
@@ -561,4 +567,17 @@ test "pq_attestation: fuzz decode and verify reject arbitrary bytes" {
     var prng = Prng.init(0xfa11_700f);
     _ = prng.int(u64);
     try fuzz.run_bytes({}, fuzz_decode_attestation, .{ .input_size_max = 256, .iterations = 128 });
+}
+
+test "pq_attestation: signer_fingerprint binds algorithm id" {
+    const raw_pk = "colliding-size-public-key-bytes-0123456789abcdef";
+    const fp_a = signer_fingerprint(.ml_dsa_87, raw_pk);
+    const fp_b = signer_fingerprint(.lms_sha256_m24_h5_w4, raw_pk);
+    try testing.expect(!std.mem.eql(u8, &fp_a, &fp_b));
+
+    var h = shake.Sha3_256.Hasher.init();
+    h.update("needlefish-pk-fp-v1:");
+    h.update(&[_]u8{@backingInt(AlgorithmId.lms_sha256_m24_h5_w4)});
+    h.update(raw_pk);
+    try testing.expectEqualSlices(u8, &h.final(), &fp_b);
 }

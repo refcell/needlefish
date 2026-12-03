@@ -80,6 +80,7 @@ pub const EncodeError = error{
     UnsupportedVersion,
     NonPostQuantumCommitment,
     NonPostQuantumAlgorithm,
+    UnsupportedAlgorithm,
     InvalidPublicKeyLength,
     InvalidSignatureLength,
     PayloadTooLarge,
@@ -92,6 +93,7 @@ pub const VerifyError = error{
     UnsupportedVersion,
     ChainIdMismatch,
     NonPostQuantumAlgorithm,
+    UnsupportedAlgorithm,
     NonPostQuantumCommitment,
     UnauthorizedBatcher,
     InvalidPublicKey,
@@ -125,6 +127,7 @@ pub const ReassembleError = error{
 /// Returns the fixed + key + signature byte overhead for a given PQ signature algorithm.
 pub fn envelope_overhead(alg_id: AlgorithmId) u32 {
     assert(alg_id.is_post_quantum());
+    assert(!alg_id.is_stateful());
     const pk_len: u32 = @intCast(alg_id.public_key_length());
     const sig_len: u32 = @intCast(alg_id.signature_length());
     const total = fixed_overhead + pk_len + sig_len;
@@ -132,10 +135,15 @@ pub fn envelope_overhead(alg_id: AlgorithmId) u32 {
     return total;
 }
 
-/// Computes the 32-byte SHA3-256 fingerprint of a serialized public key.
-pub fn public_key_fingerprint(public_key: []const u8) [32]u8 {
+/// Computes the algorithm-bound 32-byte SHA3-256 fingerprint of a serialized public key:
+/// `SHA3-256("needlefish-pk-fp-v1:" || alg_id || public_key)`.
+pub fn public_key_fingerprint(alg_id: AlgorithmId, public_key: []const u8) [32]u8 {
     assert(public_key.len > 0);
-    const digest = shake.sha3_256(public_key);
+    var h = shake.Sha3_256.Hasher.init();
+    h.update("needlefish-pk-fp-v1:");
+    h.update(&[_]u8{@backingInt(alg_id)});
+    h.update(public_key);
+    const digest = h.final();
     assert(digest.len == 32);
     return digest;
 }
@@ -169,6 +177,7 @@ pub const PqChannelEnvelope = struct {
         if (self.version != derivation_version_pq) return error.UnsupportedVersion;
         if (!self.commitment_id.is_post_quantum()) return error.NonPostQuantumCommitment;
         if (!self.alg_id.is_post_quantum()) return error.NonPostQuantumAlgorithm;
+        if (self.alg_id.is_stateful()) return error.UnsupportedAlgorithm;
         if (self.public_key.len != self.alg_id.public_key_length()) {
             return error.InvalidPublicKeyLength;
         }
@@ -225,6 +234,7 @@ pub const PqChannelEnvelope = struct {
             return error.UnsupportedAlgorithm;
         };
         if (!alg_id.is_post_quantum()) return error.NonPostQuantumAlgorithm;
+        if (alg_id.is_stateful()) return error.UnsupportedAlgorithm;
 
         var offset: usize = 65;
         const pk_len = std.mem.readInt(u16, encoded[offset..][0..2], .big);
@@ -280,7 +290,7 @@ pub fn signing_digest(envelope: *const PqChannelEnvelope) [32]u8 {
     preimage[25] = @backingInt(envelope.commitment_id);
     preimage[26..64].* = envelope.da_commitment.encode();
     preimage[64] = @backingInt(envelope.alg_id);
-    preimage[65..97].* = public_key_fingerprint(envelope.public_key);
+    preimage[65..97].* = public_key_fingerprint(envelope.alg_id, envelope.public_key);
     const digest = shake.sha3_256(&preimage);
     assert(digest.len == 32);
     return digest;
@@ -303,6 +313,7 @@ pub fn sign_envelope(
         assert(S.is_post_quantum);
         assert(S.algorithm_id.is_post_quantum());
     }
+    if (S.algorithm_id.is_stateful()) return error.UnsupportedAlgorithm;
     if (payload.len > max_payload_bytes) return error.PayloadTooLarge;
     assert(da_commitment.data_length == payload.len);
 
@@ -339,6 +350,7 @@ pub fn verify_envelope(
     if (envelope.version != derivation_version_pq) return error.UnsupportedVersion;
     if (envelope.l2_chain_id != expected_chain_id) return error.ChainIdMismatch;
     if (!envelope.alg_id.is_post_quantum()) return error.NonPostQuantumAlgorithm;
+    if (envelope.alg_id.is_stateful()) return error.UnsupportedAlgorithm;
     if (!envelope.commitment_id.is_post_quantum()) return error.NonPostQuantumCommitment;
     if (envelope.public_key.len != envelope.alg_id.public_key_length()) {
         return error.InvalidPublicKey;
@@ -347,7 +359,7 @@ pub fn verify_envelope(
         return error.InvalidSignature;
     }
 
-    const fingerprint = public_key_fingerprint(envelope.public_key);
+    const fingerprint = public_key_fingerprint(envelope.alg_id, envelope.public_key);
     if (expected_pq_batcher_fingerprint) |expected| {
         if (!std.crypto.timing_safe.eql([32]u8, fingerprint, expected.*)) {
             return error.UnauthorizedBatcher;
@@ -528,7 +540,7 @@ test "pq_frame: sign, encode, decode, and verify across PQ schemes" {
         );
         const encoded = try env.encode(&wire);
         const decoded = try PqChannelEnvelope.decode(encoded);
-        const fp = S.public_key_fingerprint(&kp.public_key);
+        const fp = public_key_fingerprint(S.algorithm_id, &kp.public_key);
         try verify_envelope(&decoded, chain_id, &fp);
         try testing.expectEqual(chain_id, decoded.l2_chain_id);
         try testing.expectEqualSlices(u8, &channel_id, &decoded.channel_id);
@@ -555,7 +567,7 @@ test "pq_frame: rejects tampering and classical downgrades" {
     const kp = S.keygen_deterministic(&seed);
     const payload = "tamper-detection-payload-for-da-and-signature-binding";
     const da = try Sha3MerkleCommitment.commit(payload);
-    const fp = S.public_key_fingerprint(&kp.public_key);
+    const fp = public_key_fingerprint(S.algorithm_id, &kp.public_key);
 
     var sig_buf: S.Signature = undefined;
     const env = try sign_envelope(S, 8453, @splat(0x11), da, payload, &kp, null, &sig_buf);
@@ -642,7 +654,7 @@ test "pq_frame: multi-frame split, out-of-order reassembly, and tx payload codec
     try testing.expectEqualSlices(u8, encoded, reassembled);
 
     const decoded = try PqChannelEnvelope.decode(reassembled);
-    const fp = S.public_key_fingerprint(&kp.public_key);
+    const fp = public_key_fingerprint(S.algorithm_id, &kp.public_key);
     try verify_envelope(&decoded, 8453, &fp);
 }
 
@@ -665,4 +677,91 @@ test "pq_frame: fuzz decode roundtrip and signature rejection" {
         .iterations = 256,
         .input_size_max = 4096,
     });
+}
+
+test "pq_frame: rejects stateful LMS in decode, encode, verify, and sign_envelope" {
+    const S = scheme.signature.MlDsa44;
+    const seed: [S.seed_length]u8 = @splat(0x5c);
+    const kp = S.keygen_deterministic(&seed);
+    const payload = "reject-stateful-lms-in-batcher-channel";
+    const da = try Sha3MerkleCommitment.commit(payload);
+    var sig_buf: S.Signature = undefined;
+    const env = try sign_envelope(S, 8453, @splat(0x44), da, payload, &kp, null, &sig_buf);
+    var wire: [8192]u8 = undefined;
+    const encoded = try env.encode(&wire);
+
+    // Stateful LMS algorithm IDs rejected on decode.
+    const lms_algs = [_]AlgorithmId{ .lms_sha256_m24_h5_w4, .lms_sha256_m24_h10_w4 };
+    for (lms_algs) |lms_alg| {
+        var bad: [8192]u8 = undefined;
+        @memcpy(bad[0..encoded.len], encoded);
+        bad[64] = @backingInt(lms_alg);
+        try testing.expectError(
+            error.UnsupportedAlgorithm,
+            PqChannelEnvelope.decode(bad[0..encoded.len]),
+        );
+        var bad_env = env;
+        bad_env.alg_id = lms_alg;
+        try testing.expectError(error.UnsupportedAlgorithm, bad_env.encode(&bad));
+        try testing.expectError(error.UnsupportedAlgorithm, verify_envelope(&bad_env, 8453, null));
+    }
+
+    // Stateful scheme wrapper rejected by sign_envelope with error.UnsupportedAlgorithm.
+    const DummyStateful = struct {
+        pub const algorithm_id: AlgorithmId = .lms_sha256_m24_h5_w4;
+        pub const name: []const u8 = "dummy-lms";
+        pub const is_post_quantum: bool = true;
+        pub const seed_length: usize = 32;
+        pub const public_key_length: usize = 52;
+        pub const secret_key_length: usize = 32;
+        pub const signature_length: usize = 1324;
+        pub const PublicKey = [public_key_length]u8;
+        pub const SecretKey = [secret_key_length]u8;
+        pub const Signature = [signature_length]u8;
+        pub const KeyPair = struct { public_key: PublicKey, secret_key: SecretKey };
+        pub fn keygen_deterministic(_: *const [seed_length]u8) KeyPair {
+            return .{ .public_key = @splat(1), .secret_key = @splat(2) };
+        }
+        pub fn sign_namespaced(
+            _: *const SecretKey,
+            _: []const u8,
+            _: []const u8,
+            _: ?*const [32]u8,
+        ) scheme.signature.Error!Signature {
+            return error.UnsupportedAlgorithm;
+        }
+        pub fn verify_namespaced(
+            _: *const PublicKey,
+            _: []const u8,
+            _: []const u8,
+            _: *const Signature,
+        ) bool {
+            return false;
+        }
+        pub fn public_key_to_address(_: *const PublicKey) [20]u8 {
+            return @splat(0);
+        }
+        pub fn public_key_fingerprint(_: *const PublicKey) [32]u8 {
+            return @splat(0);
+        }
+    };
+    const dummy_kp = DummyStateful.keygen_deterministic(&@as([32]u8, @splat(0)));
+    var dummy_sig: DummyStateful.Signature = undefined;
+    try testing.expectError(
+        error.UnsupportedAlgorithm,
+        sign_envelope(DummyStateful, 8453, @splat(0x44), da, payload, &dummy_kp, null, &dummy_sig),
+    );
+}
+
+test "pq_frame: public_key_fingerprint is algorithm-bound" {
+    const raw_pk = "identical-public-key-material-across-algorithms";
+    const fp_44 = public_key_fingerprint(.ml_dsa_44, raw_pk);
+    const fp_87 = public_key_fingerprint(.ml_dsa_87, raw_pk);
+    try testing.expect(!std.mem.eql(u8, &fp_44, &fp_87));
+
+    var h = shake.Sha3_256.Hasher.init();
+    h.update("needlefish-pk-fp-v1:");
+    h.update(&[_]u8{@backingInt(AlgorithmId.ml_dsa_87)});
+    h.update(raw_pk);
+    try testing.expectEqualSlices(u8, &h.final(), &fp_87);
 }
