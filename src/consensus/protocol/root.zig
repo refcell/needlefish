@@ -5,6 +5,7 @@ const std = @import("std");
 
 pub const block = @import("block.zig");
 pub const frame = @import("frame.zig");
+pub const pq_frame = @import("pq_frame.zig");
 pub const channel = @import("channel.zig");
 pub const brotli = @import("brotli.zig");
 pub const rollup_config = @import("rollup_config.zig");
@@ -22,6 +23,8 @@ pub const BlockId = block.BlockId;
 pub const BlockInfo = block.BlockInfo;
 pub const L2BlockInfo = block.L2BlockInfo;
 pub const Frame = frame.Frame;
+pub const PqChannelEnvelope = pq_frame.PqChannelEnvelope;
+pub const derivation_version_pq = pq_frame.derivation_version_pq;
 pub const ChannelId = frame.ChannelId;
 pub const Channel = channel.Channel;
 pub const RollupConfig = rollup_config.RollupConfig;

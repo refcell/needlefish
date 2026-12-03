@@ -64,6 +64,11 @@ pub const Config = struct {
 pub const AddError = error{ChannelFull};
 
 pub const manager = @import("manager.zig");
+pub const pq_channel = @import("pq_channel.zig");
+pub const PqChannelBuilder = pq_channel.PqChannelBuilder;
+pub const Cnsa2ChannelBuilder = pq_channel.Cnsa2ChannelBuilder;
+pub const HybridCnsa2ChannelBuilder = pq_channel.HybridCnsa2ChannelBuilder;
+pub const FastPqChannelBuilder = pq_channel.FastPqChannelBuilder;
 
 pub const ChannelOut = struct {
     config: Config,

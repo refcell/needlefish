@@ -18,6 +18,7 @@ pub const upgrades = @import("upgrades.zig");
 pub const attributes = @import("attributes.zig");
 pub const attributes_queue = @import("attributes_queue.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const pq_auth = @import("pq_auth.zig");
 pub const test_chain = @import("test_chain.zig");
 
 test {
