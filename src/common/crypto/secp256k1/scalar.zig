@@ -305,13 +305,13 @@ pub fn wnaf(magnitude: [4]u64, comptime window: u4, digits: *[wnaf_length_max]i1
     comptime assert(window >= 2 and window <= 15);
     assert(magnitude[3] == 0 and magnitude[2] <= 1);
     const padded: [5]u64 = .{ magnitude[0], magnitude[1], magnitude[2], 0, 0 };
-    @memset(digits, 0);
     var bit: u32 = 0;
     var carry: u32 = 0;
     var length: u32 = 0;
     while (bit < wnaf_length_max) {
         const word_bit: u32 = @intCast((padded[bit / 64] >> @intCast(bit % 64)) & 1);
         if (word_bit == carry) {
+            digits[bit] = 0;
             bit += 1;
             continue;
         }
@@ -321,7 +321,10 @@ pub fn wnaf(magnitude: [4]u64, comptime window: u4, digits: *[wnaf_length_max]i1
         assert(digit & 1 == 1);
         digits[bit] = @intCast(digit);
         length = bit + 1;
-        bit += window;
+        const next_bit = @min(bit + window, wnaf_length_max);
+        var z = bit + 1;
+        while (z < next_bit) : (z += 1) digits[z] = 0;
+        bit = next_bit;
     }
     assert(carry == 0);
     return length;

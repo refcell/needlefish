@@ -27,58 +27,94 @@ pub const Fp2 = struct {
         return a.c0.eql(b.c0) and a.c1.eql(b.c1);
     }
 
-    pub fn add(a: Fp2, b: Fp2) Fp2 {
-        return .{ .c0 = a.c0.add(b.c0), .c1 = a.c1.add(b.c1) };
+    pub inline fn add(a: Fp2, b: Fp2) Fp2 {
+        return .{ .c0 = Fp.add_fast4(a.c0, b.c0), .c1 = Fp.add_fast4(a.c1, b.c1) };
     }
 
-    pub fn sub(a: Fp2, b: Fp2) Fp2 {
-        return .{ .c0 = a.c0.sub(b.c0), .c1 = a.c1.sub(b.c1) };
+    pub inline fn sub(a: Fp2, b: Fp2) Fp2 {
+        return .{ .c0 = Fp.sub_fast4(a.c0, b.c0), .c1 = Fp.sub_fast4(a.c1, b.c1) };
     }
 
-    pub fn double(a: Fp2) Fp2 {
-        return .{ .c0 = a.c0.double(), .c1 = a.c1.double() };
+    pub inline fn double(a: Fp2) Fp2 {
+        return .{ .c0 = Fp.double_fast4(a.c0), .c1 = Fp.double_fast4(a.c1) };
     }
 
-    pub fn neg(a: Fp2) Fp2 {
-        return .{ .c0 = a.c0.neg(), .c1 = a.c1.neg() };
+    pub inline fn half(a: Fp2) Fp2 {
+        return .{ .c0 = Fp.half_fast4(a.c0), .c1 = Fp.half_fast4(a.c1) };
+    }
+
+    pub inline fn neg(a: Fp2) Fp2 {
+        return .{ .c0 = Fp.sub_fast4(.zero, a.c0), .c1 = Fp.sub_fast4(.zero, a.c1) };
     }
 
     /// Complex conjugate; equals the p-power Frobenius on Fp2.
-    pub fn conjugate(a: Fp2) Fp2 {
-        return .{ .c0 = a.c0, .c1 = a.c1.neg() };
+    pub inline fn conjugate(a: Fp2) Fp2 {
+        return .{ .c0 = a.c0, .c1 = Fp.sub_fast4(.zero, a.c1) };
     }
 
-    /// Karatsuba: three base-field multiplications.
+    /// Double-width unreduced Fp2 product components: `c0` holds `v0 - v1` (mod p*2^256),
+    /// `c1` holds `a0*b1 + a1*b0` (< 2*p^2). Used for lazy Fp6/Fp12 accumulation.
+    pub const Wide = struct {
+        v0: u512,
+        v1: u512,
+        c1: u512,
+
+        pub inline fn add(a: Wide, b: Wide) Wide {
+            return .{ .v0 = a.v0 + b.v0, .v1 = a.v1 + b.v1, .c1 = a.c1 + b.c1 };
+        }
+
+        pub inline fn sub2(cross: Wide, u: Wide, v: Wide) Wide {
+            return .{
+                .v0 = cross.v0 + u.v1 + v.v1,
+                .v1 = cross.v1 + u.v0 + v.v0,
+                .c1 = Fp.sub_wide_u512(cross.c1, u.c1 + v.c1),
+            };
+        }
+
+        pub inline fn reduce(w: Wide) Fp2 {
+            assert(w.v0 < Fp.modulus_wide and w.v1 < Fp.modulus_wide and w.c1 < Fp.modulus_wide);
+            return .{
+                .c0 = Fp.reduce_wide_u512(Fp.sub_wide_u512(w.v0, w.v1)),
+                .c1 = Fp.reduce_wide_u512(w.c1),
+            };
+        }
+    };
+
+    /// Unreduced Karatsuba product: three u512 products, zero Montgomery reductions.
+    pub inline fn mul_wide(a: Fp2, b: Fp2) Wide {
+        const a0: u512 = a.c0.raw_u256();
+        const a1: u512 = a.c1.raw_u256();
+        const b0: u512 = b.c0.raw_u256();
+        const b1: u512 = b.c1.raw_u256();
+        const v0 = a0 * b0;
+        const v1 = a1 * b1;
+        const cross = (a0 + a1) * (b0 + b1);
+        return .{ .v0 = v0, .v1 = v1, .c1 = cross - v0 - v1 };
+    }
+
+    /// Karatsuba with lazy reduction: three u512 products, two Montgomery reductions.
     pub fn mul(a: Fp2, b: Fp2) Fp2 {
-        // Karatsuba with lazy reduction: three double-width products, two reductions.
-        const F = @TypeOf(a.c0);
-        const v0 = F.mul_wide(a.c0, b.c0);
-        const v1 = F.mul_wide(a.c1, b.c1);
-        const cross = F.mul_wide(F.add_unreduced(a.c0, a.c1), F.add_unreduced(b.c0, b.c1));
-        return .{
-            .c0 = F.reduce_wide(F.wide_sub_plus_p_squared(v0, v1)),
-            .c1 = F.reduce_wide(F.wide_sub(F.wide_sub(cross, v0), v1)),
-        };
+        return mul_wide(a, b).reduce();
     }
 
     /// Complex squaring: two base-field multiplications.
     pub fn square(a: Fp2) Fp2 {
-        const product = a.c0.mul(a.c1);
-        const c0 = a.c0.add(a.c1).mul(a.c0.sub(a.c1));
-        return .{ .c0 = c0, .c1 = product.double() };
+        const product = Fp.mul_fast4(a.c0, a.c1);
+        const c0 = Fp.mul_fast4(Fp.add_fast4(a.c0, a.c1), Fp.sub_fast4(a.c0, a.c1));
+        return .{ .c0 = c0, .c1 = Fp.double_fast4(product) };
     }
 
-    pub fn mul_by_fp(a: Fp2, b: Fp) Fp2 {
-        return .{ .c0 = a.c0.mul(b), .c1 = a.c1.mul(b) };
+    pub inline fn mul_by_fp(a: Fp2, b: Fp) Fp2 {
+        return .{ .c0 = Fp.mul_fast4(a.c0, b), .c1 = Fp.mul_fast4(a.c1, b) };
     }
 
     /// Multiplies by the sextic non-residue xi = 9 + u.
-    pub fn mul_by_nonresidue(a: Fp2) Fp2 {
-        const a0_times_8 = a.c0.double().double().double();
-        const a1_times_8 = a.c1.double().double().double();
+    pub inline fn mul_by_nonresidue(a: Fp2) Fp2 {
+        const a0: u320 = a.c0.raw_u256();
+        const a1: u320 = a.c1.raw_u256();
         return .{
-            .c0 = a0_times_8.add(a.c0).sub(a.c1),
-            .c1 = a1_times_8.add(a.c1).add(a.c0),
+            .c0 = Fp.reduce_small_multiple(a0 * 9 + @as(u320, Fp.modulus) - a1),
+            .c1 = Fp.reduce_small_multiple(a1 * 9 + a0),
         };
     }
 

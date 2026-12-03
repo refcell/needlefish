@@ -35,6 +35,19 @@ pub const TxContext = struct {
     wrap_max_nonce: bool = false,
 };
 
+/// Execution tier strategy for untraced frames.
+pub const TierMode = enum(u8) {
+    /// Call #1 runs zero-alloc Tier 0 (with backward-jump OSR), Call #2 promotes to Tier 1
+    /// fused `preserve_none` schedule, and hot contracts promote to Tier 2 native JIT.
+    adaptive,
+    /// Tier 0 -> Tier 1 fused `preserve_none` schedule only (no native JIT).
+    interpreter,
+    /// Force Tier 0 cold baseline on every call (for differential conformance testing).
+    cold_only,
+    /// Compile eligible contracts straight to Tier 2 native JIT on first call.
+    jit_eager,
+};
+
 pub const Config = struct {
     chain_id: u64 = 1,
     /// Call depth limit (1024 on every Ethereum fork).
@@ -56,6 +69,16 @@ pub const Config = struct {
     /// Widest pre-Osaka MODEXP modulus the scratch arena supports. Byzantium pricing is the
     /// cheapest (gas >= len^2 / 320), so 576 KiB covers any transaction up to ~1e9 gas.
     modexp_modulus_bytes_max: u32 = 576 << 10,
+    /// Execution tier mode for untraced frames.
+    tier_mode: TierMode = .adaptive,
+    /// Calls of one code hash before promoting to Tier 2 native JIT in `.adaptive` mode.
+    jit_hot_threshold: u16 = 2,
+    /// Tier 1 dispatch schedule cache limits (items, jump-table buckets, entries).
+    schedule_items_max: u32 = 4 << 20,
+    schedule_buckets_max: u32 = 1 << 20,
+    schedule_entries_max: u32 = 1 << 13,
+    /// Maximum compiled native JIT programs retained in cache (LRU).
+    jit_cache_capacity: u32 = 128,
 
     pub fn validate(config: Config) void {
         assert(config.depth_max >= 1 and config.depth_max <= 1024);

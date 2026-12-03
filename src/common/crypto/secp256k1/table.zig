@@ -4,7 +4,7 @@
 //! on the runtime field code they are used to accelerate (and act as an independent
 //! check of it in tests).
 //!
-//! - `g_odd[i] = (2i + 1) G` and `g_lambda_odd[i] = lambda (2i + 1) G = (beta x, y)`
+//! - `g_odd[i] = (2i + 1) G` (with `lambda (2i + 1) G = (beta x, y)` computed on lookup)
 //!   for the variable-time wNAF double-scalar multiplication.
 //! - `gen_rows[i][j] = (j + 1) 16^i G` for the constant-time signed 4-bit window
 //!   multiplication used by signing and public key derivation.
@@ -22,7 +22,7 @@ pub const g_y_int: u256 = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47
 pub const beta_int: u256 = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C28719501EE;
 
 /// wNAF window for the generator: 2^(window - 2) odd multiples per table.
-pub const g_window = 10;
+pub const g_window = 14;
 pub const g_table_size = 1 << (g_window - 2);
 
 /// Constant-time generator multiplication: 65 rows (64 signed nibbles plus the final
@@ -92,26 +92,60 @@ fn to_affine(comptime point: PointInt) Affine {
 const generator: PointInt = .{ .x = g_x_int, .y = g_y_int };
 
 pub const g_odd: [g_table_size]Affine = blk: {
-    @setEvalBranchQuota(10_000_000);
-    var table: [g_table_size]Affine = undefined;
-    const twice = point_double(generator);
-    var current = generator;
-    for (0..g_table_size) |index| {
-        table[index] = to_affine(current);
-        if (index + 1 < g_table_size) current = point_add(current, twice);
-    }
-    break :blk table;
-};
+    @setEvalBranchQuota(50_000_000);
+    const gx: comptime_int = g_x_int;
+    const gy: comptime_int = g_y_int;
+    const xx = modulo(gx * gx);
+    const yy = modulo(gy * gy);
+    const l = modulo(3 * xx * inverse(2));
+    const t = modulo(gx * yy);
+    const yyyy = modulo(yy * yy);
+    var step_x = modulo(l * l - 2 * t);
+    var step_y = modulo(l * (t - step_x) - yyyy);
 
-pub const g_lambda_odd: [g_table_size]Affine = blk: {
-    @setEvalBranchQuota(1_000_000);
-    var table: [g_table_size]Affine = undefined;
-    const beta = Fe.from_int(beta_int);
-    for (&table, g_odd) |*entry, base| {
-        const x: comptime_int = base.x.to_int();
-        const b: comptime_int = beta.to_int();
-        entry.* = .{ .x = Fe.from_int(modulo(x * b)), .y = base.y };
+    var xs: [g_table_size]u256 = undefined;
+    var ys: [g_table_size]u256 = undefined;
+    var zr: [g_table_size]u256 = undefined;
+    xs[0] = t;
+    ys[0] = yyyy;
+    zr[0] = 1;
+    var cur_x: comptime_int = t;
+    var cur_y: comptime_int = yyyy;
+    var z_prod: comptime_int = gy;
+    for (1..g_table_size) |idx| {
+        const h = modulo(step_x - cur_x);
+        const r = modulo(step_y - cur_y);
+        const hh = modulo(h * h);
+        const hhh = modulo(h * hh);
+        const v = modulo(cur_x * hh);
+        const nx = modulo(r * r - hhh - 2 * v);
+        const ny = modulo(r * (v - nx) - cur_y * hhh);
+        if (idx + 1 < g_table_size) {
+            step_x = modulo(v + hhh);
+            step_y = modulo(step_y * hhh);
+        }
+        cur_x = nx;
+        cur_y = ny;
+        xs[idx] = nx;
+        ys[idx] = ny;
+        zr[idx] = h;
+        z_prod = modulo(z_prod * h);
     }
+
+    var table: [g_table_size]Affine = undefined;
+    var inv_z: comptime_int = inverse(z_prod);
+    var idx: usize = g_table_size;
+    while (idx > 0) {
+        idx -= 1;
+        const inv_z2 = modulo(inv_z * inv_z);
+        const inv_z3 = modulo(inv_z2 * inv_z);
+        table[idx] = .{
+            .x = Fe.from_int(modulo(@as(comptime_int, xs[idx]) * inv_z2)),
+            .y = Fe.from_int(modulo(@as(comptime_int, ys[idx]) * inv_z3)),
+        };
+        if (idx > 0) inv_z = modulo(inv_z * @as(comptime_int, zr[idx]));
+    }
+    assert(table[0].x.to_int() == g_x_int and table[0].y.to_int() == g_y_int);
     break :blk table;
 };
 
@@ -139,7 +173,7 @@ pub const gen_rows: [gen_row_count][gen_row_size]Affine = blk: {
 
 test "table: entries are on the curve" {
     const seven = Fe.from_int(7);
-    for (g_odd ++ g_lambda_odd) |point| {
+    for (g_odd) |point| {
         try std.testing.expect(point.y.sqr().equal(point.x.sqr().mul(point.x).add(seven)));
     }
     for (gen_rows) |row| {

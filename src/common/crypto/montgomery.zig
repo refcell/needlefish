@@ -137,6 +137,15 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         }
 
         pub fn add(a: Self, b: Self) Self {
+            if (comptime limbs == 4 and lazy_supported) {
+                const sum = limbs_to_int(a.limbs_value) +% limbs_to_int(b.limbs_value);
+                const reduced = @subWithOverflow(sum, modulus);
+                const result: Self = .{
+                    .limbs_value = int_to_limbs(if (reduced[1] == 0) reduced[0] else sum),
+                };
+                assert(result.is_canonical());
+                return result;
+            }
             var sum: [limbs]u64 = undefined;
             var carry: u1 = 0;
             inline for (0..limbs) |index| {
@@ -151,6 +160,16 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         }
 
         pub fn sub(a: Self, b: Self) Self {
+            if (comptime limbs == 4 and lazy_supported) {
+                const diff = @subWithOverflow(
+                    limbs_to_int(a.limbs_value),
+                    limbs_to_int(b.limbs_value),
+                );
+                const mask: Int = @bitCast(-@as(@Int(.signed, bits), diff[1]));
+                const result: Self = .{ .limbs_value = int_to_limbs(diff[0] +% (modulus & mask)) };
+                assert(result.is_canonical());
+                return result;
+            }
             var difference: [limbs]u64 = undefined;
             var borrow: u1 = 0;
             inline for (0..limbs) |index| {
@@ -225,6 +244,34 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
 
         /// Montgomery product a * b * R^-1 mod p (CIOS, row-wise carry chains).
         pub fn mul(a: Self, b: Self) Self {
+            if (comptime limbs == 4 and lazy_supported) {
+                // 4-limb no-extra-carry CIOS (4p < R => high + carry < 2^64).
+                var t: [4]u64 = @splat(0);
+                inline for (0..4) |i| {
+                    var product: u128 = @as(u128, a.limbs_value[0]) * b.limbs_value[i] + t[0];
+                    var high: u64 = @truncate(product >> 64);
+                    const factor: u64 = @as(u64, @truncate(product)) *% inverse_word;
+                    var reduced: u128 = @as(u128, factor) * modulus_limbs[0] +
+                        @as(u64, @truncate(product));
+                    var carry: u64 = @truncate(reduced >> 64);
+                    inline for (1..4) |j| {
+                        product = @as(u128, a.limbs_value[j]) * b.limbs_value[i] + t[j] + high;
+                        high = @truncate(product >> 64);
+                        reduced = @as(u128, factor) * modulus_limbs[j] +
+                            @as(u64, @truncate(product)) + carry;
+                        carry = @truncate(reduced >> 64);
+                        t[j - 1] = @truncate(reduced);
+                    }
+                    t[3] = high + carry;
+                }
+                const c = limbs_to_int(t);
+                const subbed = @subWithOverflow(c, modulus);
+                const result: Self = .{
+                    .limbs_value = int_to_limbs(if (subbed[1] == 0) subbed[0] else c),
+                };
+                assert(result.is_canonical());
+                return result;
+            }
             var t: [limbs + 2]u64 = @splat(0);
             inline for (0..limbs) |i| {
                 accumulate_row(&t, b.limbs_value[i], &a.limbs_value);
@@ -274,6 +321,11 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// The full product a * b (inputs below 2p), as 2 * limbs words.
         pub fn mul_wide(a: Self, b: Self) WideLimbs {
             comptime assert(lazy_supported);
+            if (comptime limbs == 4) {
+                const prod = @as(Wide, limbs_to_int(a.limbs_value)) *
+                    @as(Wide, limbs_to_int(b.limbs_value));
+                return wide_from_int(prod);
+            }
             var t: WideLimbs = @splat(0);
             inline for (0..limbs) |i| {
                 var carry: u64 = 0;
@@ -302,8 +354,15 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
             return out;
         }
 
+        fn wide_to_int(value: WideLimbs) Wide {
+            var out: Wide = 0;
+            inline for (0..2 * limbs) |index| out |= @as(Wide, value[index]) << (64 * index);
+            return out;
+        }
+
         /// a - b; the caller guarantees a >= b.
         pub fn wide_sub(a: WideLimbs, b: WideLimbs) WideLimbs {
+            if (comptime limbs == 4) return wide_from_int(wide_to_int(a) - wide_to_int(b));
             var out: WideLimbs = undefined;
             var borrow: u1 = 0;
             inline for (0..2 * limbs) |index| {
@@ -318,12 +377,45 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
 
         /// a - b + p^2, nonnegative for a, b below p^2.
         pub fn wide_sub_plus_p_squared(a: WideLimbs, b: WideLimbs) WideLimbs {
+            if (comptime limbs == 4) {
+                const p_sq: Wide = @as(Wide, modulus) * modulus;
+                return wide_from_int(wide_to_int(a) + p_sq - wide_to_int(b));
+            }
             return wide_sub(wide_add(a, modulus_squared_wide), b);
         }
 
         /// Montgomery reduction t * R^-1 mod p for t < p * R.
         pub fn reduce_wide(value: WideLimbs) Self {
             comptime assert(lazy_supported);
+            if (comptime limbs == 4) {
+                var t = value;
+                var carry_top: u64 = 0;
+                inline for (0..4) |i| {
+                    const m = t[i] *% inverse_word;
+                    var low: [4]u64 = undefined;
+                    var high: [4]u64 = undefined;
+                    inline for (0..4) |j| {
+                        const prod = @as(u128, m) * modulus_limbs[j];
+                        low[j] = @truncate(prod);
+                        high[j] = @truncate(prod >> 64);
+                    }
+                    const cur = limbs_to_int(t[i..][0..4].*);
+                    const s1 = @addWithOverflow(cur, limbs_to_int(low));
+                    const s2 = @addWithOverflow(s1[0], @as(Int, high[0]) << 64 |
+                        @as(Int, high[1]) << 128 | @as(Int, high[2]) << 192);
+                    inline for (0..4) |j| t[i + j] = @truncate(s2[0] >> (64 * j));
+                    assert(t[i] == 0);
+                    const add_hi: u128 = @as(u128, t[i + 4]) + high[3] + s1[1] + s2[1] + carry_top;
+                    t[i + 4] = @truncate(add_hi);
+                    carry_top = @truncate(add_hi >> 64);
+                }
+                const c = limbs_to_int(t[4..8].*);
+                const subbed = @subWithOverflow(c, modulus);
+                const chosen = if (carry_top != 0 or subbed[1] == 0) subbed[0] else c;
+                const result: Self = .{ .limbs_value = int_to_limbs(chosen) };
+                assert(result.is_canonical());
+                return result;
+            }
             var t = value;
             var carry_top: u64 = 0;
             inline for (0..limbs) |i| {
@@ -341,6 +433,144 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
                 carry_top = @as(u64, step1[1]) + step2[1];
             }
             const result = reduce_once(t[limbs..].*, carry_top);
+            assert(result.is_canonical());
+            return result;
+        }
+
+        /// Table of largest multiples of p <= top * 2^252 (mod 2^256) for reducing values < 10p.
+        const small_multiple_table: [31]u256 = if (limbs == 4 and lazy_supported) blk: {
+            var table: [31]u256 = undefined;
+            for (&table, 0..) |*entry, top| {
+                const q = (@as(u512, top) << 252) / modulus;
+                entry.* = @truncate(q * modulus);
+            }
+            break :blk table;
+        } else @splat(0);
+
+        /// Reduces a 320-bit value below 10p into canonical `[0, p)` (BN254 non-residue helper).
+        pub inline fn reduce_small_multiple(wide: u320) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            const top: usize = @as(u8, @truncate(wide >> 252));
+            const partial = @as(u256, @truncate(wide)) -%
+                small_multiple_table[@min(top, small_multiple_table.len - 1)];
+            const reduced = @subWithOverflow(partial, modulus);
+            const result: Self = .{
+                .limbs_value = int_to_limbs(if (reduced[1] == 0) reduced[0] else partial),
+            };
+            assert(result.is_canonical());
+            return result;
+        }
+
+        pub inline fn raw_u256(a: Self) u256 {
+            comptime assert(limbs == 4);
+            return limbs_to_int(a.limbs_value);
+        }
+
+        pub inline fn add_fast4(a: Self, b: Self) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            const sum = limbs_to_int(a.limbs_value) +% limbs_to_int(b.limbs_value);
+            const reduced = @subWithOverflow(sum, modulus);
+            const result: Self = .{
+                .limbs_value = int_to_limbs(if (reduced[1] == 0) reduced[0] else sum),
+            };
+            assert(result.is_canonical());
+            return result;
+        }
+
+        pub inline fn sub_fast4(a: Self, b: Self) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            const diff = @subWithOverflow(
+                limbs_to_int(a.limbs_value),
+                limbs_to_int(b.limbs_value),
+            );
+            const mask: Int = @bitCast(-@as(@Int(.signed, bits), diff[1]));
+            const result: Self = .{ .limbs_value = int_to_limbs(diff[0] +% (modulus & mask)) };
+            assert(result.is_canonical());
+            return result;
+        }
+
+        pub inline fn double_fast4(a: Self) Self {
+            return add_fast4(a, a);
+        }
+
+        /// a / 2 mod p for 4-limb fields with 2p < 2^256 (branch-free).
+        pub inline fn half_fast4(a: Self) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            const v = limbs_to_int(a.limbs_value);
+            const odd_mask: Int = 0 -% (v & 1);
+            const sum = v +% (modulus & odd_mask);
+            assert((sum & 1) == 0);
+            const result: Self = .{ .limbs_value = int_to_limbs(sum >> 1) };
+            assert(result.is_canonical());
+            return result;
+        }
+
+        /// 4-limb no-extra-carry CIOS Montgomery product (inlined for BN254).
+        pub inline fn mul_fast4(a: Self, b: Self) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            var t: [4]u64 = @splat(0);
+            inline for (0..4) |i| {
+                var product: u128 = @as(u128, a.limbs_value[0]) * b.limbs_value[i] + t[0];
+                var high: u64 = @truncate(product >> 64);
+                const factor: u64 = @as(u64, @truncate(product)) *% inverse_word;
+                var reduced: u128 = @as(u128, factor) * modulus_limbs[0] +
+                    @as(u64, @truncate(product));
+                var carry: u64 = @truncate(reduced >> 64);
+                inline for (1..4) |j| {
+                    product = @as(u128, a.limbs_value[j]) * b.limbs_value[i] + t[j] + high;
+                    high = @truncate(product >> 64);
+                    reduced = @as(u128, factor) * modulus_limbs[j] +
+                        @as(u64, @truncate(product)) + carry;
+                    carry = @truncate(reduced >> 64);
+                    t[j - 1] = @truncate(reduced);
+                }
+                t[3] = high + carry;
+            }
+            const c = limbs_to_int(t);
+            const subbed = @subWithOverflow(c, modulus);
+            const result: Self = .{
+                .limbs_value = int_to_limbs(if (subbed[1] == 0) subbed[0] else c),
+            };
+            assert(result.is_canonical());
+            return result;
+        }
+
+        /// `p * 2^256`: adding it preserves Montgomery reduction mod p.
+        pub const modulus_wide: Wide = @as(Wide, modulus) << bits;
+
+        /// `lhs - rhs` in u512, adding `p * 2^256` on borrow (both inputs < p * 2^256).
+        pub inline fn sub_wide_u512(lhs: u512, rhs: u512) u512 {
+            comptime assert(limbs == 4 and lazy_supported);
+            const diff = @subWithOverflow(lhs, rhs);
+            const mask: u512 = @bitCast(-@as(i512, diff[1]));
+            return diff[0] +% (modulus_wide & mask);
+        }
+
+        /// 4-limb CIOS Montgomery reduction of `wide < p * 2^256`. Out-of-line so u512
+        /// passes in 8 registers on AArch64 and callers stay compact in L1I cache.
+        pub fn reduce_wide_u512(wide: u512) Self {
+            comptime assert(limbs == 4 and lazy_supported);
+            assert(wide < modulus_wide);
+            var t: [8]u64 = @bitCast(wide);
+            var carry_top: u64 = 0;
+            inline for (0..4) |i| {
+                const factor = t[i] *% inverse_word;
+                const p0: u128 = @as(u128, factor) * modulus_limbs[0] + t[i];
+                var carry: u64 = @truncate(p0 >> 64);
+                inline for (1..4) |j| {
+                    const prod: u128 = @as(u128, factor) * modulus_limbs[j] + t[i + j] + carry;
+                    t[i + j] = @truncate(prod);
+                    carry = @truncate(prod >> 64);
+                }
+                const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
+                t[i + 4] = @truncate(hi);
+                carry_top = @truncate(hi >> 64);
+            }
+            assert(carry_top == 0);
+            const c = limbs_to_int(.{ t[4], t[5], t[6], t[7] });
+            const subbed = @subWithOverflow(c, modulus);
+            const chosen = if (subbed[1] == 0) subbed[0] else c;
+            const result: Self = .{ .limbs_value = int_to_limbs(chosen) };
             assert(result.is_canonical());
             return result;
         }

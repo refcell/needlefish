@@ -23,6 +23,7 @@ const Context = struct {
     bench_target_ns: ?u64 = null,
     /// `--no-keccak-memo`: hash every KECCAK256 input (`evm.Config.keccak_memo_entries = 0`).
     keccak_memo: bool = true,
+    tier_mode: evm.env.TierMode = .adaptive,
     out: ?*Io.Writer = null,
 };
 
@@ -69,6 +70,7 @@ pub fn main(init: std.process.Init) !u8 {
         .memory_bytes_max = 1536 << 20,
         .code_arena_bytes = 1536 << 20,
         .keccak_memo_entries = if (context.keccak_memo) memo_entries_default else 0,
+        .tier_mode = context.tier_mode,
     }, &state);
     defer machine.deinit(gpa);
     var runner = state_test.Runner{
@@ -115,6 +117,9 @@ fn parse_arguments(
             options.name_filter = args[index];
         } else if (std.mem.eql(u8, arg, "--no-keccak-memo")) {
             context.keccak_memo = false;
+        } else if (index + 1 < args.len and std.mem.eql(u8, arg, "--tier")) {
+            index += 1;
+            context.tier_mode = parse_tier_mode(args[index]) orelse return null;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             context.bench_target_ns = context.bench_target_ns orelse 20 * std.time.ns_per_ms;
         } else if (index + 1 < args.len and std.mem.eql(u8, arg, "--target-ms")) {
@@ -133,6 +138,14 @@ fn parse_arguments(
     if (paths_len == 0) return null;
     assert(paths_len <= args.len);
     return .{ .paths = paths[0..paths_len], .options = options };
+}
+
+fn parse_tier_mode(s: []const u8) ?evm.env.TierMode {
+    if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
+    if (std.mem.eql(u8, s, "interpreter")) return .interpreter;
+    if (std.mem.eql(u8, s, "cold_only")) return .cold_only;
+    if (std.mem.eql(u8, s, "jit_eager")) return .jit_eager;
+    return null;
 }
 
 fn run_path(

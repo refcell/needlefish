@@ -65,6 +65,15 @@ pub fn build(b: *std.Build) void {
     // `etc/bench/evm2.sh` installs the state-test runner (`statetest --bench`) per build mode.
     const bench_tools = b.step("bench-tools", "Install the benchmark tools (statetest)");
     bench_tools.dependOn(&b.addInstallArtifact(statetest, .{}).step);
+    const evm_compare = add_tool(b, base, target, optimize, .{
+        .name = "evm-compare",
+        .path = "src/execution/evm/compare_main.zig",
+        .step = "evm-compare",
+        .description = "Cross-EVM benchmark runner: zig build evm-compare -- --workload <json>",
+    });
+    bench_tools.dependOn(&b.addInstallArtifact(evm_compare, .{}).step);
+    const install_compare = b.step("install-evm-compare", "Install evm-compare benchmark runner");
+    install_compare.dependOn(&b.addInstallArtifact(evm_compare, .{}).step);
     // Compile (not run) the state-test runner on every `zig build test`: it is the EVM's
     // conformance oracle, and cross-lane API changes once broke it unnoticed.
     test_step.dependOn(&statetest.step);
@@ -75,6 +84,7 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&sim.step);
     check_step.dependOn(&bench.step);
     check_step.dependOn(&statetest.step);
+    check_step.dependOn(&evm_compare.step);
 }
 
 const Configured = struct { options: *std.Build.Step.Options, diff_coverage: bool };

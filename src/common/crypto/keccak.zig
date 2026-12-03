@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
+pub const arm64 = @import("keccak_arm64.zig");
 
 pub const digest_length = 32;
 pub const Digest = [digest_length]u8;
@@ -156,6 +157,7 @@ inline fn xor3(a: Spread, b: Spread, c: Spread) Spread {
 }
 
 fn permute_one(state: *[25]u64) void {
+    if (comptime arm64.supported) return arm64.permute(state);
     if (comptime !spread_lanes) return permute(u64, state);
     var lanes: [25]Spread = undefined;
     inline for (0..25) |lane| lanes[lane] = .{ state[lane], 0 };
@@ -245,6 +247,11 @@ fn squeeze(state: *const [25]u64) Digest {
 
 /// One-shot Keccak-256.
 pub fn keccak256(data: []const u8) Digest {
+    if (data.len == 0) return empty_digest;
+    if (comptime arm64.supported) {
+        if (data.len == 32) return arm64.hash_32(data[0..32]);
+        if (data.len == 64) return arm64.hash_64(data[0..64]);
+    }
     if (comptime spread_lanes) {
         if (data.len < rate_bytes) return keccak256_short(data);
     }

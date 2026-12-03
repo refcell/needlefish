@@ -199,6 +199,8 @@ pub const Slot = struct {
     epoch: u32,
     /// Changed this block relative to the database.
     dirty: bool = false,
+    /// Checkpoint epoch in which `.slot_value` was last journaled (avoids duplicate undo writes).
+    journal_epoch: u64 = 0,
 };
 
 pub const Log = struct {
@@ -390,6 +392,34 @@ pub const State = struct {
     unborn_count: u32 = 0,
     /// More than `unborn_max` were noted: the list is incomplete.
     unborn_overflow: bool = false,
+    /// Monotonic epoch bumped on every checkpoint/revert/tx boundary for journal dedup.
+    checkpoint_epoch: u64 = 1,
+    /// Monotonic counter bumped on `reset` so external caches never dereference cleared entries.
+    reset_epoch: u64 = 1,
+    /// 16-entry direct-mapped hot storage slot cache (invalidated O(1) by `reset_epoch`).
+    hot_slots: [hot_slot_entries]HotSlot = @splat(.{}),
+
+    const hot_slot_entries = 16;
+    const HotSlot = struct {
+        epoch: u64 = 0,
+        account: ?*const Account = null,
+        key: u256 = 0,
+        slot: ?*Slot = null,
+    };
+
+    inline fn hot_slot_index(account: *const Account, slot: u256) usize {
+        const lo: usize = @truncate(slot);
+        return (lo ^ (@intFromPtr(account) >> 6)) & (hot_slot_entries - 1);
+    }
+
+    inline fn cache_hot_slot(state: *State, account: *const Account, key: u256, ptr: *Slot) void {
+        state.hot_slots[hot_slot_index(account, key)] = .{
+            .epoch = state.reset_epoch,
+            .account = account,
+            .key = key,
+            .slot = ptr,
+        };
+    }
 
     pub const ordinary_max = 64;
     pub const unborn_max = 1024;
@@ -473,7 +503,17 @@ pub const State = struct {
         state.tx_id = 1;
         state.static_warm = .{};
         state.ordinary_count = 0;
+        state.checkpoint_epoch +%= 1;
+        state.bump_reset_epoch();
         assert(state.accounts.count() == 0);
+    }
+
+    inline fn bump_reset_epoch(state: *State) void {
+        state.reset_epoch +%= 1;
+        if (state.reset_epoch == 0) {
+            state.reset_epoch = 1;
+            state.hot_slots = @splat(.{});
+        }
     }
 
     // ---------------------------------------------------------------- transactions
@@ -481,6 +521,8 @@ pub const State = struct {
     pub fn begin_transaction(state: *State) void {
         assert(state.tx_id < std.math.maxInt(u32));
         state.tx_id += 1;
+        state.checkpoint_epoch +%= 1;
+        state.bump_reset_epoch();
         state.static_warm = .{};
         state.unborn_count = 0;
         state.unborn_overflow = false;
@@ -526,7 +568,8 @@ pub const State = struct {
         return state.listed_slots.contains(.{ .address = address, .slot = slot });
     }
 
-    pub fn checkpoint(state: *const State) Checkpoint {
+    pub fn checkpoint(state: *State) Checkpoint {
+        state.checkpoint_epoch +%= 1;
         return .{
             .journal_len = state.journal_len,
             .logs_len = state.logs_len,
@@ -544,6 +587,7 @@ pub const State = struct {
         }
         state.logs_len = point.logs_len;
         state.log_data_len = point.log_data_len;
+        state.checkpoint_epoch +%= 1;
     }
 
     fn undo(state: *State, entry: Entry) void {
@@ -877,9 +921,10 @@ pub const State = struct {
     /// The cached slot for the current incarnation and transaction. Does not warm. Sets
     /// `stamped` to whether the transaction had already read the slot (`original_tx`).
     fn slot_for(state: *State, account: *Account, slot: u256, stamped: *bool) Error!*Slot {
-        const key = StorageKey{ .address = account.address, .slot = slot };
         stamped.* = false;
-        if (state.slots.getPtr(key)) |cached| {
+        const hot = &state.hot_slots[hot_slot_index(account, slot)];
+        if (hot.epoch == state.reset_epoch and hot.account == account and hot.key == slot) {
+            const cached = hot.slot.?;
             stamped.* = cached.original_tx == state.tx_id;
             if (cached.epoch != account.storage_epoch) {
                 try state.reincarnate(account, cached, slot);
@@ -889,23 +934,47 @@ pub const State = struct {
             }
             return cached;
         }
-        if (state.slots.count() >= state.limits.slots_max) return error.StateFull;
-        const value = if (account.storage_epoch == 0)
-            try state.database.storage(account.address, slot)
-        else
-            0;
-        const index = state.slots.count();
-        const entry = state.slots.getOrPutAssumeCapacity(key);
-        assert(!entry.found_existing);
-        assert(state.slots.count() == index + 1);
-        state.slot_list[index] = .{ .key = entry.key_ptr, .slot = entry.value_ptr };
-        entry.value_ptr.* = .{
-            .present = value,
-            .original = value,
-            .original_tx = state.tx_id,
-            .epoch = account.storage_epoch,
-        };
-        return entry.value_ptr;
+        const key = StorageKey{ .address = account.address, .slot = slot };
+        if (state.slots.count() < state.limits.slots_max) {
+            const entry = state.slots.getOrPutAssumeCapacity(key);
+            if (entry.found_existing) {
+                const cached = entry.value_ptr;
+                stamped.* = cached.original_tx == state.tx_id;
+                if (cached.epoch != account.storage_epoch) {
+                    try state.reincarnate(account, cached, slot);
+                } else if (cached.original_tx != state.tx_id) {
+                    cached.original = cached.present;
+                    cached.original_tx = state.tx_id;
+                }
+                state.cache_hot_slot(account, slot, cached);
+                return cached;
+            }
+            errdefer _ = state.slots.remove(key);
+            const value = if (account.storage_epoch == 0)
+                try state.database.storage(account.address, slot)
+            else
+                0;
+            const index = state.slots.count() - 1;
+            state.slot_list[index] = .{ .key = entry.key_ptr, .slot = entry.value_ptr };
+            entry.value_ptr.* = .{
+                .present = value,
+                .original = value,
+                .original_tx = state.tx_id,
+                .epoch = account.storage_epoch,
+            };
+            state.cache_hot_slot(account, slot, entry.value_ptr);
+            return entry.value_ptr;
+        }
+        const cached = state.slots.getPtr(key) orelse return error.StateFull;
+        stamped.* = cached.original_tx == state.tx_id;
+        if (cached.epoch != account.storage_epoch) {
+            try state.reincarnate(account, cached, slot);
+        } else if (cached.original_tx != state.tx_id) {
+            cached.original = cached.present;
+            cached.original_tx = state.tx_id;
+        }
+        state.cache_hot_slot(account, slot, cached);
+        return cached;
     }
 
     /// Re-read a slot cached for another storage incarnation. Journaled, because
@@ -962,6 +1031,66 @@ pub const State = struct {
         return .{ .slot = cached, .is_cold = is_cold, .stamped = stamped };
     }
 
+    /// Fast path for Berlin+ SLOAD: returns the cached value when already warm and stamped
+    /// for the current incarnation and transaction (one hash-map lookup, zero journal work).
+    pub inline fn warm_slot_value(state: *State, account: *const Account, slot: u256) ?u256 {
+        const hot = &state.hot_slots[hot_slot_index(account, slot)];
+        if (hot.epoch == state.reset_epoch and hot.account == account and hot.key == slot) {
+            const cached = hot.slot.?;
+            if (cached.epoch == account.storage_epoch and
+                cached.warm_tx == state.tx_id and
+                cached.original_tx == state.tx_id)
+            {
+                return cached.present;
+            }
+        }
+        const key = StorageKey{ .address = account.address, .slot = slot };
+        const cached = state.slots.getPtr(key) orelse return null;
+        if (cached.epoch == account.storage_epoch and
+            cached.warm_tx == state.tx_id and
+            cached.original_tx == state.tx_id)
+        {
+            state.cache_hot_slot(account, slot, cached);
+            return cached.present;
+        }
+        return null;
+    }
+
+    /// Fast path for Berlin+ warm SSTORE (noop or dirty non-zero overwrite, 100 gas, 0 refund).
+    /// Checks the direct-mapped hot slot cache so cold writes pay zero extra hash-map probes.
+    pub inline fn warm_sstore_dirty(
+        state: *State,
+        account: *Account,
+        slot_key: u256,
+        value: u256,
+    ) Error!bool {
+        const hot = &state.hot_slots[hot_slot_index(account, slot_key)];
+        if (hot.epoch != state.reset_epoch or hot.account != account or hot.key != slot_key) {
+            return false;
+        }
+        const cached = hot.slot orelse return false;
+        if (cached.epoch != account.storage_epoch or
+            cached.warm_tx != state.tx_id or
+            cached.original_tx != state.tx_id)
+        {
+            return false;
+        }
+        if (cached.present == value) return true;
+        if (cached.present == cached.original or cached.present == 0 or
+            value == 0 or value == cached.original)
+        {
+            return false;
+        }
+        if (cached.journal_epoch != state.checkpoint_epoch) {
+            try state.record(.slot_value, @intFromPtr(cached), cached.present, 0);
+            cached.journal_epoch = state.checkpoint_epoch;
+        }
+        cached.present = value;
+        cached.dirty = true;
+        account.dirty = true;
+        return true;
+    }
+
     /// Takes back the transaction's first read of a slot whose instruction then failed
     /// (an SSTORE out of gas): Nethermind's prestateTracer drops the slot. Execution is
     /// unaffected: nothing was written, so the next read restamps the same original.
@@ -976,6 +1105,7 @@ pub const State = struct {
     pub fn storage_write(state: *State, account: *Account, slot: *Slot, value: u256) Error!void {
         if (slot.present == value) return;
         try state.record(.slot_value, @intFromPtr(slot), slot.present, 0);
+        slot.journal_epoch = state.checkpoint_epoch;
         slot.present = value;
         slot.dirty = true;
         account.dirty = true;

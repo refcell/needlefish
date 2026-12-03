@@ -342,22 +342,26 @@ pub fn warm_system_addresses(comptime fork: Fork, evm: *Evm) state_module.Error!
     if (!fork.at_least(.berlin)) return;
     const op_upgrade = evm.op_upgrade();
     const features = evm.precompile_features();
-    const cached = if (evm.static_warm_cache) |cache|
-        cache.fork == fork and
-            cache.upgrade == op_upgrade and
-            cache.post_quantum_precompiles == features.post_quantum_precompiles
-    else
-        false;
-    if (!cached) {
-        const warm = static_warm_set(fork, op_upgrade, features);
-        evm.static_warm_cache = .{
-            .fork = fork,
-            .upgrade = op_upgrade,
-            .post_quantum_precompiles = features.post_quantum_precompiles,
-            .warm = warm,
-        };
+    if (op_upgrade == null and !features.post_quantum_precompiles) {
+        evm.state.static_warm = comptime static_warm_set(fork, null, .{});
+    } else {
+        const cached = if (evm.static_warm_cache) |cache|
+            cache.fork == fork and
+                cache.upgrade == op_upgrade and
+                cache.post_quantum_precompiles == features.post_quantum_precompiles
+        else
+            false;
+        if (!cached) {
+            const warm = static_warm_set(fork, op_upgrade, features);
+            evm.static_warm_cache = .{
+                .fork = fork,
+                .upgrade = op_upgrade,
+                .post_quantum_precompiles = features.post_quantum_precompiles,
+                .warm = warm,
+            };
+        }
+        evm.state.static_warm = evm.static_warm_cache.?.warm;
     }
-    evm.state.static_warm = evm.static_warm_cache.?.warm;
     assert(evm.state.static_warm.coinbase == null);
     if (fork.at_least(.shanghai)) evm.state.static_warm.coinbase = evm.block.coinbase;
 }

@@ -45,15 +45,21 @@ pub const MemoryDatabase = struct {
             primitives.keccak_empty
         else
             primitives.keccak256(code);
-        if (code.len > 0 and !database.codes.contains(code_hash)) {
+        const stored_code: []const u8 = if (code.len == 0)
+            &.{}
+        else if (database.codes.get(code_hash)) |existing|
+            existing
+        else blk: {
             const copy = try database.allocator.dupe(u8, code);
             errdefer database.allocator.free(copy);
             try database.codes.put(database.allocator, code_hash, copy);
-        }
+            break :blk copy;
+        };
         try database.accounts.put(database.allocator, address, .{
             .balance = balance,
             .nonce = nonce,
             .code_hash = code_hash,
+            .code = stored_code,
         });
     }
 

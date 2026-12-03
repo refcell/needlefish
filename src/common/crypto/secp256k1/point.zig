@@ -31,10 +31,11 @@ pub fn on_curve(point: Affine) bool {
 
 /// The curve point with abscissa `x` and the requested y parity, if any.
 pub fn decompress(x: Fe, y_odd: bool) ?Affine {
-    const right = x.sqr().mul(x).add(curve_b);
+    const xn = x.normalize();
+    const right = xn.sqr_fast().mul_fast(xn).add_fast(curve_b);
     var y = right.sqrt() orelse return null;
-    if (y.is_odd() != y_odd) y = y.neg();
-    const point: Affine = .{ .x = x, .y = y.normalize() };
+    if ((y.limbs[0] & 1 == 1) != y_odd) y = y.neg_fast();
+    const point: Affine = .{ .x = xn, .y = y };
     assert(on_curve(point));
     assert(point.y.is_odd() == y_odd);
     return point;
@@ -50,7 +51,12 @@ pub const Jacobian = struct {
 
     pub fn from_affine(point: Affine) Jacobian {
         assert(!point.x.is_zero() or !point.y.is_zero());
-        return .{ .x = point.x, .y = point.y, .z = Fe.one, .infinity = false };
+        return .{
+            .x = point.x.normalize(),
+            .y = point.y.normalize(),
+            .z = Fe.one,
+            .infinity = false,
+        };
     }
 
     /// Affine form in variable time (for public points).
@@ -58,71 +64,102 @@ pub const Jacobian = struct {
         if (point.infinity) return null;
         assert(!point.z.is_zero());
         const z_inverse = Fe.from_int(FieldInverse.invert(point.z.to_int()));
-        const z_inverse_squared = z_inverse.sqr();
+        const z_inverse_squared = z_inverse.sqr_fast();
         return .{
-            .x = point.x.mul(z_inverse_squared).normalize(),
-            .y = point.y.mul(z_inverse_squared.mul(z_inverse)).normalize(),
+            .x = point.x.normalize().mul_fast(z_inverse_squared),
+            .y = point.y.normalize().mul_fast(z_inverse_squared.mul_fast(z_inverse)),
         };
     }
 
     pub fn negate(point: Jacobian) Jacobian {
-        return .{ .x = point.x, .y = point.y.neg(), .z = point.z, .infinity = point.infinity };
+        return .{
+            .x = point.x,
+            .y = point.y.normalize().neg_fast(),
+            .z = point.z,
+            .infinity = point.infinity,
+        };
     }
 
     /// Doubling with the libsecp256k1 formula (3M + 4S): L = 3/2 X^2, S = Y^2,
     /// X3 = L^2 - 2 X S, Y3 = L (X S - X3) - S^2, Z3 = Y Z. The curve has prime
     /// order, so no finite point doubles to infinity.
     pub fn dbl(point: Jacobian) Jacobian {
-        if (point.infinity) return point;
-        const z3 = point.y.mul(point.z);
-        const s = point.y.sqr();
-        const l = point.x.sqr().mul_small(3).half();
-        const xs = point.x.mul(s);
-        const x3 = l.sqr().sub(xs).sub(xs);
-        const y3 = l.mul(xs.sub(x3)).sub(s.sqr());
-        assert(!z3.is_zero());
-        return .{ .x = x3, .y = y3, .z = z3, .infinity = false };
+        var out = point;
+        out.dbl_in_place();
+        return out;
+    }
+
+    fn dbl_in_place(point: *Jacobian) void {
+        if (point.infinity) return;
+        const z3 = point.y.mul_fast(point.z);
+        const s = point.y.sqr_fast();
+        const xx = point.x.sqr_fast();
+        const l = xx.add_fast(xx.half());
+        const xs = point.x.mul_fast(s);
+        const x3 = l.sqr_fast().sub_fast(xs.dbl_fast());
+        const y3 = l.mul_fast(xs.sub_fast(x3)).sub_fast(s.sqr_fast());
+        assert(!z3.is_zero_fast());
+        point.x = x3;
+        point.y = y3;
+        point.z = z3;
     }
 
     /// Variable-time mixed addition (madd-2004-hmv) with all special cases.
     pub fn add_affine(a: Jacobian, b: Affine) Jacobian {
-        return a.add_affine_scaled(b, null, null);
+        var out = a;
+        out.add_affine_inner(.{ .x = b.x.normalize(), .y = b.y.normalize() }, null);
+        return out;
     }
 
-    /// Mixed addition of `b` taken with Jacobian z = 1 / `b_z_inverse` (null means 1),
-    /// so a point affine in one frame adds into an accumulator kept in a frame whose
-    /// coordinates are scaled by `b_z_inverse`. `ratio`, when given, receives z3 / a.z
-    /// (only for operands that hit no special case).
-    fn add_affine_scaled(a: Jacobian, b: Affine, b_z_inverse: ?Fe, ratio: ?*Fe) Jacobian {
+    fn add_affine_canonical(a: *Jacobian, b: Affine) void {
+        a.add_affine_inner(b, null);
+    }
+
+    /// Mixed addition of `b` taken with Jacobian z = 1 / `global_z`.
+    fn add_affine_global_z(a: *Jacobian, b: Affine, global_z: Fe) void {
+        a.add_affine_inner(b, global_z);
+    }
+
+    inline fn add_affine_inner(a: *Jacobian, b: Affine, b_z_inverse: ?Fe) void {
         if (a.infinity) {
-            assert(ratio == null);
-            const scale = b_z_inverse orelse return from_affine(b);
-            const scale_squared = scale.sqr();
-            return from_affine(.{
-                .x = b.x.mul(scale_squared),
-                .y = b.y.mul(scale_squared.mul(scale)),
-            });
+            if (b_z_inverse) |scale| {
+                const scale_squared = scale.sqr_fast();
+                a.* = .{
+                    .x = b.x.mul_fast(scale_squared),
+                    .y = b.y.mul_fast(scale_squared.mul_fast(scale)),
+                    .z = Fe.one,
+                    .infinity = false,
+                };
+            } else {
+                a.* = .{ .x = b.x, .y = b.y, .z = Fe.one, .infinity = false };
+            }
+            return;
         }
-        const az = if (b_z_inverse) |scale| a.z.mul(scale) else a.z;
-        const z1z1 = az.sqr();
-        const x2_scaled = b.x.mul(z1z1);
-        const s2 = b.y.mul(az).mul(z1z1);
-        const h = x2_scaled.sub(a.x);
-        const r = s2.sub(a.y);
-        if (h.is_zero()) {
-            assert(ratio == null);
-            if (r.is_zero()) return a.dbl();
-            return identity;
+        const az = if (b_z_inverse) |scale| a.z.mul_fast(scale) else a.z;
+        const z1z1 = az.sqr_fast();
+        const x2_scaled = b.x.mul_fast(z1z1);
+        const s2 = b.y.mul_fast(az).mul_fast(z1z1);
+        const h = x2_scaled.sub_fast(a.x);
+        const r = s2.sub_fast(a.y);
+        if (h.is_zero_fast()) {
+            @branchHint(.unlikely);
+            if (r.is_zero_fast()) {
+                a.dbl_in_place();
+            } else {
+                a.* = identity;
+            }
+            return;
         }
-        const hh = h.sqr();
-        const hhh = h.mul(hh);
-        const v = a.x.mul(hh);
-        const x3 = r.sqr().sub(hhh).sub(v.dbl());
-        const y3 = r.mul(v.sub(x3)).sub(a.y.mul(hhh));
-        const z3 = a.z.mul(h);
-        assert(!z3.is_zero());
-        if (ratio) |out| out.* = h;
-        return .{ .x = x3, .y = y3, .z = z3, .infinity = false };
+        const hh = h.sqr_fast();
+        const hhh = h.mul_fast(hh);
+        const v = a.x.mul_fast(hh);
+        const x3 = r.sqr_fast().sub_fast(hhh).sub_fast(v.dbl_fast());
+        const y3 = r.mul_fast(v.sub_fast(x3)).sub_fast(a.y.mul_fast(hhh));
+        const z3 = a.z.mul_fast(h);
+        assert(!z3.is_zero_fast());
+        a.x = x3;
+        a.y = y3;
+        a.z = z3;
     }
 };
 
@@ -155,69 +192,81 @@ const RTable = struct {
 };
 
 fn odd_multiples(point: Affine) RTable {
-    // Frame scaled by twice.z, where 2R is affine and R is (x z^2, y z^3).
-    const twice = Jacobian.from_affine(point).dbl();
-    const twice_frame: Affine = .{ .x = twice.x, .y = twice.y };
-    const z_squared = twice.z.sqr();
-    var jacobian: [r_table_size]Jacobian = undefined;
-    var ratios: [r_table_size]Fe = undefined;
-    jacobian[0] = Jacobian.from_affine(.{
-        .x = point.x.mul(z_squared),
-        .y = point.y.mul(z_squared.mul(twice.z)),
-    });
-    // (2i + 1)R + 2R hits no special case: the order is prime and above 2i + 3.
-    for (1..r_table_size) |index| {
-        jacobian[index] = jacobian[index - 1].add_affine_scaled(twice_frame, null, &ratios[index]);
-    }
-    // Rescale entry i by z_last / z_i, the product of the later ratios.
-    const last = r_table_size - 1;
+    // Co-Z Jacobian stepping (5M + 2S per point, zero inversions):
+    // In Z = point.y frame, R = (t, yyyy) and 2R = (step_x, step_y) share Z.
+    const px = point.x.normalize();
+    const py = point.y.normalize();
+    const xx = px.sqr_fast();
+    const yy = py.sqr_fast();
+    const l = xx.add_fast(xx.half());
+    const t = px.mul_fast(yy);
+    const yyyy = yy.sqr_fast();
+    var step_x = l.sqr_fast().sub_fast(t.dbl_fast());
+    var step_y = l.mul_fast(t.sub_fast(step_x)).sub_fast(yyyy);
+
     var table_out: RTable = undefined;
-    table_out.entries[last] = .{ .x = jacobian[last].x, .y = jacobian[last].y };
-    var scale = ratios[last];
-    var index: usize = last;
-    while (index > 0) {
-        index -= 1;
-        const scale_squared = scale.sqr();
-        table_out.entries[index] = .{
-            .x = jacobian[index].x.mul(scale_squared),
-            .y = jacobian[index].y.mul(scale_squared.mul(scale)),
-        };
-        if (index > 0) scale = scale.mul(ratios[index]);
+    var ratios: [r_table_size]Fe = undefined;
+    table_out.entries[0] = .{ .x = t, .y = yyyy };
+    var cur_x = t;
+    var cur_y = yyyy;
+    for (1..r_table_size) |idx| {
+        const h = step_x.sub_fast(cur_x);
+        const r = step_y.sub_fast(cur_y);
+        const hh = h.sqr_fast();
+        const hhh = h.mul_fast(hh);
+        const v = cur_x.mul_fast(hh);
+        const nx = r.sqr_fast().sub_fast(hhh).sub_fast(v.dbl_fast());
+        const ny = r.mul_fast(v.sub_fast(nx)).sub_fast(cur_y.mul_fast(hhh));
+        if (idx + 1 < r_table_size) {
+            step_x = v.add_fast(hhh);
+            step_y = step_y.mul_fast(hhh);
+        }
+        cur_x = nx;
+        cur_y = ny;
+        table_out.entries[idx] = .{ .x = nx, .y = ny };
+        ratios[idx] = h;
     }
-    table_out.global_z = jacobian[last].z.mul(twice.z);
-    assert(!table_out.global_z.is_zero());
-    assert(!jacobian[last].infinity);
+    var scale = Fe.one;
+    var idx: usize = r_table_size - 1;
+    while (idx > 0) {
+        idx -= 1;
+        scale = scale.mul_fast(ratios[idx + 1]);
+        const scale_sq = scale.sqr_fast();
+        table_out.entries[idx] = .{
+            .x = table_out.entries[idx].x.mul_fast(scale_sq),
+            .y = table_out.entries[idx].y.mul_fast(scale_sq.mul_fast(scale)),
+        };
+    }
+    table_out.global_z = py.mul_fast(scale);
+    assert(!table_out.global_z.is_zero_fast());
     return table_out;
 }
 
 inline fn add_r_digit(
-    acc: Jacobian,
+    acc: *Jacobian,
     multiples: *const [r_table_size]Affine,
     digit: i16,
-) Jacobian {
-    if (digit > 0) return acc.add_affine(multiples[@intCast((digit - 1) >> 1)]);
-    if (digit < 0) {
+) void {
+    if (digit > 0) {
+        acc.add_affine_canonical(multiples[@intCast((digit - 1) >> 1)]);
+    } else if (digit < 0) {
         const entry = multiples[@intCast((-digit - 1) >> 1)];
-        return acc.add_affine(.{ .x = entry.x, .y = entry.y.neg() });
+        acc.add_affine_canonical(.{ .x = entry.x, .y = entry.y.neg_fast() });
     }
-    return acc;
 }
 
 /// Adds a real affine G multiple into an accumulator kept in the R table's frame.
-inline fn add_g_digit(
-    acc: Jacobian,
-    multiples: *const [table.g_table_size]Affine,
+fn add_g_digit(
+    acc: *Jacobian,
     digit: i16,
     global_z: Fe,
-) Jacobian {
-    if (digit > 0) {
-        return acc.add_affine_scaled(multiples[@intCast((digit - 1) >> 1)], global_z, null);
-    }
-    if (digit < 0) {
-        const entry = multiples[@intCast((-digit - 1) >> 1)];
-        return acc.add_affine_scaled(.{ .x = entry.x, .y = entry.y.neg() }, global_z, null);
-    }
-    return acc;
+    comptime apply_beta: bool,
+) void {
+    if (digit == 0) return;
+    const entry = table.g_odd[@as(usize, @abs(digit)) >> 1];
+    const x = if (apply_beta) entry.x.mul_fast(beta) else entry.x;
+    const y = if (digit < 0) entry.y.neg_fast() else entry.y;
+    acc.add_affine_global_z(.{ .x = x, .y = y }, global_z);
 }
 
 /// g_factor G + r_factor R in variable time (Strauss-Shamir with GLV on both scalars).
@@ -232,22 +281,22 @@ pub fn mul_double_var(g_factor: Scalar, r_factor: Scalar, r_point: Affine) Jacob
 
     const r_table = odd_multiples(r_point);
     var r_lambda_multiples: [r_table_size]Affine = r_table.entries;
-    for (&r_lambda_multiples) |*entry| entry.x = entry.x.mul(beta);
+    for (&r_lambda_multiples) |*entry| entry.x = entry.x.mul_fast(beta);
 
     const length = @max(@max(g1.length, g2.length), @max(r1.length, r2.length));
     var acc = Jacobian.identity;
     var index = length;
     while (index > 0) {
         index -= 1;
-        acc = acc.dbl();
-        acc = add_r_digit(acc, &r_table.entries, r1.digits[index]);
-        acc = add_r_digit(acc, &r_lambda_multiples, r2.digits[index]);
-        acc = add_g_digit(acc, &table.g_odd, g1.digits[index], r_table.global_z);
-        acc = add_g_digit(acc, &table.g_lambda_odd, g2.digits[index], r_table.global_z);
+        if (!acc.infinity) acc.dbl_in_place();
+        if (index < r1.length) add_r_digit(&acc, &r_table.entries, r1.digits[index]);
+        if (index < r2.length) add_r_digit(&acc, &r_lambda_multiples, r2.digits[index]);
+        if (index < g1.length) add_g_digit(&acc, g1.digits[index], r_table.global_z, false);
+        if (index < g2.length) add_g_digit(&acc, g2.digits[index], r_table.global_z, true);
     }
     assert(index == 0);
     // Back from the frame to real Jacobian coordinates.
-    if (!acc.infinity) acc.z = acc.z.mul(r_table.global_z);
+    if (!acc.infinity) acc.z = acc.z.mul_fast(r_table.global_z);
     return acc;
 }
 

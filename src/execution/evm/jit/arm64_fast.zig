@@ -1,0 +1,879 @@
+//! Inline AArch64 fast paths with out-of-line slow-path stubs:
+//! MLOAD, MSTORE, MSTORE8, CALLDATALOAD, DIV, MOD, SDIV, SMOD, and 32B/64B KECCAK256.
+//!
+//! Fast paths keep every virtual-stack register live and branch to out-of-line slow
+//! stubs only when memory needs expansion, calldata truncates, or operands exceed 64 bits.
+
+const std = @import("std");
+const a64 = @import("arm64_emit.zig");
+const analysis = @import("analysis.zig");
+const lower = @import("arm64_lower.zig");
+const vstack = @import("arm64_vstack.zig");
+const codegen = @import("arm64_codegen.zig");
+const ops = @import("arm64_ops.zig");
+const ctx_mod = @import("context.zig");
+const keccak_arm64 = @import("../../../common/crypto/keccak_arm64.zig");
+
+const Codegen = codegen.Codegen;
+const Error = codegen.Error;
+const Label = codegen.Label;
+const VVal = vstack.VVal;
+const Limbs = vstack.Limbs;
+const Reg = vstack.Reg;
+const zr = vstack.zr;
+const T = vstack.T;
+const R = vstack.R;
+const ctx_offset = lower.ctx_offset;
+
+pub const Operand = union(enum) {
+    limbs: Limbs,
+    constant: u256,
+};
+
+pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, keccak, binary };
+
+pub const Slow = struct {
+    kind: SlowKind,
+    helper: u32,
+    entry: Label,
+    done: Label,
+    count: u8,
+    operands: [3]Operand,
+    dest: Limbs,
+    top_home: i32,
+    rejoin_store: ?Label = null,
+};
+
+const max_const_offset: u256 = std.math.maxInt(u32);
+
+fn helper_offset(comptime name: []const u8) u32 {
+    return @offsetOf(ctx_mod.RuntimeHelpers, name);
+}
+
+pub fn or_limbs(cg: *Codegen, regs: []const Reg) Error!Reg {
+    if (regs.len == 4 and regs[0] != zr and regs[1] != zr and regs[2] != zr and regs[3] != zr) {
+        try cg.e.orr(T.a, regs[0], regs[1]);
+        try cg.e.orr(T.b, regs[2], regs[3]);
+        try cg.e.orr(T.a, T.a, T.b);
+        return T.a;
+    }
+    var acc: Reg = zr;
+    for (regs) |reg| {
+        if (reg == zr) continue;
+        if (acc == zr) {
+            acc = reg;
+            continue;
+        }
+        try cg.e.orr(T.a, acc, reg);
+        acc = T.a;
+    }
+    return acc;
+}
+
+fn operand_of(cg: *Codegen, val: VVal) Error!Operand {
+    return switch (val) {
+        .const_u256 => |v| .{ .constant = v },
+        else => .{ .limbs = try cg.vs.to_regs(val) },
+    };
+}
+
+fn offset_of(cg: *Codegen, val: VVal) Error!Operand {
+    if (val == .const_u256 and val.const_u256 <= max_const_offset) {
+        return .{ .constant = val.const_u256 };
+    }
+    return .{ .limbs = try cg.vs.to_regs(val) };
+}
+
+fn release_operand(cg: *Codegen, operand: Operand) void {
+    switch (operand) {
+        .limbs => |l| cg.vs.release(l),
+        .constant => {},
+    }
+}
+
+fn bounds_check(
+    cg: *Codegen,
+    offset: Operand,
+    width: u32,
+    len_field: u32,
+    slow: Label,
+) Error!void {
+    const e = &cg.e;
+    switch (offset) {
+        .constant => |v| {
+            try e.ldr(T.a, R.ctx, len_field);
+            try cg.cmp_const(T.a, @as(u64, @intCast(v)) + width);
+            try cg.bcond(.lo, slow);
+        },
+        .limbs => |limbs| {
+            const high = try or_limbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
+            if (high != zr) try cg.cbnz(high, slow);
+            try e.ldr(T.a, R.ctx, len_field);
+            if (width == 1) {
+                try e.cmp(limbs[0], T.a);
+                return cg.bcond(.hs, slow);
+            }
+            try e.subs_imm(T.a, T.a, width);
+            try cg.bcond(.lo, slow);
+            try e.cmp(limbs[0], T.a);
+            try cg.bcond(.hi, slow);
+        },
+    }
+}
+
+fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
+    const e = &cg.e;
+    try e.ldr(T.b, R.ctx, ptr_field);
+    switch (offset) {
+        .constant => |v| {
+            const delta: u64 = @intCast(v);
+            if (delta < 1 << 24) return cg.vs.add_offset(T.b, T.b, @intCast(delta));
+            try e.mov_imm64(T.a, delta);
+            try e.add(T.b, T.b, T.a);
+        },
+        .limbs => |limbs| try e.add(T.b, T.b, limbs[0]),
+    }
+}
+
+pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const is_mem = kind == .mload;
+    const offset = try offset_of(cg, try cg.pop_val());
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    const len_off = if (is_mem) ctx_offset("memory_len") else ctx_offset("calldata_len");
+    const ptr_off = if (is_mem) ctx_offset("memory_ptr") else ctx_offset("calldata_ptr");
+    try bounds_check(cg, offset, 32, len_off, slow);
+    const inline_off: ?i32 = if (offset == .constant and offset.constant <= 488 and
+        offset.constant % 8 == 0) @intCast(offset.constant) else null;
+    if (inline_off) |off| {
+        try e.ldr(T.b, R.ctx, ptr_off);
+        try e.ldp(dest[3], dest[2], T.b, off, .offset);
+        try e.ldp(dest[1], dest[0], T.b, off + 16, .offset);
+    } else {
+        try address(cg, offset, ptr_off);
+        try e.ldp(dest[3], dest[2], T.b, 0, .offset);
+        try e.ldp(dest[1], dest[0], T.b, 16, .offset);
+    }
+    for (dest) |reg| try e.rev(reg, reg);
+    release_operand(cg, offset);
+    try cg.slows.append(cg.allocator, .{
+        .kind = kind,
+        .helper = if (is_mem) helper_offset("mload") else helper_offset("calldataload"),
+        .entry = slow,
+        .done = done,
+        .count = 1,
+        .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len()),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+fn swapped_limb(cg: *Codegen, value: Operand, index: usize, scratch: Reg) Error!Reg {
+    switch (value) {
+        .constant => |c| {
+            const limb = vstack.limb_of(c, index);
+            if (limb == 0) return zr;
+            try cg.e.mov_imm64(scratch, @byteSwap(limb));
+        },
+        .limbs => |limbs| {
+            if (limbs[index] == zr) return zr;
+            try cg.e.rev(scratch, limbs[index]);
+        },
+    }
+    return scratch;
+}
+
+pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const is_word = kind == .mstore;
+    const offset = try offset_of(cg, try cg.pop_val());
+    const value = try operand_of(cg, try cg.pop_val());
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    const rejoin: ?Label = if (is_word) try cg.new_label() else null;
+    try bounds_check(cg, offset, if (is_word) 32 else 1, ctx_offset("memory_len"), slow);
+    if (rejoin) |lbl| cg.bind(lbl);
+    const inline_off: ?i32 = if (is_word and offset == .constant and offset.constant <= 488 and
+        offset.constant % 8 == 0) @intCast(offset.constant) else null;
+    if (inline_off) |_| {
+        try e.ldr(T.b, R.ctx, ctx_offset("memory_ptr"));
+    } else {
+        try address(cg, offset, ctx_offset("memory_ptr"));
+    }
+    if (is_word) {
+        const base_off: i32 = inline_off orelse 0;
+        for (0..2) |half| {
+            const idx = 3 - 2 * half;
+            const first = try swapped_limb(cg, value, idx, T.a);
+            const second = try swapped_limb(cg, value, idx - 1, T.c);
+            try e.stp(first, second, T.b, base_off + @as(i32, @intCast(16 * half)), .offset);
+        }
+    } else {
+        var byte: Reg = zr;
+        switch (value) {
+            .constant => |c| if (c & 0xFF != 0) {
+                try e.mov_imm64(T.a, @intCast(c & 0xFF));
+                byte = T.a;
+            },
+            .limbs => |limbs| byte = limbs[0],
+        }
+        try e.strb_indexed(byte, T.b, zr);
+    }
+    release_operand(cg, offset);
+    release_operand(cg, value);
+    try cg.slows.append(cg.allocator, .{
+        .kind = kind,
+        .helper = if (is_word) helper_offset("mstore") else helper_offset("mstore8"),
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ offset, value, .{ .constant = 0 } },
+        .dest = vstack.zero_limbs,
+        .top_home = vs.home(vs.len() + 1),
+        .rejoin_store = rejoin,
+    });
+    cg.bind(done);
+}
+
+const max_inline_copy: u32 = 128;
+
+/// Inline MCOPY for constant whole-word sizes up to 128 bytes using NEON LDP/STP Q pairs.
+/// All loads complete before any store, so overlapping ranges match `memmove`.
+pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const helper = instr.shape(cg.shapes).helper;
+    const size = vs.peek(2) orelse return error.UnsupportedOpcode;
+    const ok_size = size == .const_u256 and size.const_u256 != 0 and
+        size.const_u256 <= max_inline_copy and size.const_u256 % 32 == 0;
+    if (!ok_size) return cg.ctx_call(helper, null, 3, 0);
+    const bytes: u32 = @intCast(size.const_u256);
+    const dest = try offset_of(cg, try cg.pop_val());
+    const src = try offset_of(cg, try cg.pop_val());
+    _ = try cg.pop_val();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    const both_const = dest == .constant and src == .constant;
+    if (both_const) {
+        const max_off = @max(dest.constant, src.constant);
+        try bounds_check(cg, .{ .constant = max_off }, bytes, ctx_offset("memory_len"), slow);
+    } else {
+        try bounds_check(cg, dest, bytes, ctx_offset("memory_len"), slow);
+        try bounds_check(cg, src, bytes, ctx_offset("memory_len"), slow);
+    }
+    try cg.charge_gas(3 * (bytes / 32));
+    const pairs: usize = bytes / 32;
+    const direct_q = both_const and
+        dest.constant % 16 == 0 and src.constant % 16 == 0 and
+        dest.constant + bytes <= 1024 and src.constant + bytes <= 1024;
+    if (direct_q) {
+        const s_off: i32 = @intCast(src.constant);
+        const d_off: i32 = @intCast(dest.constant);
+        try e.ldr(T.b, R.ctx, ctx_offset("memory_ptr"));
+        for (0..pairs) |pair| {
+            const q0: Reg = @intCast(2 * pair);
+            try e.ldp_q(q0, q0 + 1, T.b, s_off + @as(i32, @intCast(32 * pair)), .offset);
+        }
+        for (0..pairs) |pair| {
+            const q0: Reg = @intCast(2 * pair);
+            try e.stp_q(q0, q0 + 1, T.b, d_off + @as(i32, @intCast(32 * pair)), .offset);
+        }
+    } else {
+        try address(cg, src, ctx_offset("memory_ptr"));
+        for (0..pairs) |pair| {
+            const q0: Reg = @intCast(2 * pair);
+            try e.ldp_q(q0, q0 + 1, T.b, @intCast(32 * pair), .offset);
+        }
+        try address(cg, dest, ctx_offset("memory_ptr"));
+        for (0..pairs) |pair| {
+            const q0: Reg = @intCast(2 * pair);
+            try e.stp_q(q0, q0 + 1, T.b, @intCast(32 * pair), .offset);
+        }
+    }
+    release_operand(cg, dest);
+    release_operand(cg, src);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .mcopy,
+        .helper = helper,
+        .entry = slow,
+        .done = done,
+        .count = 3,
+        .operands = .{ dest, src, .{ .constant = bytes } },
+        .dest = vstack.zero_limbs,
+        .top_home = vs.home(vs.len() + 2),
+    });
+    cg.bind(done);
+}
+
+/// Inline 32-byte and 64-byte KECCAK256 via hardware SHA3 helpers without flushing `VStack`.
+pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const helper = instr.shape(cg.shapes).helper;
+    const size = vs.peek(1) orelse return error.UnsupportedOpcode;
+    const fixed = comptime keccak_arm64.supported;
+    if (!fixed or size != .const_u256 or (size.const_u256 != 32 and size.const_u256 != 64)) {
+        return cg.ctx_call(helper, null, 2, 1);
+    }
+    const bytes: u32 = @intCast(size.const_u256);
+    const offset = try offset_of(cg, try cg.pop_val());
+    _ = try cg.pop_val();
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    try bounds_check(cg, offset, bytes, ctx_offset("memory_len"), slow);
+    try cg.charge_gas(6 * (bytes / 32));
+    try address(cg, offset, ctx_offset("memory_ptr"));
+    const fixed_off = if (bytes == 32)
+        helper_offset("keccak_word_32")
+    else
+        helper_offset("keccak_word_64");
+    try e.ldr(R.call, R.helpers, fixed_off);
+    try cg.bl(.keccak);
+    try e.ldp(dest[0], dest[1], a64.sp, codegen.keccak_buf, .offset);
+    try e.ldp(dest[2], dest[3], a64.sp, codegen.keccak_buf + 16, .offset);
+    release_operand(cg, offset);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .keccak,
+        .helper = helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ offset, .{ .constant = bytes }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+/// Runtime narrow-operand 1x4 fast path for 256-bit MUL when both operands carry upper limbs.
+pub fn mul_wide(cg: *Codegen, a_val: VVal, b_val: VVal) Error!void {
+    const vs = &cg.vs;
+    const a = try vs.to_regs(a_val);
+    const b = try vs.to_regs(b_val);
+    const dest = try vs.alloc4();
+    const try_a = try cg.new_label();
+    const full = try cg.new_label();
+    const done = try cg.new_label();
+    const hb = try or_limbs(cg, &.{ b[1], b[2], b[3] });
+    if (hb != zr) try cg.cbnz(hb, try_a);
+    try lower.mul_1x4_into(vs, dest, b[0], a);
+    try cg.b(done);
+    cg.bind(try_a);
+    const ha = try or_limbs(cg, &.{ a[1], a[2], a[3] });
+    if (ha != zr) try cg.cbnz(ha, full);
+    try lower.mul_1x4_into(vs, dest, a[0], b);
+    try cg.b(done);
+    cg.bind(full);
+    try lower.mul_into(vs, dest, a, b);
+    cg.bind(done);
+    vs.release(a);
+    vs.release(b);
+    try vs.push_limbs(dest);
+}
+
+/// One branchless Moller-Granlund 2-by-1 division step in AArch64 registers.
+fn emit_preinv_step(
+    e: *a64.Emitter,
+    rem_reg: Reg,
+    ui_reg: Reg,
+    d_reg: Reg,
+    d_inv_reg: Reg,
+    q_out: ?Reg,
+) Error!void {
+    try e.umulh(T.a, rem_reg, d_inv_reg);
+    try e.mul(T.b, rem_reg, d_inv_reg);
+    try e.adds(T.b, T.b, ui_reg);
+    try e.adc(T.a, T.a, rem_reg);
+    try e.add_imm(T.a, T.a, 1);
+    try e.msub(T.c, T.a, d_reg, ui_reg);
+    try e.cmp(T.c, T.b);
+    if (q_out != null) {
+        try e.sub_imm(T.d, T.a, 1);
+        try e.csel(T.a, T.d, T.a, .hi);
+    }
+    try e.add(T.d, T.c, d_reg);
+    try e.csel(T.c, T.d, T.c, .hi);
+    try e.cmp(T.c, d_reg);
+    if (q_out) |q| {
+        try e.add_imm(T.d, T.a, 1);
+        try e.csel(q, T.d, T.a, .hs);
+    }
+    try e.sub(T.d, T.c, d_reg);
+    try e.csel(rem_reg, T.d, T.c, .hs);
+}
+
+/// Inline 256-bit divided by constant u64 via precomputed Moller-Granlund reciprocal.
+fn div_mod_const_u64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const a = try vs.to_regs(dividend);
+    errdefer vs.release(a);
+    const s: u6 = @intCast(@clz(constant));
+    const d: u64 = constant << s;
+    const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
+    const d_reg = try vs.alloc();
+    errdefer vs.release_reg(d_reg);
+    const d_inv_reg = try vs.alloc();
+    errdefer vs.release_reg(d_inv_reg);
+    const rem_reg = try vs.alloc();
+    errdefer vs.release_reg(rem_reg);
+    const ui_reg: Reg = if (s > 0) try vs.alloc() else zr;
+    errdefer if (ui_reg != zr) vs.release_reg(ui_reg);
+    try e.mov_imm64(d_reg, d);
+    try e.mov_imm64(d_inv_reg, d_inv);
+    if (s == 0 or a[3] == zr) {
+        try e.movz(rem_reg, 0, 0);
+    } else {
+        try e.lsr_imm(rem_reg, a[3], @intCast(64 - @as(u7, s)));
+    }
+    var dest: Limbs = vstack.zero_limbs;
+    errdefer vs.release(dest);
+    if (!modulo) dest = try vs.alloc4();
+    var step: usize = 4;
+    while (step > 0) {
+        step -= 1;
+        const ui = try shifted_div_limb(e, a, step, s, ui_reg);
+        try emit_preinv_step(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
+    }
+    if (ui_reg != zr) vs.release_reg(ui_reg);
+    vs.release_reg(d_inv_reg);
+    vs.release_reg(d_reg);
+    vs.release(a);
+    if (modulo) {
+        if (s > 0) try e.lsr_imm(rem_reg, rem_reg, s);
+        return vs.push(.{ .reg64 = rem_reg });
+    }
+    vs.release_reg(rem_reg);
+    return vs.push_limbs(dest);
+}
+
+fn shifted_div_limb(e: *a64.Emitter, a: Limbs, step: usize, s: u6, ui_reg: Reg) Error!Reg {
+    if (s == 0) return a[step];
+    const hi = a[step];
+    const lo = if (step > 0) a[step - 1] else zr;
+    if (hi == zr and lo == zr) return zr;
+    if (lo == zr) {
+        try e.lsl_imm(ui_reg, hi, s);
+    } else if (hi == zr) {
+        try e.lsr_imm(ui_reg, lo, @intCast(64 - @as(u7, s)));
+    } else {
+        try e.extr(ui_reg, hi, lo, @intCast(64 - @as(u7, s)));
+    }
+    return ui_reg;
+}
+
+pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const modulo = instr.op_byte == 0x06;
+    const dividend = try cg.pop_val();
+    const divisor = try cg.pop_val();
+    if (dividend == .const_u256 and divisor == .const_u256) {
+        const folded = lower.fold(instr.op_byte, dividend.const_u256, divisor.const_u256) orelse
+            return error.UnsupportedOpcode;
+        return vs.push_const(folded);
+    }
+    if (divisor == .const_u256) {
+        const c = divisor.const_u256;
+        if (c == 0) {
+            vs.release_val(dividend);
+            return vs.push_const(0);
+        }
+        if (ops.power_of_two(c)) |shift| {
+            const limbs = try vs.to_regs(dividend);
+            const out = if (modulo)
+                try lower.and_const(vs, limbs, c - 1)
+            else
+                try lower.shr_const(vs, limbs, shift);
+            vs.release(limbs);
+            return vs.push_limbs(out);
+        }
+        if (c <= std.math.maxInt(u64) and !dividend.is_narrow()) {
+            return div_mod_const_u64(cg, dividend, @intCast(c), modulo);
+        }
+    }
+    const nonzero = divisor == .const_u256;
+    const narrow = dividend.is_narrow() and divisor.is_narrow();
+    const a = try vs.to_regs(dividend);
+    const d = try vs.to_regs(divisor);
+    if (narrow) {
+        const out = try lower.div_mod64(vs, a[0], d[0], modulo, nonzero);
+        vs.release(a);
+        vs.release(d);
+        return vs.push_limbs(out);
+    }
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    const high = try or_limbs(cg, &.{ a[1], a[2], a[3], d[1], d[2], d[3] });
+    if (high != zr) try cg.cbnz(high, slow);
+    try lower.div_mod64_into(vs, dest[0], a[0], d[0], modulo, nonzero);
+    for (dest[1..]) |reg| try cg.e.movz(reg, 0, 0);
+    vs.release(a);
+    vs.release(d);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .binary,
+        .helper = instr.shape(cg.shapes).helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+fn check_const_i64(value: u256) bool {
+    const signed: i256 = @bitCast(value);
+    return signed >= std.math.minInt(i64) and signed <= std.math.maxInt(i64);
+}
+
+fn check_signed64(cg: *Codegen, val: VVal, limbs: Limbs, slow: Label) Error!void {
+    if (val == .const_u256) return;
+    const e = &cg.e;
+    try e.asr_imm(T.a, limbs[0], 63);
+    try e.cmp(limbs[1], T.a);
+    try e.ccmp(limbs[2], T.a, 0, .eq);
+    try e.ccmp(limbs[3], T.a, 0, .eq);
+    try cg.bcond(.ne, slow);
+}
+
+pub fn signed_div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const modulo = instr.op_byte == 0x07;
+    const dividend = vs.peek(0) orelse return error.UnsupportedOpcode;
+    const divisor = vs.peek(1) orelse return error.UnsupportedOpcode;
+    const min_i64: u256 = @bitCast(@as(i256, std.math.minInt(i64)));
+    const a_ok = dividend != .const_u256 or
+        (check_const_i64(dividend.const_u256) and dividend.const_u256 != min_i64);
+    const d_ok = divisor != .const_u256 or
+        (check_const_i64(divisor.const_u256) and divisor.const_u256 != 0);
+    if (!a_ok or !d_ok or (dividend == .const_u256 and divisor == .const_u256)) {
+        return ops.pure_helper(cg, instr);
+    }
+    _ = try cg.pop_val();
+    _ = try cg.pop_val();
+    const a = try vs.to_regs(dividend);
+    const d = try vs.to_regs(divisor);
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    try check_signed64(cg, dividend, a, slow);
+    try check_signed64(cg, divisor, d, slow);
+    if (dividend != .const_u256) {
+        try e.subs(T.a, zr, a[0]);
+        try cg.bcond(.vs, slow);
+    }
+    if (modulo) {
+        try e.sdiv(T.a, a[0], d[0]);
+        try e.msub(dest[0], T.a, d[0], a[0]);
+        if (divisor != .const_u256) {
+            try e.cmp(d[0], zr);
+            try e.csel(dest[0], zr, dest[0], .eq);
+        }
+    } else {
+        try e.sdiv(dest[0], a[0], d[0]);
+    }
+    try e.asr_imm(dest[1], dest[0], 63);
+    try e.mov(dest[2], dest[1]);
+    try e.mov(dest[3], dest[1]);
+    vs.release(a);
+    vs.release(d);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .binary,
+        .helper = instr.shape(cg.shapes).helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+fn store_operand(vs: *vstack.VStack, op_val: Operand, at: i32) Error!void {
+    switch (op_val) {
+        .limbs => |l| try vs.store_limbs(l, at),
+        .constant => |v| try vs.store_const(v, at),
+    }
+}
+
+/// Non-flushing SLOAD via `routine_ctx`: preserves live virtual stack registers and constants.
+pub fn sload(cg: *Codegen) Error!void {
+    const vs = &cg.vs;
+    const key = try operand_of(cg, try cg.pop_val());
+    const top_home = vs.home(vs.len());
+    try store_operand(vs, key, top_home);
+    release_operand(cg, key);
+    try vs.add_offset(T.b, R.sp, top_home);
+    try cg.e.ldr(R.call, R.helpers, helper_offset("sload"));
+    try cg.bl(.ctx);
+    const dest = try vs.alloc4();
+    try vs.load_into(dest, top_home);
+    try vs.push_limbs(dest);
+}
+
+/// Non-flushing SSTORE via `routine_ctx`: preserves live virtual stack registers and constants.
+pub fn sstore(cg: *Codegen) Error!void {
+    const vs = &cg.vs;
+    const key = try operand_of(cg, try cg.pop_val());
+    const val = try operand_of(cg, try cg.pop_val());
+    const top_home = vs.home(vs.len() + 1);
+    try store_operand(vs, key, top_home);
+    try store_operand(vs, val, top_home + 32);
+    release_operand(cg, key);
+    release_operand(cg, val);
+    try vs.add_offset(T.b, R.sp, top_home);
+    try cg.e.ldr(R.call, R.helpers, helper_offset("sstore"));
+    try cg.bl(.ctx);
+}
+
+fn emit_shift_limb_pair(
+    e: *a64.Emitter,
+    op_byte: u8,
+    dst: Reg,
+    hi: Reg,
+    lo: Reg,
+    s: Reg,
+) Error!void {
+    if (op_byte == 0x1B) {
+        if (hi == zr and lo == zr) return e.movz(dst, 0, 0);
+        if (lo == zr) return e.lslv(dst, hi, s);
+        if (hi == zr) return e.lsrv(dst, lo, T.d);
+        try e.lslv(T.a, hi, s);
+        try e.lsrv(T.b, lo, T.d);
+        return e.orr(dst, T.a, T.b);
+    }
+    if (hi == zr and lo == zr) return e.movz(dst, 0, 0);
+    if (hi == zr) return e.lsrv(dst, lo, s);
+    if (lo == zr) return e.lslv(dst, hi, T.d);
+    try e.lsrv(T.a, lo, s);
+    try e.lslv(T.b, hi, T.d);
+    return e.orr(dst, T.a, T.b);
+}
+
+/// Inline dynamic SHL/SHR/SAR for shift in `1..63` with out-of-line slow stub (no VStack flush).
+pub fn shift_dynamic(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const shift_val = try cg.pop_val();
+    const val = try cg.pop_val();
+    const s = try vs.to_regs(shift_val);
+    const v = try vs.to_regs(val);
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    const high = try or_limbs(cg, &.{ s[1], s[2], s[3] });
+    if (high != zr) try cg.cbnz(high, slow);
+    if (s[0] == zr) {
+        for (0..4) |k| {
+            if (v[k] == zr) try e.movz(dest[k], 0, 0) else try e.mov(dest[k], v[k]);
+        }
+    } else {
+        try cg.cbz(s[0], slow);
+        try e.cmp_imm(s[0], 64);
+        try cg.bcond(.hs, slow);
+        try e.sub(T.d, zr, s[0]);
+        if (instr.op_byte == 0x1B) {
+            if (v[0] == zr) try e.movz(dest[0], 0, 0) else try e.lslv(dest[0], v[0], s[0]);
+            for (1..4) |k| try emit_shift_limb_pair(e, 0x1B, dest[k], v[k], v[k - 1], s[0]);
+        } else {
+            for (0..3) |k| {
+                try emit_shift_limb_pair(e, instr.op_byte, dest[k], v[k + 1], v[k], s[0]);
+            }
+            if (v[3] == zr) {
+                try e.movz(dest[3], 0, 0);
+            } else if (instr.op_byte == 0x1D) {
+                try e.asrv(dest[3], v[3], s[0]);
+            } else {
+                try e.lsrv(dest[3], v[3], s[0]);
+            }
+        }
+    }
+    vs.release(s);
+    vs.release(v);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .binary,
+        .helper = instr.shape(cg.shapes).helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ .{ .limbs = s }, .{ .limbs = v }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+fn emit_mstore_fast_grow(cg: *Codegen, offset: Operand, rejoin: Label, fallback: Label) Error!void {
+    const e = &cg.e;
+    switch (offset) {
+        .constant => |v| {
+            if (v % 32 != 0 or v > 128) return;
+            const new_len: u64 = @intCast(v + 32);
+            const nw = new_len / 32;
+            const new_cost: u16 = @intCast(3 * nw + (nw * nw) / 512);
+            try e.ldr(T.a, R.ctx, ctx_offset("memory_len"));
+            try cg.cbnz(T.a, fallback);
+            try e.ldr(T.c, R.ctx, ctx_offset("memory_cap"));
+            try cg.cmp_const(T.c, new_len);
+            try cg.bcond(.lo, fallback);
+            try e.subs_imm(R.gas, R.gas, new_cost);
+            try cg.bcond(.lt, Codegen.exit_oog);
+            try e.movz(T.a, new_cost, 0);
+            try e.str(T.a, R.ctx, ctx_offset("memory_cost"));
+            try e.movz(T.b, @intCast(new_len), 0);
+            try e.str(T.b, R.ctx, ctx_offset("memory_len"));
+            if (v > 0) {
+                try e.ldr(T.a, R.ctx, ctx_offset("memory_ptr"));
+                const pairs: usize = @intCast(v / 16);
+                for (0..pairs) |p| try e.stp(zr, zr, T.a, @intCast(16 * p), .offset);
+            }
+            return cg.b(rejoin);
+        },
+        .limbs => |limbs| {
+            if (limbs[0] == zr) return;
+            const high = try or_limbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
+            if (high != zr) try cg.cbnz(high, fallback);
+            try e.ldr(T.a, R.ctx, ctx_offset("memory_len"));
+            try e.subs(T.b, limbs[0], T.a);
+            try cg.bcond(.lt, fallback);
+            const aligned = try cg.new_label();
+            try cg.cbz(T.b, aligned);
+            try e.cmp_imm(T.b, 32);
+            try cg.bcond(.ne, fallback);
+            cg.bind(aligned);
+            try e.add_imm(T.c, limbs[0], 32);
+            try e.ldr(T.d, R.ctx, ctx_offset("memory_cap"));
+            try e.cmp(T.c, T.d);
+            try cg.bcond(.hi, fallback);
+            try e.lsr_imm(T.d, T.c, 5);
+            try e.mul(T.a, T.d, T.d);
+            try e.lsr_imm(T.a, T.a, 9);
+            try e.add(T.a, T.a, T.d);
+            try e.add(T.a, T.a, T.d);
+            try e.add(T.a, T.a, T.d);
+            try e.ldr(T.d, R.ctx, ctx_offset("memory_cost"));
+            try e.sub(T.d, T.a, T.d);
+            try e.subs(R.gas, R.gas, T.d);
+            try cg.bcond(.lt, Codegen.exit_oog);
+            try e.str(T.a, R.ctx, ctx_offset("memory_cost"));
+            try e.str(T.c, R.ctx, ctx_offset("memory_len"));
+            try cg.cbz(T.b, rejoin);
+            try e.ldr(T.a, R.ctx, ctx_offset("memory_ptr"));
+            try e.sub_imm(T.c, limbs[0], 32);
+            try e.add(T.a, T.a, T.c);
+            try e.stp(zr, zr, T.a, 0, .offset);
+            try e.stp(zr, zr, T.a, 16, .offset);
+            return cg.b(rejoin);
+        },
+    }
+}
+
+pub const Routine = enum(u8) {
+    ctx,
+    ctx_void,
+    binary,
+    keccak,
+
+    pub fn label(self: Routine) Label {
+        return switch (self) {
+            .ctx => Codegen.routine_ctx,
+            .ctx_void => Codegen.routine_ctx_void,
+            .binary => Codegen.routine_binary,
+            .keccak => Codegen.routine_keccak,
+        };
+    }
+};
+
+fn routine_of(kind: SlowKind) Routine {
+    return switch (kind) {
+        .mload, .mstore, .mstore8, .mcopy, .keccak => .ctx,
+        .calldataload => .ctx_void,
+        .binary => .binary,
+    };
+}
+
+const link_slot = 72;
+
+fn park(cg: *Codegen, restore: bool) Error!void {
+    var reg: Reg = 0;
+    while (reg < vstack.parked_count) : (reg += 2) {
+        const at: i32 = @intCast(codegen.save_base + 8 * @as(u32, reg));
+        if (restore) {
+            try cg.e.ldp(reg, reg + 1, a64.sp, at, .offset);
+        } else {
+            try cg.e.stp(reg, reg + 1, a64.sp, at, .offset);
+        }
+    }
+}
+
+pub fn emit_routine(cg: *Codegen, routine: Routine) Error!void {
+    const e = &cg.e;
+    cg.bind(routine.label());
+    try e.str(a64.lr, a64.sp, link_slot);
+    try park(cg, false);
+    switch (routine) {
+        .binary => {
+            try e.mov(0, T.b);
+            try e.add_imm(1, T.b, 32);
+            try e.mov(2, 1);
+            try e.blr(R.call);
+        },
+        .ctx, .ctx_void => {
+            try e.str(T.b, R.ctx, ctx_offset("stack_ptr"));
+            if (routine == .ctx) try e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
+            try e.mov(0, R.ctx);
+            try e.blr(R.call);
+            if (routine == .ctx) {
+                try cg.cbnz_w(0, Codegen.exit_helper_err);
+                try e.ldr(R.gas, R.ctx, ctx_offset("gas_remaining"));
+            }
+        },
+        .keccak => {
+            try e.mov(0, T.b);
+            try e.add_imm(1, a64.sp, codegen.keccak_buf);
+            try e.blr(R.call);
+        },
+    }
+    try park(cg, true);
+    try e.ldr(a64.lr, a64.sp, link_slot);
+    try e.ret();
+}
+
+pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
+    const vs = &cg.vs;
+    cg.bind(slow.entry);
+    if (slow.rejoin_store) |rejoin| {
+        const fallback = try cg.new_label();
+        try emit_mstore_fast_grow(cg, slow.operands[0], rejoin, fallback);
+        cg.bind(fallback);
+    }
+    for (slow.operands[0..slow.count], 0..) |operand, index| {
+        const at = slow.top_home + 32 * @as(i32, @intCast(index));
+        try store_operand(vs, operand, at);
+    }
+    const routine = routine_of(slow.kind);
+    try vs.add_offset(T.b, R.sp, slow.top_home);
+    try cg.e.ldr(R.call, R.helpers, slow.helper);
+    try cg.bl(routine);
+    switch (slow.kind) {
+        .mload, .calldataload => try vs.load_into(slow.dest, slow.top_home),
+        .binary, .keccak => try vs.load_into(slow.dest, slow.top_home + 32),
+        .mstore, .mstore8, .mcopy => {},
+    }
+    try cg.b(slow.done);
+}

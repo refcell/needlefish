@@ -50,6 +50,9 @@ pub const six_x_squared: u256 = 6 * @as(u256, fp.curve_x) * fp.curve_x;
 comptime {
     assert(six_x_squared == 0x6f4d8248eeb859fbf83e9682e87cfd46);
     assert(six_x_squared % fp.r == fp.p % fp.r);
+    // gcd(6, cofactor) = gcd(6, 2p - r) = 1 and gcd(6, r) = 1, so scaling the
+    // endomorphism subgroup equation by 6 is exact on all of E'(Fp2).
+    assert((2 * fp.p - fp.r) % 6 == 1 and fp.r % 6 == 1);
 }
 
 /// psi(x, y) = (conj(x) psi_x, conj(y) psi_y), acting as [p] on G2.
@@ -85,6 +88,24 @@ pub fn is_in_subgroup(point: G2Affine) bool {
     return left.eql(right);
 }
 
+/// Verifies G2 subgroup membership in O(1) curve ops by reusing `t_6xp2 = [6x + 2] Q`
+/// computed by the Miller loop: [6x + 6]Q + psi([6x]Q) + psi^2([6x]Q) = psi^3([12x]Q).
+pub fn is_in_subgroup_from_six_x_plus_two(point: G2Affine, t_6xp2: G2) bool {
+    assert(point.is_on_curve());
+    if (point.is_infinity) return true;
+    const q = G2.from_affine(point);
+    const q2 = q.double();
+    const q4 = q2.double();
+    const q_6x = t_6xp2.add(q2.neg());
+    const q_6xp6 = t_6xp2.add(q4);
+    const q_12x = q_6x.double();
+    const psi_6x = psi(q_6x);
+    const psi2_6x = psi(psi_6x);
+    const left = q_6xp6.add(psi_6x).add(psi2_6x);
+    const right = psi(psi(psi(q_12x)));
+    return left.eql(right);
+}
+
 /// The psi(Q) = [6x^2] Q test: an independent oracle for `is_in_subgroup`.
 fn is_in_subgroup_reference(point: G2Affine) bool {
     assert(point.is_on_curve());
@@ -117,6 +138,10 @@ test "g2: rejects an on-curve point outside the subgroup" {
     try testing.expect(point.is_on_curve());
     try testing.expect(!is_in_subgroup(point));
     try testing.expect(!G2.from_affine(point).mul(fp.r).is_infinity());
+    const t_gen = G2.from_affine(generator).mul(6 * @as(u256, fp.curve_x) + 2);
+    const t_bad = G2.from_affine(point).mul(6 * @as(u256, fp.curve_x) + 2);
+    try testing.expect(is_in_subgroup_from_six_x_plus_two(generator, t_gen));
+    try testing.expect(!is_in_subgroup_from_six_x_plus_two(point, t_bad));
 }
 
 /// On the twist with x = 1, outside G2 (its order is not r).

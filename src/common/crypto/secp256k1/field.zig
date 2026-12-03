@@ -30,18 +30,14 @@ pub const Fe = struct {
     pub const zero: Fe = .{ .limbs = .{ 0, 0, 0, 0 } };
     pub const one: Fe = .{ .limbs = .{ 1, 0, 0, 0 } };
 
-    pub fn from_int(value: u256) Fe {
+    pub inline fn from_int(value: u256) Fe {
         assert(value < p_int);
-        var fe: Fe = undefined;
-        inline for (0..4) |index| fe.limbs[index] = @truncate(value >> (64 * index));
-        return fe;
+        return from_word(value);
     }
 
     /// Converts to the canonical integer below p.
-    pub fn to_int(fe: Fe) u256 {
-        const n = fe.normalize();
-        var value: u256 = 0;
-        inline for (0..4) |index| value |= @as(u256, n.limbs[index]) << (64 * index);
+    pub inline fn to_int(fe: Fe) u256 {
+        const value = fe.normalize().word();
         assert(value < p_int);
         return value;
     }
@@ -75,35 +71,20 @@ pub const Fe = struct {
     }
 
     /// Returns the canonical representative (< p). Branch-free.
-    pub fn normalize(fe: Fe) Fe {
-        // fe >= p exactly when fe + fold overflows 2^256; then fe - p = fe + fold - 2^256.
-        var shifted: [4]u64 = undefined;
-        var accumulator: u128 = @as(u128, fe.limbs[0]) + fold;
-        shifted[0] = @truncate(accumulator);
-        inline for (1..4) |index| {
-            accumulator = (accumulator >> 64) + fe.limbs[index];
-            shifted[index] = @truncate(accumulator);
-        }
-        const overflow: u64 = @truncate(accumulator >> 64);
-        assert(overflow <= 1);
-        const mask = 0 -% overflow;
-        var result: Fe = undefined;
-        inline for (0..4) |index| {
-            result.limbs[index] = (shifted[index] & mask) | (fe.limbs[index] & ~mask);
-        }
-        return result;
+    pub inline fn normalize(fe: Fe) Fe {
+        const shifted = @addWithOverflow(fe.word(), fold);
+        return if (shifted[1] != 0) from_word(shifted[0]) else fe;
     }
 
-    pub fn is_zero(fe: Fe) bool {
-        const n = fe.normalize();
-        return (n.limbs[0] | n.limbs[1] | n.limbs[2] | n.limbs[3]) == 0;
+    pub inline fn is_zero(fe: Fe) bool {
+        return fe.normalize().word() == 0;
     }
 
-    pub fn equal(a: Fe, b: Fe) bool {
+    pub inline fn equal(a: Fe, b: Fe) bool {
         return a.sub(b).is_zero();
     }
 
-    pub fn is_odd(fe: Fe) bool {
+    pub inline fn is_odd(fe: Fe) bool {
         return fe.normalize().limbs[0] & 1 == 1;
     }
 
@@ -124,7 +105,7 @@ pub const Fe = struct {
         return from_word(folded[0] +% @as(u256, folded[1]) * fold);
     }
 
-    pub fn add(a: Fe, b: Fe) Fe {
+    pub inline fn add(a: Fe, b: Fe) Fe {
         // A carry is worth 2^256 = fold (mod p).
         const sum = @addWithOverflow(a.word(), b.word());
         const folded = @addWithOverflow(sum[0], @as(u256, sum[1]) * fold);
@@ -133,11 +114,11 @@ pub const Fe = struct {
         return from_word(folded[0] +% @as(u256, folded[1]) * fold);
     }
 
-    pub fn dbl(a: Fe) Fe {
+    pub inline fn dbl(a: Fe) Fe {
         return a.add(a);
     }
 
-    pub fn sub(a: Fe, b: Fe) Fe {
+    pub inline fn sub(a: Fe, b: Fe) Fe {
         // A borrow wrapped by +2^256; adding p instead means subtracting fold.
         const difference = @subWithOverflow(a.word(), b.word());
         const folded = @subWithOverflow(difference[0], @as(u256, difference[1]) * fold);
@@ -147,18 +128,18 @@ pub const Fe = struct {
     }
 
     /// a / 2: adds p when a is odd (a 257-bit sum), then shifts right. Branch-free.
-    pub fn half(a: Fe) Fe {
+    pub inline fn half(a: Fe) Fe {
         const mask = 0 -% @as(u256, a.limbs[0] & 1);
-        const sum = @as(u257, a.word()) + (p_int & mask);
-        assert(sum & 1 == 0);
-        return from_word(@intCast(sum >> 1));
+        const sum = @addWithOverflow(a.word(), p_int & mask);
+        assert((sum[0] & 1) == 0);
+        return from_word((sum[0] >> 1) | (@as(u256, sum[1]) << 255));
     }
 
-    pub fn neg(a: Fe) Fe {
+    pub inline fn neg(a: Fe) Fe {
         return zero.sub(a);
     }
 
-    pub fn mul_small(a: Fe, comptime factor: u32) Fe {
+    pub inline fn mul_small(a: Fe, comptime factor: u32) Fe {
         comptime assert(factor > 0);
         const product = @as(u320, a.word()) * factor;
         return fold_top(@truncate(product), @intCast(product >> 256));
@@ -166,64 +147,126 @@ pub const Fe = struct {
 
     /// Reduces a 512-bit product: low + high * fold, then folds the small top. Written on
     /// whole 256/320-bit integers so LLVM emits straight add-with-carry chains.
-    inline fn reduce_wide(wide: [8]u64) Fe {
-        const low_word: u256 = @bitCast(wide[0..4].*);
-        const high_word: u256 = @bitCast(wide[4..8].*);
-        const sum = @as(u320, low_word) + @as(u320, high_word) * fold;
+    inline fn reduce_wide_u512(wide: u512) Fe {
+        const low_word: u256 = @truncate(wide);
+        const high_word: u256 = @truncate(wide >> 256);
+        const sum: u320 = if (comptime builtin.cpu.arch == .aarch64)
+            @as(u320, low_word) + (@as(u320, high_word) << 32) + @as(u320, high_word) * 977
+        else
+            @as(u320, low_word) + @as(u320, high_word) * fold;
         const top: u64 = @intCast(sum >> 256);
         assert(top <= fold);
         return fold_top(@truncate(sum), top);
     }
 
-    pub inline fn mul(a: Fe, b: Fe) Fe {
-        var wide: [8]u64 = @splat(0);
-        inline for (0..4) |i| {
-            var carry: u64 = 0;
-            inline for (0..4) |j| {
-                const product = @as(u128, a.limbs[i]) * b.limbs[j] + wide[i + j] + carry;
-                wide[i + j] = @truncate(product);
-                carry = @truncate(product >> 64);
-            }
-            wide[i + 4] = carry;
+    fn reduce_canonical_edge(low: u256, carry: u1) Fe {
+        @branchHint(.cold);
+        const folded = low +% @as(u256, carry) * fold;
+        return from_word(folded).normalize();
+    }
+
+    /// Variable-time canonical reduction of a 512-bit product (< p^2 < 2^512).
+    /// Returns a canonical representative `< p` without a second 256-bit carry chain.
+    inline fn reduce_wide_canonical(wide: u512) Fe {
+        const low_word: u256 = @truncate(wide);
+        const high_word: u256 = @truncate(wide >> 256);
+        const sum: u320 = if (comptime builtin.cpu.arch == .aarch64)
+            @as(u320, low_word) + (@as(u320, high_word) << 32) + @as(u320, high_word) * 977
+        else
+            @as(u320, low_word) + @as(u320, high_word) * fold;
+        const top: u64 = @intCast(sum >> 256);
+        assert(top <= fold);
+        const folded = @addWithOverflow(@as(u256, @truncate(sum)), @as(u256, top) * fold);
+        if (folded[1] == 0 and @as(u64, @truncate(folded[0] >> 192)) != std.math.maxInt(u64)) {
+            return from_word(folded[0]);
+        } else {
+            @branchHint(.unlikely);
+            return reduce_canonical_edge(folded[0], folded[1]);
         }
-        return reduce_wide(wide);
+    }
+
+    inline fn sqr_wide(a: Fe) u512 {
+        const x = a.limbs;
+        const w01 = @as(u128, x[0]) * x[1];
+        const w02 = @as(u128, x[0]) * x[2];
+        const w03 = @as(u128, x[0]) * x[3];
+        const w12 = @as(u128, x[1]) * x[2];
+        const w13 = @as(u128, x[1]) * x[3];
+        const w23 = @as(u128, x[2]) * x[3];
+        const row0: u256 = @as(u256, w01) + (@as(u256, w02) << 64) + (@as(u256, w03) << 128);
+        const row1: u192 = @as(u192, w12) + (@as(u192, w13) << 64);
+        const cross: u384 = @as(u384, row0) + (@as(u384, row1) << 128) + (@as(u384, w23) << 256);
+        var diagonal: u512 = 0;
+        inline for (0..4) |i| {
+            diagonal |= @as(u512, @as(u128, x[i]) * x[i]) << (128 * i);
+        }
+        return diagonal + (@as(u512, cross) << 65);
+    }
+
+    pub inline fn mul(a: Fe, b: Fe) Fe {
+        return reduce_wide_u512(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr(a: Fe) Fe {
-        const x = a.limbs;
-        var wide: [8]u64 = @splat(0);
-        // Off-diagonal products a_i * a_j (i < j), accumulated once.
-        inline for (0..3) |i| {
-            var carry: u64 = 0;
-            inline for (i + 1..4) |j| {
-                const product = @as(u128, x[i]) * x[j] + wide[i + j] + carry;
-                wide[i + j] = @truncate(product);
-                carry = @truncate(product >> 64);
-            }
-            wide[i + 4] = carry;
-        }
-        // Double them, then add the diagonal squares.
-        wide[7] = wide[6] >> 63;
-        inline for (0..6) |step| {
-            const index = 6 - step;
-            wide[index] = (wide[index] << 1) | (wide[index - 1] >> 63);
-        }
-        var carry: u128 = 0;
-        inline for (0..4) |i| {
-            const square = @as(u128, x[i]) * x[i];
-            carry = (carry >> 64) + wide[2 * i] + @as(u64, @truncate(square));
-            wide[2 * i] = @truncate(carry);
-            carry = (carry >> 64) + wide[2 * i + 1] + @as(u64, @truncate(square >> 64));
-            wide[2 * i + 1] = @truncate(carry);
-        }
-        assert(carry >> 64 == 0);
-        return reduce_wide(wide);
+        return reduce_wide_u512(a.sqr_wide());
     }
 
-    fn sqr_n(a: Fe, comptime count: u32) Fe {
-        comptime assert(count > 0);
+    /// Variable-time canonical operations (inputs and outputs `< p`), for public curve math.
+    pub inline fn is_zero_fast(a: Fe) bool {
+        assert(a.word() < p_int);
+        return a.word() == 0;
+    }
+
+    pub inline fn add_fast(a: Fe, b: Fe) Fe {
+        assert(a.word() < p_int and b.word() < p_int);
+        const a_w = a.word();
+        const b_w = b.word();
+        const sum: u256 = a_w +% b_w;
+        const shifted: u320 = @as(u320, a_w) + @as(u320, b_w) + fold;
+        const res: u256 = if ((shifted >> 256) != 0) @truncate(shifted) else sum;
+        assert(res < p_int);
+        return from_word(res);
+    }
+
+    pub inline fn dbl_fast(a: Fe) Fe {
+        return a.add_fast(a);
+    }
+
+    pub inline fn sub_fast(a: Fe, b: Fe) Fe {
+        assert(a.word() < p_int and b.word() < p_int);
+        const diff = @subWithOverflow(a.word(), b.word());
+        const res = if (diff[1] != 0) diff[0] -% fold else diff[0];
+        assert(res < p_int);
+        return from_word(res);
+    }
+
+    pub inline fn neg_fast(a: Fe) Fe {
+        assert(a.word() < p_int);
+        const w = a.word();
+        return if (w == 0) zero else from_word(p_int - w);
+    }
+
+    pub inline fn mul_fast(a: Fe, b: Fe) Fe {
+        assert(a.word() < p_int and b.word() < p_int);
+        return reduce_wide_canonical(@as(u512, a.word()) * b.word());
+    }
+
+    pub inline fn sqr_fast(a: Fe) Fe {
+        assert(a.word() < p_int);
+        return reduce_wide_canonical(a.sqr_wide());
+    }
+
+    fn sqr_n(a: Fe, count: u32) Fe {
+        assert(count > 0);
         var result = a;
         for (0..count) |_| result = result.sqr();
+        return result;
+    }
+
+    fn sqr_n_fast(a: Fe, count: u32) Fe {
+        assert(count > 0);
+        var result = a;
+        for (0..count) |_| result = result.sqr_fast();
         return result;
     }
 
@@ -245,6 +288,21 @@ pub const Fe = struct {
         return .{ .x2 = x2, .x22 = x22, .x223 = x223 };
     }
 
+    fn chain_fast(a: Fe) Chain {
+        const x2 = a.sqr_fast().mul_fast(a);
+        const x3 = x2.sqr_fast().mul_fast(a);
+        const x6 = x3.sqr_n_fast(3).mul_fast(x3);
+        const x9 = x6.sqr_n_fast(3).mul_fast(x3);
+        const x11 = x9.sqr_n_fast(2).mul_fast(x2);
+        const x22 = x11.sqr_n_fast(11).mul_fast(x11);
+        const x44 = x22.sqr_n_fast(22).mul_fast(x22);
+        const x88 = x44.sqr_n_fast(44).mul_fast(x44);
+        const x176 = x88.sqr_n_fast(88).mul_fast(x88);
+        const x220 = x176.sqr_n_fast(44).mul_fast(x44);
+        const x223 = x220.sqr_n_fast(3).mul_fast(x3);
+        return .{ .x2 = x2, .x22 = x22, .x223 = x223 };
+    }
+
     /// a^(p-2), the inverse (zero maps to zero). Constant time.
     pub fn invert(a: Fe) Fe {
         const powers = chain(a);
@@ -256,14 +314,15 @@ pub const Fe = struct {
         return t;
     }
 
-    /// Square root a^((p+1)/4); null when `a` is not a quadratic residue.
+    /// Square root a^((p+1)/4); null when `a` is not a quadratic residue (variable time).
     pub fn sqrt(a: Fe) ?Fe {
-        const powers = chain(a);
-        var t = powers.x223.sqr_n(23).mul(powers.x22);
-        t = t.sqr_n(6).mul(powers.x2);
-        t = t.sqr_n(2);
-        if (!t.sqr().equal(a)) return null;
-        assert(t.sqr().equal(a));
+        const n = a.normalize();
+        const powers = chain_fast(n);
+        var t = powers.x223.sqr_n_fast(23).mul_fast(powers.x22);
+        t = t.sqr_n_fast(6).mul_fast(powers.x2);
+        t = t.sqr_n_fast(2);
+        if (t.sqr_fast().word() != n.word()) return null;
+        assert(t.sqr_fast().word() == n.word());
         return t;
     }
 

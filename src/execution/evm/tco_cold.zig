@@ -1,0 +1,1699 @@
+//! Tier 0 zero-allocation cold `preserve_none` TCO interpreter with lazy JUMPDEST
+//! validation and gas-gated backward-jump On-Stack Replacement (OSR) into Tier 1.
+//!
+//! Dispatches directly on raw bytecode (`[*]const u8`) with TOS pinned in 4 GPR
+//! limbs `(t0..t3)` and zero upfront bytecode scanning or schedule allocation.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const op = @import("opcode.zig");
+const gas_mod = @import("gas.zig");
+const primitives = @import("primitives.zig");
+const memory_mod = @import("memory.zig");
+const interpreter = @import("interpreter.zig");
+const stack_module = @import("stack.zig");
+const schedule_mod = @import("schedule.zig");
+const abi = @import("tco_abi.zig");
+const evm_module = @import("evm.zig");
+const Fork = @import("fork.zig").Fork;
+const crypto = @import("../../common/crypto/root.zig");
+
+const Frame = evm_module.Frame;
+const Evm = evm_module.Evm;
+const Exit = evm_module.Exit;
+
+const BackSlot = struct { edge: u64, hits: u8 };
+const inline_bitmap_bytes = 3073;
+const inline_jd_cap = 16;
+const back_hits_cap = 8;
+const osr_large_gas: u64 = 50_000;
+
+const LocalValidity = enum { valid, invalid, need_scan };
+
+/// Largest distance `d` in `1..=min(32, pos)` where `code[pos - d]` is a PUSH whose immediate
+/// spans across `pos`, or 0 when `pos` is a guaranteed instruction boundary.
+fn cover_backstep(code: []const u8, pos: usize) usize {
+    if (pos >= 32) {
+        const max_p: @Vector(16, u8) = @splat(op.PUSH32);
+        const min_hi = @Vector(16, u8){
+            0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x7a, 0x79, 0x78,
+            0x77, 0x76, 0x75, 0x74, 0x73, 0x72, 0x71, 0x70,
+        };
+        const min_lo = @Vector(16, u8){
+            0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68,
+            0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60,
+        };
+        const v_hi: @Vector(16, u8) = code[pos - 32 ..][0..16].*;
+        const v_lo: @Vector(16, u8) = code[pos - 16 ..][0..16].*;
+        const m_hi: u16 = @bitCast((v_hi >= min_hi) & (v_hi <= max_p));
+        const m_lo: u16 = @bitCast((v_lo >= min_lo) & (v_lo <= max_p));
+        const mask: u32 = (@as(u32, m_lo) << 16) | m_hi;
+        return if (mask == 0) 0 else 32 - @as(usize, @ctz(mask));
+    }
+    var back: usize = 0;
+    var d: usize = 1;
+    while (d <= pos) : (d += 1) {
+        const b = code[pos - d];
+        if (b >= op.PUSH1 and b <= op.PUSH32 and (@as(usize, b - op.PUSH1) + 1) >= d) {
+            back = d;
+        }
+    }
+    return back;
+}
+
+/// O(1) local JUMPDEST proof: steps backward past covering PUSH bytes until an unconditional
+/// instruction boundary is found, then scans forward only from that boundary to `target`.
+fn validate_local(code: []const u8, target: usize) LocalValidity {
+    if (target >= code.len or code[target] != op.JUMPDEST) return .invalid;
+    var boundary = target;
+    var steps: usize = 0;
+    while (true) {
+        const back = cover_backstep(code, boundary);
+        if (back == 0) break;
+        if (steps == 64) return .need_scan;
+        boundary -= back;
+        steps += 1;
+    }
+    var pc = boundary;
+    while (pc < target) {
+        const b = code[pc];
+        pc += if (b >= op.PUSH1 and b <= op.PUSH32) 2 + @as(usize, b - op.PUSH1) else 1;
+    }
+    return if (pc == target) .valid else .invalid;
+}
+
+pub const LazyJumpDests = struct {
+    bits: []u8 = &.{},
+    scanned_pc: usize = 0,
+    initialized: bool = false,
+    inline_jd_len: u8 = 0,
+    back_hits_len: u8 = 0,
+    inline_jd: [inline_jd_cap]u32 = undefined,
+    back_hits: [back_hits_cap]BackSlot = undefined,
+    inline_buf: [inline_bitmap_bytes]u8 = undefined,
+
+    pub fn note_back_jump(
+        jd: *LazyJumpDests,
+        pc: usize,
+        target: usize,
+        code_len: usize,
+        gas_spent: u64,
+    ) bool {
+        if (code_len >= 8192 and gas_spent < osr_large_gas) return false;
+        const min_hits: u8 = if (code_len < 8192) 2 else 16;
+        const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
+        for (jd.back_hits[0..jd.back_hits_len]) |*slot| {
+            if (slot.edge == edge) {
+                slot.hits +|= 1;
+                return slot.hits >= min_hits;
+            }
+        }
+        if (jd.back_hits_len < back_hits_cap) {
+            jd.back_hits[jd.back_hits_len] = .{ .edge = edge, .hits = 1 };
+            jd.back_hits_len += 1;
+        } else {
+            jd.back_hits[((target >> 2) ^ (pc >> 2)) & (back_hits_cap - 1)] = .{
+                .edge = edge,
+                .hits = 1,
+            };
+        }
+        return false;
+    }
+
+    fn init_bitmap(jd: *LazyJumpDests, code_len: usize, evm: *Evm) bool {
+        const need = (code_len + 7) / 8;
+        if (need <= inline_bitmap_bytes) {
+            jd.bits = jd.inline_buf[0..need];
+        } else {
+            const arena = &evm.arena;
+            if (arena.buffer.len - arena.used < need) return false;
+            jd.bits = arena.buffer[arena.used..][0..need];
+            arena.used += need;
+        }
+        @memset(jd.bits, 0);
+        for (jd.inline_jd[0..jd.inline_jd_len]) |prev| {
+            jd.bits[prev >> 3] |= @as(u8, 1) << @intCast(prev & 7);
+        }
+        jd.initialized = true;
+        jd.scanned_pc = 0;
+        return true;
+    }
+
+    pub fn is_valid_u64(jd: *LazyJumpDests, code: []const u8, dest: u64, evm: *Evm) ?bool {
+        if (dest >= code.len) return false;
+        const target: usize = @intCast(dest);
+        if (code[target] != op.JUMPDEST) return false;
+        if (jd.initialized) {
+            if (((jd.bits[target >> 3] >> @intCast(target & 7)) & 1) != 0) return true;
+            if (target < jd.scanned_pc) return false;
+            return switch (validate_local(code, target)) {
+                .invalid => false,
+                .valid => blk: {
+                    jd.bits[target >> 3] |= @as(u8, 1) << @intCast(target & 7);
+                    break :blk true;
+                },
+                .need_scan => jd.scan_to(code, target),
+            };
+        }
+        const t32: u32 = @intCast(target);
+        for (jd.inline_jd[0..jd.inline_jd_len]) |prev| {
+            if (prev == t32) return true;
+        }
+        switch (validate_local(code, target)) {
+            .invalid => return false,
+            .valid => {
+                if (jd.inline_jd_len < inline_jd_cap) {
+                    jd.inline_jd[jd.inline_jd_len] = t32;
+                    jd.inline_jd_len += 1;
+                    return true;
+                }
+                if (!jd.init_bitmap(code.len, evm)) return null;
+                jd.bits[target >> 3] |= @as(u8, 1) << @intCast(target & 7);
+                return true;
+            },
+            .need_scan => {
+                if (!jd.init_bitmap(code.len, evm)) return null;
+                return jd.scan_to(code, target);
+            },
+        }
+    }
+
+    pub fn is_valid(jd: *LazyJumpDests, code: []const u8, dest: u256, evm: *Evm) ?bool {
+        if (dest > std.math.maxInt(u64)) return false;
+        return jd.is_valid_u64(code, @intCast(dest), evm);
+    }
+
+    fn scan_to(jd: *LazyJumpDests, code: []const u8, target: usize) bool {
+        while (jd.scanned_pc + 16 <= code.len and jd.scanned_pc <= target) {
+            const pc = jd.scanned_pc;
+            const chunk: @Vector(16, u8) = code[pc..][0..16].*;
+            const is_jd = chunk == @as(@Vector(16, u8), @splat(op.JUMPDEST));
+            const ge_p1 = chunk >= @as(@Vector(16, u8), @splat(op.PUSH1));
+            const le_p32 = chunk <= @as(@Vector(16, u8), @splat(op.PUSH32));
+            const mask: u16 = @bitCast(is_jd | (ge_p1 & le_p32));
+            if (mask == 0) {
+                jd.scanned_pc = pc + 16;
+                continue;
+            }
+            const hit = pc + @ctz(mask);
+            if (hit > target) {
+                jd.scanned_pc = hit;
+                break;
+            }
+            const b = code[hit];
+            if (b == op.JUMPDEST) {
+                jd.bits[hit >> 3] |= @as(u8, 1) << @intCast(hit & 7);
+                jd.scanned_pc = hit + 1;
+            } else {
+                jd.scanned_pc = hit + 2 + @as(usize, b - op.PUSH1);
+            }
+        }
+        while (jd.scanned_pc <= target) {
+            const pc = jd.scanned_pc;
+            const b = code[pc];
+            if (b == op.JUMPDEST) {
+                jd.bits[pc >> 3] |= @as(u8, 1) << @intCast(pc & 7);
+                jd.scanned_pc = pc + 1;
+            } else if (b >= op.PUSH1 and b <= op.PUSH32) {
+                jd.scanned_pc = pc + 2 + @as(usize, b - op.PUSH1);
+            } else {
+                jd.scanned_pc = pc + 1;
+            }
+        }
+        return ((jd.bits[target >> 3] >> @intCast(target & 7)) & 1) == 1;
+    }
+};
+
+pub const RunResult = union(enum) {
+    exit: Exit,
+    osr_promote: u32,
+};
+
+const ColdHandler = *const fn (
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit;
+
+const SyncBridgeFn = *const fn (byte: u8, frame: *Frame, evm: *Evm) ?Exit;
+const InlineStaticFn = *const fn (
+    evm: *Evm,
+    frame: *Frame,
+    sp: [*]u256,
+    gas_in: u64,
+    gas_req: u256,
+) ?evm_module.InlineStaticOutcome;
+const InlineDelegateFn = *const fn (
+    evm: *Evm,
+    frame: *Frame,
+    sp: [*]u256,
+    gas_in: u64,
+) ?evm_module.InlineStaticOutcome;
+
+const ColdCtx = struct {
+    stack_base: [*]u256,
+    stack_limit_ptr: [*]u256,
+    code_ptr: [*]const u8,
+    code_end: [*]const u8,
+    table: *const [256]ColdHandler,
+    frame: *Frame,
+    evm: *Evm,
+    jd: *LazyJumpDests,
+    sync_fn: SyncBridgeFn,
+    staticcall_fn: ?InlineStaticFn,
+    delegatecall_fn: ?InlineDelegateFn,
+    costs: *const [256]u32,
+    initial_gas: u64,
+    osr_target: u32 = 0,
+    osr_promoted: bool = false,
+    allow_osr: bool,
+};
+
+inline fn outlined_cold(comptime h: ColdHandler) ColdHandler {
+    if (comptime !abi.has_preserve_none) return h;
+    return switch (@import("builtin").cpu.arch) {
+        .x86_64 => asm (""
+            : [_] "={rax}" (-> ColdHandler),
+            : [_] "{rax}" (h),
+        ),
+        .aarch64, .aarch64_be => asm (""
+            : [_] "={x16}" (-> ColdHandler),
+            : [_] "{x16}" (h),
+        ),
+        else => h,
+    };
+}
+
+inline fn flush_state(ctx: *ColdCtx, pc: [*]const u8, sp: [*]u256, gas: u64, tos: u256) void {
+    abi.spill(&sp[0], tos);
+    ctx.frame.fast_sp = sp;
+    ctx.frame.gas = gas;
+    const off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+    ctx.frame.pc = @intCast(@min(off, ctx.frame.raw_code.len));
+}
+
+inline fn dispatch_limbs(
+    ctx: *ColdCtx,
+    next_pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    if (@intFromPtr(next_pc) >= @intFromPtr(ctx.code_end)) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_stop), .{
+            ctx, next_pc, sp, gas, t0, t1, t2, t3,
+        });
+    }
+    const byte = next_pc[0];
+    return @call(abi.tail_mod, ctx.table[byte], .{
+        ctx, next_pc + 1, sp, gas, t0, t1, t2, t3,
+    });
+}
+
+inline fn dispatch_word(
+    ctx: *ColdCtx,
+    next_pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    word: u256,
+) Exit {
+    const l = abi.to_limbs(word);
+    return dispatch_limbs(ctx, next_pc, sp, gas, l[0], l[1], l[2], l[3]);
+}
+
+fn exit_handler(comptime ex: Exit, comptime zero_gas: bool) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            @branchHint(.cold);
+            flush_state(ctx, pc, sp, if (zero_gas) 0 else gas, abi.from_limbs(t0, t1, t2, t3));
+            return ex;
+        }
+    }.run;
+}
+
+const h_exit_stop = exit_handler(.stop, false);
+const h_exit_oog = exit_handler(.out_of_gas, true);
+const h_exit_underflow = exit_handler(.stack_underflow, false);
+const h_exit_overflow = exit_handler(.stack_overflow, false);
+const h_exit_invalid_op = exit_handler(.invalid_opcode, false);
+const h_exit_invalid_fe = exit_handler(.invalid_fe_opcode, false);
+const h_exit_invalid_jump = exit_handler(.invalid_jump, false);
+
+inline fn need_inputs(ctx: *ColdCtx, sp: [*]u256, comptime n: u32) bool {
+    return @intFromPtr(ctx.stack_base) - @intFromPtr(sp) < n * 32;
+}
+
+inline fn is_stack_full(ctx: *ColdCtx, sp: [*]u256) bool {
+    return @intFromPtr(sp) <= @intFromPtr(ctx.stack_limit_ptr);
+}
+
+inline fn fail_underflow(ctx: *ColdCtx, pc: [*]const u8, sp: [*]u256, gas: u64) Exit {
+    @branchHint(.unlikely);
+    return @call(abi.tail_mod, outlined_cold(h_exit_underflow), .{
+        ctx, pc - 1, sp, gas, 0, 0, 0, 0,
+    });
+}
+
+inline fn fail_overflow(ctx: *ColdCtx, pc: [*]const u8, sp: [*]u256, gas: u64) Exit {
+    @branchHint(.unlikely);
+    return @call(abi.tail_mod, outlined_cold(h_exit_overflow), .{
+        ctx, pc - 1, sp, gas, 0, 0, 0, 0,
+    });
+}
+
+inline fn fail_oog(ctx: *ColdCtx, pc: [*]const u8, sp: [*]u256) Exit {
+    @branchHint(.unlikely);
+    return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
+        ctx, pc - 1, sp, 0, 0, 0, 0, 0,
+    });
+}
+
+// ------------------------------------------------------------------ stack / push / dup / swap
+
+fn h_stop(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    flush_state(ctx, pc, sp, gas, abi.from_limbs(t0, t1, t2, t3));
+    return .stop;
+}
+
+fn h_jumpdest(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const sub = @subWithOverflow(gas, 1);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    return dispatch_limbs(ctx, pc, sp, sub[0], t0, t1, t2, t3);
+}
+
+fn h_pop(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 2);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const next_sp = sp + 1;
+    return dispatch_word(ctx, pc, next_sp, sub[0], next_sp[0]);
+}
+
+fn h_push0(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 2);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+    return dispatch_limbs(ctx, pc, sp - 1, sub[0], 0, 0, 0, 0);
+}
+
+inline fn run_push_jump(
+    comptime imm_len: u8,
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    const dest: u64 = if (comptime imm_len == 1) pc[0] else std.mem.readInt(u16, pc[0..2], .big);
+    const after_j = pc + imm_len + 1;
+    if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+    if (pc[imm_len] == op.JUMP) {
+        const sub = @subWithOverflow(gas, 11);
+        if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+        return take_jump_fused(ctx, after_j, sp, sub[0], dest, t0, t1, t2, t3);
+    }
+    if (gas < 3) return fail_oog(ctx, pc, sp);
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, after_j, sp, gas - 3);
+    const sub = @subWithOverflow(gas, 13);
+    if (sub[1] != 0) return fail_oog(ctx, after_j, sp);
+    const next_sp = sp + 1;
+    if ((t0 | t1 | t2 | t3) == 0) return dispatch_word(ctx, after_j, next_sp, sub[0], next_sp[0]);
+    return take_jump(ctx, after_j, next_sp, sub[0], dest, 0);
+}
+
+fn push_handler(comptime imm_len: u8) ColdHandler {
+    comptime assert(imm_len >= 1 and imm_len <= 32);
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
+            if (comptime imm_len == 1 or imm_len == 2) {
+                if (avail > imm_len and (pc[imm_len] == op.JUMP or pc[imm_len] == op.JUMPI)) {
+                    return run_push_jump(imm_len, ctx, pc, sp, gas, t0, t1, t2, t3);
+                }
+            }
+            if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, 3);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            const next_sp = sp - 1;
+            if (avail >= imm_len) {
+                const next_pc = pc + imm_len;
+                if (comptime imm_len == 1) {
+                    return dispatch_limbs(ctx, next_pc, next_sp, sub[0], pc[0], 0, 0, 0);
+                } else if (comptime imm_len == 2) {
+                    const v = std.mem.readInt(u16, pc[0..2], .big);
+                    return dispatch_limbs(ctx, next_pc, next_sp, sub[0], v, 0, 0, 0);
+                } else if (comptime imm_len == 4) {
+                    const v = std.mem.readInt(u32, pc[0..4], .big);
+                    return dispatch_limbs(ctx, next_pc, next_sp, sub[0], v, 0, 0, 0);
+                } else if (comptime imm_len <= 8) {
+                    const v = if (avail >= 8)
+                        std.mem.readInt(u64, pc[0..8], .big) >> @intCast((8 - imm_len) * 8)
+                    else
+                        read_exact_u64(pc, imm_len);
+                    return dispatch_limbs(ctx, next_pc, next_sp, sub[0], v, 0, 0, 0);
+                } else if (comptime imm_len == 20) {
+                    const hi: u256 = std.mem.readInt(u128, pc[0..16], .big);
+                    const lo: u256 = std.mem.readInt(u32, pc[16..20], .big);
+                    return dispatch_word(ctx, next_pc, next_sp, sub[0], (hi << 32) | lo);
+                } else if (comptime imm_len == 32) {
+                    const v = std.mem.readInt(u256, pc[0..32], .big);
+                    return dispatch_word(ctx, next_pc, next_sp, sub[0], v);
+                } else {
+                    const v = if (avail >= 32)
+                        std.mem.readInt(u256, pc[0..32], .big) >> @intCast((32 - imm_len) * 8)
+                    else
+                        read_exact_u256(pc, imm_len);
+                    return dispatch_word(ctx, next_pc, next_sp, sub[0], v);
+                }
+            } else {
+                @branchHint(.unlikely);
+                const off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                const v = schedule_mod.read_push_imm(ctx.frame.raw_code, off, imm_len);
+                return dispatch_word(ctx, ctx.code_end, next_sp, sub[0], v);
+            }
+        }
+    }.run;
+}
+
+inline fn read_exact_u64(pc: [*]const u8, comptime len: u8) u64 {
+    var v: u64 = 0;
+    inline for (0..len) |i| v = (v << 8) | pc[i];
+    return v;
+}
+
+inline fn read_exact_u256(pc: [*]const u8, comptime len: u8) u256 {
+    var buf: [32]u8 = @splat(0);
+    @memcpy(buf[32 - len ..][0..len], pc[0..len]);
+    return std.mem.readInt(u256, &buf, .big);
+}
+
+fn dup_handler(comptime n: u32) ColdHandler {
+    comptime assert(n >= 1 and n <= 16);
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, n)) return fail_underflow(ctx, pc, sp, gas);
+            if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, 3);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            if (comptime n == 1) {
+                return dispatch_limbs(ctx, pc, sp - 1, sub[0], t0, t1, t2, t3);
+            }
+            return dispatch_word(ctx, pc, sp - 1, sub[0], sp[n - 1]);
+        }
+    }.run;
+}
+
+fn swap_handler(comptime n: u32) ColdHandler {
+    comptime assert(n >= 1 and n <= 16);
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, n + 1)) return fail_underflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, 3);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            const other = sp[n];
+            abi.spill(&sp[n], abi.from_limbs(t0, t1, t2, t3));
+            return dispatch_word(ctx, pc, sp, sub[0], other);
+        }
+    }.run;
+}
+
+// ------------------------------------------------------------------ arithmetic / bitwise
+
+fn binop_handler(comptime cost: u64, comptime func: fn (u256, u256) u256) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, cost);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            const res = func(abi.from_limbs(t0, t1, t2, t3), sp[1]);
+            return dispatch_word(ctx, pc, sp + 1, sub[0], res);
+        }
+    }.run;
+}
+
+fn ternop_handler(comptime cost: u64, comptime func: fn (u256, u256, u256) u256) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, 3)) return fail_underflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, cost);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            const res = func(abi.from_limbs(t0, t1, t2, t3), sp[1], sp[2]);
+            return dispatch_word(ctx, pc, sp + 2, sub[0], res);
+        }
+    }.run;
+}
+
+fn h_iszero(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const z: u64 = @intFromBool((t0 | t1 | t2 | t3) == 0);
+    return dispatch_limbs(ctx, pc, sp, sub[0], z, 0, 0, 0);
+}
+
+fn h_not(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    return dispatch_limbs(ctx, pc, sp, sub[0], ~t0, ~t1, ~t2, ~t3);
+}
+
+fn h_clz(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 5);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const r: u64 = @clz(abi.from_limbs(t0, t1, t2, t3));
+    return dispatch_limbs(ctx, pc, sp, sub[0], r, 0, 0, 0);
+}
+
+fn h_eq(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const eq: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) == sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], eq, 0, 0, 0);
+}
+
+fn h_lt(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const r: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) < sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], r, 0, 0, 0);
+}
+
+fn h_gt(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const r: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) > sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], r, 0, 0, 0);
+}
+
+fn h_and(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const b = abi.to_limbs(sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], t0 & b[0], t1 & b[1], t2 & b[2], t3 & b[3]);
+}
+
+fn h_or(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const b = abi.to_limbs(sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], t0 | b[0], t1 | b[1], t2 | b[2], t3 | b[3]);
+}
+
+fn h_xor(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const b = abi.to_limbs(sp[1]);
+    return dispatch_limbs(ctx, pc, sp + 1, sub[0], t0 ^ b[0], t1 ^ b[1], t2 ^ b[2], t3 ^ b[3]);
+}
+
+// ------------------------------------------------------------------ jumps
+
+inline fn take_jump(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    next_sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    hi_or: u64,
+) Exit {
+    if (hi_or != 0) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
+            ctx, pc - 1, next_sp, gas, 0, 0, 0, 0,
+        });
+    }
+    const valid = ctx.jd.is_valid_u64(ctx.frame.raw_code, t0, ctx.evm) orelse {
+        @branchHint(.unlikely);
+        flush_state(ctx, pc - 1, next_sp, gas, next_sp[0]);
+        return ctx.evm.fail(error.CodeArenaFull);
+    };
+    if (!valid) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
+            ctx, pc - 1, next_sp, gas, 0, 0, 0, 0,
+        });
+    }
+    const target: u32 = @intCast(t0);
+    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+    if (ctx.allow_osr and target < cur_pc) {
+        const spent = ctx.initial_gas -| gas;
+        if (ctx.jd.note_back_jump(cur_pc, target, ctx.frame.raw_code.len, spent)) {
+            @branchHint(.unlikely);
+            ctx.osr_target = target;
+            ctx.osr_promoted = true;
+            flush_state(ctx, ctx.code_ptr + target, next_sp, gas, next_sp[0]);
+            return .stop;
+        }
+    }
+    const jd_sub = @subWithOverflow(gas, 1);
+    if (jd_sub[1] != 0) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
+            ctx, ctx.code_ptr + target, next_sp, 0, 0, 0, 0, 0,
+        });
+    }
+    return dispatch_word(ctx, ctx.code_ptr + target + 1, next_sp, jd_sub[0], next_sp[0]);
+}
+
+inline fn take_jump_fused(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    dest: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    const valid = ctx.jd.is_valid_u64(ctx.frame.raw_code, dest, ctx.evm) orelse {
+        @branchHint(.unlikely);
+        flush_state(ctx, pc - 1, sp, gas, abi.from_limbs(t0, t1, t2, t3));
+        return ctx.evm.fail(error.CodeArenaFull);
+    };
+    if (!valid) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
+            ctx, pc - 1, sp, gas, t0, t1, t2, t3,
+        });
+    }
+    const target: u32 = @intCast(dest);
+    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+    if (ctx.allow_osr and target < cur_pc) {
+        const spent = ctx.initial_gas -| gas;
+        if (ctx.jd.note_back_jump(cur_pc, target, ctx.frame.raw_code.len, spent)) {
+            @branchHint(.unlikely);
+            ctx.osr_target = target;
+            ctx.osr_promoted = true;
+            flush_state(ctx, ctx.code_ptr + target, sp, gas, abi.from_limbs(t0, t1, t2, t3));
+            return .stop;
+        }
+    }
+    const jd_sub = @subWithOverflow(gas, 1);
+    if (jd_sub[1] != 0) {
+        @branchHint(.unlikely);
+        return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
+            ctx, ctx.code_ptr + target, sp, 0, t0, t1, t2, t3,
+        });
+    }
+    return dispatch_limbs(ctx, ctx.code_ptr + target + 1, sp, jd_sub[0], t0, t1, t2, t3);
+}
+
+fn h_jump(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 8);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    return take_jump(ctx, pc, sp + 1, sub[0], t0, t1 | t2 | t3);
+}
+
+fn h_jumpi(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 10);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const cond = sp[1];
+    const next_sp = sp + 2;
+    if (cond == 0) return dispatch_word(ctx, pc, next_sp, sub[0], next_sp[0]);
+    return take_jump(ctx, pc, next_sp, sub[0], t0, t1 | t2 | t3);
+}
+
+// ------------------------------------------------------------------ memory / calldata / return
+
+inline fn expand_mem(mem: *memory_mod.Memory, gas_left: *u64, end: u64) bool {
+    const cost = mem.expansion_cost(0, end) orelse return false;
+    if (gas_left.* < cost) return false;
+    gas_left.* -= cost;
+    mem.grow(end);
+    return true;
+}
+
+fn h_mload(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const mem = &ctx.frame.memory;
+    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32)) {
+        const end = t0 + 32;
+        if (end <= mem.len or expand_mem(mem, &g, end)) {
+            return dispatch_word(ctx, pc, sp, g, primitives.word_from_be(mem.word(t0)));
+        }
+    }
+    return fail_oog(ctx, pc, sp);
+}
+
+fn h_mstore(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const val = sp[1];
+    const next_sp = sp + 2;
+    const mem = &ctx.frame.memory;
+    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32)) {
+        const end = t0 + 32;
+        if (end <= mem.len or expand_mem(mem, &g, end)) {
+            primitives.word_to_be(mem.word(t0), val);
+            return dispatch_word(ctx, pc, next_sp, g, next_sp[0]);
+        }
+    }
+    return fail_oog(ctx, pc, next_sp);
+}
+
+fn h_mstore8(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const val = sp[1];
+    const next_sp = sp + 2;
+    const mem = &ctx.frame.memory;
+    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32)) {
+        const end = t0 + 1;
+        if (end <= mem.len or expand_mem(mem, &g, end)) {
+            mem.bytes.ptr[@intCast(t0)] = @truncate(val);
+            return dispatch_word(ctx, pc, next_sp, g, next_sp[0]);
+        }
+    }
+    return fail_oog(ctx, pc, next_sp);
+}
+
+fn h_mcopy(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 3)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const src_w = sp[1];
+    const size_w = sp[2];
+    const next_sp = sp + 3;
+    if (size_w != 0) {
+        if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or src_w > std.math.maxInt(u32) or
+            size_w > std.math.maxInt(u32)) return fail_oog(ctx, pc, sp);
+        const dst: u64 = t0;
+        const src: u64 = @intCast(src_w);
+        const count: u64 = @intCast(size_w);
+        const end = @max(dst, src) + count;
+        if (end > ctx.frame.memory.len and !expand_mem(&ctx.frame.memory, &g, end)) {
+            return fail_oog(ctx, pc, sp);
+        }
+        const copy_gas = gas_mod.copy_cost(count);
+        if (g < copy_gas) return fail_oog(ctx, pc, sp);
+        g -= copy_gas;
+        const bytes = ctx.frame.memory.bytes;
+        const n: usize = @intCast(count);
+        const dst_slice = bytes[@intCast(dst)..][0..n];
+        const src_slice = bytes[@intCast(src)..][0..n];
+        if (dst + count <= src or src + count <= dst) {
+            @memcpy(dst_slice, src_slice);
+        } else if (n <= 64) {
+            var tmp: [64]u8 = undefined;
+            @memcpy(tmp[0..n], src_slice);
+            @memcpy(dst_slice, tmp[0..n]);
+        } else if (dst <= src) {
+            std.mem.copyForwards(u8, dst_slice, src_slice);
+        } else {
+            std.mem.copyBackwards(u8, dst_slice, src_slice);
+        }
+    }
+    return dispatch_word(ctx, pc, next_sp, g, next_sp[0]);
+}
+
+fn h_calldatacopy(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 3)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const src_off = sp[1];
+    const size_w = sp[2];
+    const next_sp = sp + 3;
+    if (size_w != 0) {
+        if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
+            return fail_oog(ctx, pc, sp);
+        }
+        const m_off: u64 = t0;
+        const size: u64 = @intCast(size_w);
+        const end = m_off + size;
+        if (end > ctx.frame.memory.len and !expand_mem(&ctx.frame.memory, &g, end)) {
+            return fail_oog(ctx, pc, sp);
+        }
+        const copy_gas = gas_mod.copy_cost(size);
+        if (g < copy_gas) return fail_oog(ctx, pc, sp);
+        g -= copy_gas;
+        memory_mod.copy_padded(ctx.frame.memory.slice(m_off, size), ctx.frame.input, src_off);
+    }
+    return dispatch_word(ctx, pc, next_sp, g, next_sp[0]);
+}
+
+fn h_returndatacopy(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 3)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const src_off = sp[1];
+    const size_w = sp[2];
+    const next_sp = sp + 3;
+    const data = ctx.evm.return_data();
+    if (@as(u257, src_off) + size_w > data.len) {
+        flush_state(ctx, pc - 1, next_sp, g, next_sp[0]);
+        return .return_data_out_of_bounds;
+    }
+    if (size_w != 0) {
+        if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
+            return fail_oog(ctx, pc, sp);
+        }
+        const m_off: u64 = t0;
+        const size: u64 = @intCast(size_w);
+        const end = m_off + size;
+        if (end > ctx.frame.memory.len and !expand_mem(&ctx.frame.memory, &g, end)) {
+            return fail_oog(ctx, pc, sp);
+        }
+        const copy_gas = gas_mod.copy_cost(size);
+        if (g < copy_gas) return fail_oog(ctx, pc, sp);
+        g -= copy_gas;
+        const start: usize = @intCast(src_off);
+        @memcpy(ctx.frame.memory.slice(m_off, size), data[start..][0..@intCast(size)]);
+    }
+    return dispatch_word(ctx, pc, next_sp, g, next_sp[0]);
+}
+
+fn h_calldataload(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const input = ctx.frame.input;
+    const in_bounds = (t1 | t2 | t3) == 0 and t0 < input.len and
+        input.len - @as(usize, @intCast(t0)) >= 32;
+    const word = if (in_bounds)
+        primitives.word_from_be(input[@intCast(t0)..][0..32])
+    else blk: {
+        var w: [32]u8 = undefined;
+        memory_mod.copy_padded(&w, input, abi.from_limbs(t0, t1, t2, t3));
+        break :blk primitives.word_from_be(&w);
+    };
+    return dispatch_word(ctx, pc, sp, sub[0], word);
+}
+
+fn return_handler(comptime exit_kind: Exit) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+            var g = gas;
+            const size = sp[1];
+            const next_sp = sp + 2;
+            if (size == 0) {
+                ctx.frame.output_offset = 0;
+                ctx.frame.output_size = 0;
+                flush_state(ctx, pc, next_sp, g, next_sp[0]);
+                return exit_kind;
+            }
+            if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or size > std.math.maxInt(u32)) {
+                return fail_oog(ctx, pc, next_sp);
+            }
+            const o: u64 = t0;
+            const sz: u64 = @intCast(size);
+            if (o + sz > ctx.frame.memory.len and !expand_mem(&ctx.frame.memory, &g, o + sz)) {
+                return fail_oog(ctx, pc, next_sp);
+            }
+            ctx.frame.output_offset = o;
+            ctx.frame.output_size = sz;
+            flush_state(ctx, pc, next_sp, g, next_sp[0]);
+            return exit_kind;
+        }
+    }.run;
+}
+
+fn h_keccak256(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 30);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    var g = sub[0];
+    const size = sp[1];
+    const next_sp = sp + 1;
+    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32) and size <= std.math.maxInt(u32)) {
+        const sz: u64 = @intCast(size);
+        const words = (sz + 31) >> 5;
+        const word_cost = words * 6;
+        if (g >= word_cost) {
+            g -= word_cost;
+            const mem = &ctx.frame.memory;
+            if (sz == 0 or t0 + sz <= mem.len or expand_mem(mem, &g, t0 + sz)) {
+                const slice = if (sz == 0) &[_]u8{} else mem.bytes[@intCast(t0)..][0..@intCast(sz)];
+                const word: u256 = if (comptime crypto.keccak.arm64.supported) blk: {
+                    if (ctx.evm.keccak_memo.entries.len == 0) {
+                        var out: u256 = undefined;
+                        if (sz == 32) {
+                            _ = crypto.keccak.arm64.hash_word_32(slice[0..32], &out);
+                            break :blk out;
+                        } else if (sz == 64) {
+                            _ = crypto.keccak.arm64.hash_word_64(slice[0..64], &out);
+                            break :blk out;
+                        }
+                    }
+                    break :blk primitives.b256_to_u256(ctx.evm.keccak_memo.hash(slice));
+                } else primitives.b256_to_u256(ctx.evm.keccak_memo.hash(slice));
+                return dispatch_word(ctx, pc, next_sp, g, word);
+            }
+        }
+    }
+    return fail_oog(ctx, pc, next_sp);
+}
+
+// ------------------------------------------------------------------ env / storage / fallback
+
+fn push_u64_env(
+    comptime cost: u64,
+    comptime getter: fn (*ColdCtx, [*]const u8, u64) u64,
+) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, cost);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            const v = getter(ctx, pc, sub[0]);
+            return dispatch_limbs(ctx, pc, sp - 1, sub[0], v, 0, 0, 0);
+        }
+    }.run;
+}
+
+fn push_u256_env(comptime cost: u64, comptime getter: fn (*ColdCtx) u256) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, cost);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            return dispatch_word(ctx, pc, sp - 1, sub[0], getter(ctx));
+        }
+    }.run;
+}
+
+fn get_pc(ctx: *ColdCtx, pc: [*]const u8, _: u64) u64 {
+    return @intFromPtr(pc) - @intFromPtr(ctx.code_ptr) - 1;
+}
+fn get_msize(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.frame.memory.len;
+}
+fn get_gas(_: *ColdCtx, _: [*]const u8, g: u64) u64 {
+    return g;
+}
+fn get_calldatasize(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.frame.input.len;
+}
+fn get_codesize(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.frame.raw_code.len;
+}
+fn get_returndatasize(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.evm.return_len;
+}
+fn get_timestamp(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.evm.block.timestamp;
+}
+fn get_number(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.evm.block.number;
+}
+fn get_gaslimit(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.evm.block.gas_limit;
+}
+fn get_chainid(ctx: *ColdCtx, _: [*]const u8, _: u64) u64 {
+    return ctx.evm.config.chain_id;
+}
+fn get_address(ctx: *ColdCtx) u256 {
+    return primitives.address_to_u256(ctx.frame.address);
+}
+fn get_origin(ctx: *ColdCtx) u256 {
+    return primitives.address_to_u256(ctx.evm.tx.origin);
+}
+fn get_caller(ctx: *ColdCtx) u256 {
+    return primitives.address_to_u256(ctx.frame.caller);
+}
+fn get_callvalue(ctx: *ColdCtx) u256 {
+    return ctx.frame.value;
+}
+fn get_gasprice(ctx: *ColdCtx) u256 {
+    return ctx.evm.tx.gas_price;
+}
+fn get_coinbase(ctx: *ColdCtx) u256 {
+    return primitives.address_to_u256(ctx.evm.block.coinbase);
+}
+fn get_prevrandao(ctx: *ColdCtx) u256 {
+    return primitives.b256_to_u256(ctx.evm.block.prevrandao);
+}
+fn get_difficulty(ctx: *ColdCtx) u256 {
+    return ctx.evm.block.difficulty;
+}
+fn get_basefee(ctx: *ColdCtx) u256 {
+    return ctx.evm.block.base_fee;
+}
+fn get_blobbasefee(ctx: *ColdCtx) u256 {
+    return ctx.evm.block.blob_base_fee;
+}
+
+fn h_blobhash(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const hashes = ctx.evm.tx.blob_hashes;
+    const v: u256 = if ((t1 | t2 | t3) == 0 and t0 < hashes.len)
+        primitives.b256_to_u256(hashes[@intCast(t0)])
+    else
+        0;
+    return dispatch_word(ctx, pc, sp, sub[0], v);
+}
+
+fn h_sload_berlin(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const key = abi.from_limbs(t0, t1, t2, t3);
+    if (ctx.evm.state.warm_slot_value(ctx.frame.account, key)) |val| {
+        return dispatch_word(ctx, pc, sp, sub[0], val);
+    }
+    return run_sync(op.SLOAD, ctx, pc, sp, sub[0], key);
+}
+
+fn h_sstore_berlin(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+    const key = abi.from_limbs(t0, t1, t2, t3);
+    if (!ctx.frame.is_static and gas > gas_mod.call_stipend) {
+        const done = ctx.evm.state.warm_sstore_dirty(ctx.frame.account, key, sp[1]) catch
+            return .fatal;
+        if (done) {
+            const next_sp = sp + 2;
+            return dispatch_word(
+                ctx,
+                pc,
+                next_sp,
+                gas - gas_mod.warm_storage_read,
+                next_sp[0],
+            );
+        }
+    }
+    return run_sync(op.SSTORE, ctx, pc, sp, gas, key);
+}
+
+fn h_staticcall_berlin(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 6)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    const gas_req = abi.from_limbs(t0, t1, t2, t3);
+    if (ctx.staticcall_fn) |sc_fn| {
+        if (sc_fn(ctx.evm, ctx.frame, sp, sub[0], gas_req)) |res| {
+            if (res.exit) |ex| {
+                flush_state(ctx, pc - 1, sp, res.gas_out, gas_req);
+                return ex;
+            }
+            return dispatch_limbs(ctx, pc, sp + 5, res.gas_out, res.success, 0, 0, 0);
+        }
+    }
+    return run_sync(op.STATICCALL, ctx, pc, sp, sub[0], gas_req);
+}
+
+fn h_delegatecall_berlin(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (need_inputs(ctx, sp, 6)) return fail_underflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    if (ctx.delegatecall_fn) |dc_fn| {
+        if (dc_fn(ctx.evm, ctx.frame, sp, sub[0])) |res| {
+            if (res.exit) |ex| {
+                flush_state(ctx, pc - 1, sp, res.gas_out, abi.from_limbs(t0, t1, t2, t3));
+                return ex;
+            }
+            return dispatch_limbs(ctx, pc, sp + 5, res.gas_out, res.success, 0, 0, 0);
+        }
+    }
+    return run_sync(op.DELEGATECALL, ctx, pc, sp, sub[0], abi.from_limbs(t0, t1, t2, t3));
+}
+
+inline fn run_sync(
+    byte: u8,
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    tos: u256,
+) Exit {
+    flush_state(ctx, pc, sp, gas, tos);
+    if (ctx.sync_fn(byte, ctx.frame, ctx.evm)) |halt| return halt;
+    const next_sp = ctx.frame.fast_sp;
+    return dispatch_word(ctx, pc, next_sp, ctx.frame.gas, next_sp[0]);
+}
+
+fn h_sync_op(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const byte = (pc - 1)[0];
+    const info = op.table[byte];
+    const len = (@intFromPtr(ctx.stack_base) - @intFromPtr(sp)) >> 5;
+    if (len < info.inputs) return fail_underflow(ctx, pc, sp, gas);
+    if (len - info.inputs + info.outputs > stack_module.limit) {
+        return fail_overflow(ctx, pc, sp, gas);
+    }
+    const cost = ctx.costs[byte];
+    const sub = @subWithOverflow(gas, cost);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    return run_sync(byte, ctx, pc, sp, sub[0], abi.from_limbs(t0, t1, t2, t3));
+}
+
+fn sync_bridge_for(comptime fork: Fork) SyncBridgeFn {
+    return &struct {
+        fn call(byte: u8, frame: *Frame, evm: *Evm) ?Exit {
+            return interpreter.execute_downward_runtime(fork, byte, frame, evm);
+        }
+    }.call;
+}
+
+fn staticcall_bridge_for(comptime fork: Fork) ?InlineStaticFn {
+    if (comptime !fork.at_least(.berlin)) return null;
+    return &struct {
+        fn call(
+            evm: *Evm,
+            frame: *Frame,
+            sp: [*]u256,
+            gas_in: u64,
+            gas_req: u256,
+        ) ?evm_module.InlineStaticOutcome {
+            return evm.try_inline_staticcall(fork, frame, sp, gas_in, gas_req);
+        }
+    }.call;
+}
+
+fn inline_empty_delegatecall_bridge(
+    evm: *Evm,
+    frame: *Frame,
+    sp: [*]u256,
+    gas_in: u64,
+) ?evm_module.InlineStaticOutcome {
+    return evm.try_inline_empty_delegatecall(frame, sp, gas_in);
+}
+
+fn delegatecall_bridge_for(comptime fork: Fork) ?InlineDelegateFn {
+    if (comptime !fork.at_least(.berlin)) return null;
+    return &inline_empty_delegatecall_bridge;
+}
+
+// ------------------------------------------------------------------ comptime dispatch tables
+
+fn build_cold_table(comptime fork: Fork) [256]ColdHandler {
+    var t: [256]ColdHandler = @splat(&h_sync_op);
+    fill_arith_bitwise(&t);
+    fill_stack_mem_env(fork, &t);
+    t[op.STOP] = &h_stop;
+    t[op.KECCAK256] = &h_keccak256;
+    if (fork.at_least(.berlin)) {
+        t[op.SLOAD] = &h_sload_berlin;
+        t[op.SSTORE] = &h_sstore_berlin;
+        t[op.STATICCALL] = &h_staticcall_berlin;
+        t[op.DELEGATECALL] = &h_delegatecall_berlin;
+    }
+    t[op.JUMP] = &h_jump;
+    t[op.JUMPI] = &h_jumpi;
+    t[op.JUMPDEST] = &h_jumpdest;
+    t[op.RETURN] = return_handler(.return_);
+    t[op.REVERT] = return_handler(.revert);
+    const defined = schedule_mod.all_fork_tables[@backingInt(fork)].defined;
+    inline for (0..256) |i| {
+        if (!defined[i]) t[i] = h_exit_invalid_op;
+    }
+    t[op.INVALID] = h_exit_invalid_fe;
+    return t;
+}
+
+fn fill_arith_bitwise(t: *[256]ColdHandler) void {
+    t[op.ADD] = binop_handler(3, interpreter.add);
+    t[op.MUL] = binop_handler(5, interpreter.mul);
+    t[op.SUB] = binop_handler(3, interpreter.sub);
+    t[op.DIV] = binop_handler(5, interpreter.div);
+    t[op.SDIV] = binop_handler(5, interpreter.sdiv);
+    t[op.MOD] = binop_handler(5, interpreter.mod);
+    t[op.SMOD] = binop_handler(5, interpreter.smod);
+    t[op.ADDMOD] = ternop_handler(8, interpreter.addmod);
+    t[op.MULMOD] = ternop_handler(8, interpreter.mulmod);
+    t[op.SIGNEXTEND] = binop_handler(5, interpreter.signextend);
+    t[op.LT] = &h_lt;
+    t[op.GT] = &h_gt;
+    t[op.SLT] = binop_handler(3, interpreter.slt);
+    t[op.SGT] = binop_handler(3, interpreter.sgt);
+    t[op.EQ] = &h_eq;
+    t[op.ISZERO] = &h_iszero;
+    t[op.AND] = &h_and;
+    t[op.OR] = &h_or;
+    t[op.XOR] = &h_xor;
+    t[op.NOT] = &h_not;
+    t[op.BYTE] = binop_handler(3, interpreter.byte);
+    t[op.SHL] = binop_handler(3, interpreter.shl);
+    t[op.SHR] = binop_handler(3, interpreter.shr);
+    t[op.SAR] = binop_handler(3, interpreter.sar);
+    t[op.CLZ] = &h_clz;
+}
+
+fn fill_stack_mem_env(comptime fork: Fork, t: *[256]ColdHandler) void {
+    t[op.POP] = &h_pop;
+    t[op.MLOAD] = &h_mload;
+    t[op.MSTORE] = &h_mstore;
+    t[op.MSTORE8] = &h_mstore8;
+    t[op.MCOPY] = &h_mcopy;
+    t[op.CALLDATACOPY] = &h_calldatacopy;
+    t[op.RETURNDATACOPY] = &h_returndatacopy;
+    t[op.CALLDATALOAD] = &h_calldataload;
+    t[op.CALLDATASIZE] = push_u64_env(2, get_calldatasize);
+    t[op.CODESIZE] = push_u64_env(2, get_codesize);
+    t[op.PC] = push_u64_env(2, get_pc);
+    t[op.MSIZE] = push_u64_env(2, get_msize);
+    t[op.GAS] = push_u64_env(2, get_gas);
+    t[op.ADDRESS] = push_u256_env(2, get_address);
+    t[op.ORIGIN] = push_u256_env(2, get_origin);
+    t[op.CALLER] = push_u256_env(2, get_caller);
+    t[op.CALLVALUE] = push_u256_env(2, get_callvalue);
+    t[op.GASPRICE] = push_u256_env(2, get_gasprice);
+    t[op.RETURNDATASIZE] = push_u64_env(2, get_returndatasize);
+    t[op.COINBASE] = push_u256_env(2, get_coinbase);
+    t[op.TIMESTAMP] = push_u64_env(2, get_timestamp);
+    t[op.NUMBER] = push_u64_env(2, get_number);
+    t[op.PREVRANDAO] = push_u256_env(
+        2,
+        if (fork.at_least(.merge)) get_prevrandao else get_difficulty,
+    );
+    t[op.GASLIMIT] = push_u64_env(2, get_gaslimit);
+    t[op.CHAINID] = push_u64_env(2, get_chainid);
+    t[op.BASEFEE] = push_u256_env(2, get_basefee);
+    t[op.BLOBBASEFEE] = push_u256_env(2, get_blobbasefee);
+    t[op.BLOBHASH] = &h_blobhash;
+    t[op.PUSH0] = &h_push0;
+    inline for (0..32) |i| t[op.PUSH1 + i] = push_handler(@intCast(i + 1));
+    inline for (1..17) |n| {
+        t[op.DUP1 + n - 1] = dup_handler(n);
+        t[op.SWAP1 + n - 1] = swap_handler(n);
+    }
+}
+
+fn cold_table_ptr(comptime fork: Fork) *const [256]ColdHandler {
+    return &struct {
+        const table: [256]ColdHandler = blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk build_cold_table(fork);
+        };
+    }.table;
+}
+
+/// Run `frame` on raw `frame.raw_code` via `preserve_none` TCO without schedule allocation.
+pub fn run(comptime fork: Fork, evm: *Evm, frame: *Frame, allow_osr: bool) RunResult {
+    const code = frame.raw_code;
+    if (frame.pc >= code.len) return .{ .exit = .stop };
+    const arena_mark = evm.arena.mark();
+    defer evm.arena.release(arena_mark);
+    var jd = LazyJumpDests{};
+    var ctx = ColdCtx{
+        .stack_base = frame.fast_base,
+        .stack_limit_ptr = frame.fast_base - stack_module.limit,
+        .code_ptr = code.ptr,
+        .code_end = code.ptr + code.len,
+        .table = cold_table_ptr(fork),
+        .frame = frame,
+        .evm = evm,
+        .jd = &jd,
+        .sync_fn = sync_bridge_for(fork),
+        .staticcall_fn = staticcall_bridge_for(fork),
+        .delegatecall_fn = delegatecall_bridge_for(fork),
+        .costs = &schedule_mod.all_fork_tables[@backingInt(fork)].costs,
+        .initial_gas = frame.gas,
+        .allow_osr = allow_osr,
+    };
+    const sp = frame.fast_sp;
+    const tos = abi.to_limbs(sp[0]);
+    const start_pc = code.ptr + frame.pc;
+    const exit = ctx.table[start_pc[0]](
+        &ctx,
+        start_pc + 1,
+        sp,
+        frame.gas,
+        tos[0],
+        tos[1],
+        tos[2],
+        tos[3],
+    );
+    if (ctx.osr_promoted) return .{ .osr_promote = ctx.osr_target };
+    return .{ .exit = exit };
+}

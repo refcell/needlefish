@@ -17,6 +17,10 @@ const state_module = @import("state.zig");
 const env = @import("env.zig");
 const gas = @import("gas.zig");
 const interpreter = @import("interpreter.zig");
+const tco_abi = @import("tco_abi.zig");
+const schedule_mod = @import("schedule.zig");
+const tco_cold = @import("tco_cold.zig");
+const jit = @import("jit/root.zig");
 const precompiles = @import("precompiles.zig");
 const coverage = @import("coverage.zig");
 const crypto = @import("../../common/crypto/root.zig");
@@ -109,6 +113,18 @@ pub const FrameKind = enum { call, create };
 
 pub const Frame = struct {
     analyzed: bytecode.Analyzed,
+    /// Original bytecode slice (always valid in both traced and fast tiers).
+    raw_code: []const u8 = &.{},
+    code_hash: ?B256 = null,
+    /// Downward-growing fast stack pointers (`fast_base` is the sentinel word at buf[1024]).
+    fast_base: [*]u256 = undefined,
+    fast_sp: [*]u256 = undefined,
+    /// Active Tier 1 compiled schedule and resume cursor when suspended on CALL/CREATE.
+    tco_schedule: ?*const schedule_mod.CompiledSchedule = null,
+    tco_cursor: ?[*]const tco_abi.Item = null,
+    /// Active Tier 2 native JIT program and resume byte offset when suspended on CALL/CREATE.
+    jit_program: ?*const jit.Program = null,
+    jit_resume_offset: u64 = 0,
     pc: u32 = 0,
     gas: u64,
     refund: i64 = 0,
@@ -206,6 +222,36 @@ pub const StaticWarmCache = struct {
     warm: state_module.StaticWarm,
 };
 
+/// 1-entry inline cache for hot leaf STATICCALL targets in Tier 2 JIT.
+pub const StaticCalleeCache = struct {
+    address: Address,
+    account: *Account,
+    code_hash: B256,
+    code: []const u8,
+    fork: Fork,
+    program: *const jit.Program,
+    tx_id: u32,
+    reset_epoch: u64,
+};
+
+/// 1-entry inline cache for hot leaf STATICCALL targets in Tier 0 / Tier 1.
+pub const StaticScheduleCache = struct {
+    address: Address,
+    account: *Account,
+    code_hash: B256,
+    code: []const u8,
+    fork: Fork,
+    schedule: ?*const schedule_mod.CompiledSchedule,
+    tx_id: u32,
+    reset_epoch: u64,
+};
+
+pub const InlineStaticOutcome = struct {
+    exit: ?Exit,
+    gas_out: u64,
+    success: u64,
+};
+
 pub const TraceKind = enum {
     call,
     callcode,
@@ -238,7 +284,9 @@ pub const Evm = struct {
     tx: env.TxContext = .{},
     frames: []Frame,
     frames_len: u32 = 0,
-    stacks: [][stack_module.limit]u256,
+    stacks: [][stack_module.limit + 1]u256,
+    schedules: schedule_mod.ScheduleCache,
+    jit_cache: jit.JitCache,
     shared_memory: memory_module.SharedMemory,
     arena: bytecode.Arena,
     code_cache: bytecode.AnalysisCache,
@@ -251,13 +299,17 @@ pub const Evm = struct {
     tracer: ?*const Tracer = null,
     /// The last fork/upgrade's precompile and native warm set (it depends on nothing else).
     static_warm_cache: ?StaticWarmCache = null,
+    /// 1-entry hot leaf STATICCALL target cache (validated against tx_id and code_hash).
+    last_static: ?StaticCalleeCache = null,
+    /// 1-entry hot leaf STATICCALL schedule cache for Tier 0 / Tier 1.
+    last_static_sched: ?StaticScheduleCache = null,
 
     pub fn init(allocator: std.mem.Allocator, config: env.Config, state: *State) !Evm {
         config.validate();
         const frame_count = @as(usize, config.depth_max) + 1;
         const frames = try allocator.alloc(Frame, frame_count);
         errdefer allocator.free(frames);
-        const stacks = try lazy.alloc(allocator, [stack_module.limit]u256, frame_count);
+        const stacks = try lazy.alloc(allocator, [stack_module.limit + 1]u256, frame_count);
         errdefer lazy.free(allocator, stacks);
         var shared_memory = try memory_module.SharedMemory.init(allocator, config.memory_bytes_max);
         errdefer shared_memory.deinit(allocator);
@@ -269,6 +321,20 @@ pub const Evm = struct {
             config.code_cache_entries,
         );
         errdefer code_cache.deinit(allocator);
+        var schedules = try schedule_mod.ScheduleCache.init(
+            allocator,
+            config.schedule_items_max,
+            config.schedule_buckets_max,
+            config.schedule_entries_max,
+            config.initcode_size_max,
+        );
+        errdefer schedules.deinit(allocator);
+        var jit_cache = try jit.JitCache.init(
+            allocator,
+            config.jit_cache_capacity,
+            config.jit_hot_threshold,
+        );
+        errdefer jit_cache.deinit();
         var keccak_memo = try KeccakMemo.init(allocator, config.keccak_memo_entries);
         errdefer keccak_memo.deinit(allocator);
         const return_buffer = try lazy.alloc(allocator, u8, config.memory_bytes_max);
@@ -283,6 +349,8 @@ pub const Evm = struct {
             .shared_memory = shared_memory,
             .arena = arena,
             .code_cache = code_cache,
+            .schedules = schedules,
+            .jit_cache = jit_cache,
             .keccak_memo = keccak_memo,
             .return_buffer = return_buffer,
             .precompile_scratch = precompile_scratch,
@@ -295,6 +363,8 @@ pub const Evm = struct {
         evm.shared_memory.deinit(allocator);
         evm.arena.deinit(allocator);
         evm.code_cache.deinit(allocator);
+        evm.schedules.deinit(allocator);
+        evm.jit_cache.deinit();
         evm.keccak_memo.deinit(allocator);
         lazy.free(allocator, evm.return_buffer);
         lazy.free(allocator, evm.precompile_scratch);
@@ -324,6 +394,7 @@ pub const Evm = struct {
         evm.fatal_error = null;
         // No frame is live, so the cache's analyses can be dropped once it has filled.
         if (evm.code_cache.full) evm.code_cache.reset();
+        if (evm.schedules.full) evm.schedules.reset();
         errdefer {
             evm.frames_len = 0;
             evm.arena.release(0);
@@ -369,7 +440,7 @@ pub const Evm = struct {
             const exit = if (stepping)
                 interpreter.run(fork, true, evm, frame)
             else
-                interpreter.run(fork, false, evm, frame);
+                evm.run_fast_frame(fork, frame);
             step = switch (exit) {
                 .fatal => return evm.fatal_error.?,
                 .call => try evm.traced_call(fork, evm.pending.call, frame, frame.address),
@@ -377,6 +448,333 @@ pub const Evm = struct {
                 else => .{ .done = try evm.finish_frame(fork, exit) },
             };
         }
+    }
+
+    /// Run one untraced frame through the adaptive Tier 0 -> Tier 1 -> Tier 2 JIT engine.
+    fn run_fast_frame(evm: *Evm, comptime fork: Fork, frame: *Frame) Exit {
+        if (frame.jit_resume_offset != 0) {
+            return jit.execute_frame(fork, evm, frame, frame.jit_program.?);
+        }
+        if (frame.tco_cursor) |resume_cursor| {
+            frame.tco_cursor = null;
+            return evm.run_tier1(fork, frame, frame.tco_schedule.?, resume_cursor);
+        }
+        if (frame.pc > 0) {
+            return evm.run_tier0(fork, frame, frame.code_hash != null);
+        }
+        const mode = evm.config.tier_mode;
+        if (mode == .cold_only or frame.code_hash == null) {
+            return evm.run_tier0(fork, frame, false);
+        }
+        const hash = frame.code_hash.?;
+        const jit_allowed = (mode == .adaptive or mode == .jit_eager) and
+            frame.gas <= std.math.maxInt(i64) and evm.tracer == null;
+        if (jit_allowed) {
+            if (evm.jit_cache.lookup(&hash, fork, frame.raw_code, mode == .jit_eager)) |prog| {
+                return jit.execute_frame(fork, evm, frame, prog);
+            }
+        }
+        if (evm.schedules.get(&hash, fork)) |sched| {
+            return evm.run_tier1(fork, frame, sched, sched.items.ptr);
+        }
+        if (evm.schedules.mark_seen(&hash)) {
+            if (evm.schedules.put(&hash, fork, frame.raw_code)) |sched| {
+                return evm.run_tier1(fork, frame, sched, sched.items.ptr);
+            }
+        }
+        return evm.run_tier0(fork, frame, true);
+    }
+
+    fn run_tier0(evm: *Evm, comptime fork: Fork, frame: *Frame, allow_osr: bool) Exit {
+        return switch (tco_cold.run(fork, evm, frame, allow_osr)) {
+            .exit => |ex| ex,
+            .osr_promote => |target_pc| blk: {
+                const hash = frame.code_hash.?;
+                const sched = evm.schedules.get(&hash, fork) orelse
+                    evm.schedules.put(&hash, fork, frame.raw_code) orelse
+                    break :blk switch (tco_cold.run(fork, evm, frame, false)) {
+                        .exit => |ex| ex,
+                        .osr_promote => unreachable,
+                    };
+                const cursor = sched.jump_table.find(target_pc) orelse unreachable;
+                break :blk evm.run_tier1(fork, frame, sched, cursor);
+            },
+        };
+    }
+
+    fn run_tier1(
+        evm: *Evm,
+        comptime fork: Fork,
+        frame: *Frame,
+        sched: *const schedule_mod.CompiledSchedule,
+        cursor: [*]const tco_abi.Item,
+    ) Exit {
+        frame.tco_schedule = sched;
+        var ctx = tco_abi.ExecCtx{
+            .stack_base = frame.fast_base,
+            .stack_limit_ptr = frame.fast_base - stack_module.limit,
+            .frame = frame,
+            .evm = evm,
+            .jump_table = &sched.jump_table,
+            .code_ptr = frame.raw_code.ptr,
+            .code_len = sched.code_len,
+            .fork_index = @backingInt(fork),
+        };
+        const sp = frame.fast_sp;
+        const tos = tco_abi.to_limbs(sp[0]);
+        return cursor[0].handler(&ctx, cursor, sp, frame.gas, tos[0], tos[1], tos[2], tos[3]);
+    }
+
+    fn lookup_leaf_static_sched(
+        evm: *Evm,
+        comptime fork: Fork,
+        target: Address,
+    ) ?StaticScheduleCache {
+        const tx_id = evm.state.tx_id;
+        const epoch = evm.state.reset_epoch;
+        if (evm.last_static_sched) |cached| {
+            if (cached.fork == fork and cached.tx_id == tx_id and cached.reset_epoch == epoch and
+                std.mem.eql(u8, &cached.address, &target) and cached.account.warm_tx == tx_id and
+                std.mem.eql(u8, &cached.account.info.code_hash, &cached.code_hash))
+            {
+                return cached;
+            }
+        }
+        const acc = evm.state.accounts.getPtr(target) orelse return null;
+        if (acc.warm_tx != tx_id) return null;
+        if (!evm.state.is_ordinary(target)) {
+            if (precompiles.lookup_with_features(
+                fork,
+                evm.op_upgrade(),
+                evm.precompile_features(),
+                target,
+            ) != null or native.lookup(evm.op_upgrade(), target) != null) return null;
+        }
+        const code = evm.state.code(acc) catch return null;
+        if (comptime fork.at_least(.prague)) {
+            if (bytecode.delegation_target(code) != null) return null;
+        }
+        const is_empty = code.len == 0 or (code.len == 1 and code[0] == 0x00);
+        const sched: ?*const schedule_mod.CompiledSchedule = if (is_empty) null else blk: {
+            const s = evm.schedules.get(&acc.info.code_hash, fork) orelse (if (code.len <= 256)
+                evm.schedules.put(&acc.info.code_hash, fork, code)
+            else
+                null) orelse return null;
+            if (!s.is_leaf) return null;
+            break :blk s;
+        };
+        const entry = StaticScheduleCache{
+            .address = target,
+            .account = acc,
+            .code_hash = acc.info.code_hash,
+            .code = code,
+            .fork = fork,
+            .schedule = sched,
+            .tx_id = tx_id,
+            .reset_epoch = epoch,
+        };
+        evm.last_static_sched = entry;
+        return entry;
+    }
+
+    /// Execute a warm leaf STATICCALL inline on Tier 1 without suspending the parent frame.
+    pub noinline fn try_inline_staticcall(
+        evm: *Evm,
+        comptime fork: Fork,
+        parent: *Frame,
+        sp: [*]u256,
+        gas_in: u64,
+        gas_req: u256,
+    ) ?InlineStaticOutcome {
+        if (evm.tracer != null or parent.depth >= evm.config.depth_max) return null;
+        const target = primitives.u256_to_address(sp[1]);
+        const cached = evm.lookup_leaf_static_sched(fork, target) orelse return null;
+        const in_off_w = sp[2];
+        const in_size_w = sp[3];
+        const out_off_w = sp[4];
+        const out_size_w = sp[5];
+        if (in_off_w > std.math.maxInt(u32) or in_size_w > std.math.maxInt(u32) or
+            out_off_w > std.math.maxInt(u32) or out_size_w > std.math.maxInt(u32)) return null;
+        const in_off: u64 = @intCast(in_off_w);
+        const in_size: u64 = @intCast(in_size_w);
+        const out_off: u64 = @intCast(out_off_w);
+        const out_size: u64 = @intCast(out_size_w);
+        var g = gas_in;
+        if (in_size != 0 and !expand_frame_mem(&parent.memory, &g, in_off + in_size)) {
+            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+        }
+        if (out_size != 0 and !expand_frame_mem(&parent.memory, &g, out_off + out_size)) {
+            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+        }
+        const sched = cached.schedule orelse {
+            evm.return_len = 0;
+            return .{ .exit = null, .gas_out = g, .success = 1 };
+        };
+        return evm.run_inline_static_child(fork, parent, cached, sched, g, gas_req, .{
+            .in_off = in_off,
+            .in_size = in_size,
+            .out_off = out_off,
+            .out_size = out_size,
+        });
+    }
+
+    const InlineStaticArgs = struct { in_off: u64, in_size: u64, out_off: u64, out_size: u64 };
+
+    fn expand_frame_mem(mem: *memory_module.Memory, gas_left: *u64, end: u64) bool {
+        if (end <= mem.len) return true;
+        const cost = mem.expansion_cost(0, end) orelse return false;
+        if (gas_left.* < cost) return false;
+        gas_left.* -= cost;
+        mem.grow(end);
+        return true;
+    }
+
+    /// Execute an empty-target DELEGATECALL (cold or warm) inline without suspending the frame.
+    pub noinline fn try_inline_empty_delegatecall(
+        evm: *Evm,
+        parent: *Frame,
+        sp: [*]u256,
+        gas_in: u64,
+    ) ?InlineStaticOutcome {
+        if (evm.tracer != null or parent.depth >= evm.config.depth_max) return null;
+        const target = primitives.u256_to_address(sp[1]);
+        if (evm.state.static_warm.precompiles == 0 or evm.state.static_warm.contains(target)) {
+            return null;
+        }
+        if (evm.state.accounts.getPtr(target)) |existing| {
+            if (existing.info.has_code()) return null;
+        } else {
+            const info = evm.state.database.basic(target) catch return null;
+            if (info != null and info.?.has_code()) return null;
+        }
+        const in_off_w = sp[2];
+        const in_size_w = sp[3];
+        const out_off_w = sp[4];
+        const out_size_w = sp[5];
+        if (in_off_w > std.math.maxInt(u32) or in_size_w > std.math.maxInt(u32) or
+            out_off_w > std.math.maxInt(u32) or out_size_w > std.math.maxInt(u32)) return null;
+        const accessed = evm.state.access(target) catch return null;
+        var g = gas_in;
+        if (accessed.is_cold) {
+            if (g < gas.cold_account_access_extra) {
+                return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+            }
+            g -= gas.cold_account_access_extra;
+        }
+        const in_end = @as(u64, @intCast(in_off_w)) + @as(u64, @intCast(in_size_w));
+        const out_end = @as(u64, @intCast(out_off_w)) + @as(u64, @intCast(out_size_w));
+        if (in_size_w != 0 and !expand_frame_mem(&parent.memory, &g, in_end)) {
+            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+        }
+        if (out_size_w != 0 and !expand_frame_mem(&parent.memory, &g, out_end)) {
+            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+        }
+        evm.return_len = 0;
+        return .{ .exit = null, .gas_out = g, .success = 1 };
+    }
+
+    fn run_inline_static_child(
+        evm: *Evm,
+        comptime fork: Fork,
+        parent: *Frame,
+        cached: StaticScheduleCache,
+        sched: *const schedule_mod.CompiledSchedule,
+        gas_after_mem: u64,
+        gas_req: u256,
+        args: InlineStaticArgs,
+    ) InlineStaticOutcome {
+        const cap = gas_after_mem - gas_after_mem / 64;
+        const child_gas: u64 = if (gas_req > cap) cap else @intCast(gas_req);
+        const parent_rem = gas_after_mem - child_gas;
+        const cp = evm.state.checkpoint();
+        const child_depth = parent.depth + 1;
+        const child_base: u32 = parent.memory_base + @as(u32, @intCast(parent.memory.len));
+        const child_mem = evm.shared_memory.frame(child_base);
+        const child_frame = &evm.frames[child_depth];
+        const child_stack = &evm.stacks[child_depth];
+        const c_base: [*]u256 = @ptrCast(&child_stack[stack_module.limit]);
+        const child_input: []const u8 = if (args.in_size > 0)
+            parent.memory.slice(args.in_off, args.in_size)
+        else
+            &.{};
+        const arena_mark = evm.arena.used;
+        child_frame.* = .{
+            .analyzed = .{
+                .code = cached.code,
+                .ops = cached.code,
+                .len = @intCast(cached.code.len),
+                .jumpdests = &.{},
+            },
+            .raw_code = cached.code,
+            .code_hash = cached.code_hash,
+            .fast_base = c_base,
+            .fast_sp = c_base,
+            .gas = child_gas,
+            .stack = stack_module.Stack.init(child_stack[0..stack_module.limit]),
+            .memory = child_mem,
+            .memory_base = child_base,
+            .input = child_input,
+            .address = cached.address,
+            .account = cached.account,
+            .caller = parent.address,
+            .value = 0,
+            .is_static = true,
+            .depth = child_depth,
+            .kind = .call,
+            .checkpoint = cp,
+            .arena_mark = arena_mark,
+        };
+        evm.return_len = 0;
+        const child_exit = evm.run_tier1(fork, child_frame, sched, sched.items.ptr);
+        evm.arena.release(arena_mark);
+        return evm.finish_inline_static_child(
+            parent,
+            child_frame,
+            cp,
+            parent_rem,
+            child_exit,
+            args,
+        );
+    }
+
+    fn finish_inline_static_child(
+        evm: *Evm,
+        parent: *Frame,
+        child_frame: *Frame,
+        cp: state_module.Checkpoint,
+        parent_rem: u64,
+        child_exit: Exit,
+        args: InlineStaticArgs,
+    ) InlineStaticOutcome {
+        if (child_exit == .fatal) return .{ .exit = .fatal, .gas_out = 0, .success = 0 };
+        const status = child_exit.status();
+        if (status != .success) evm.state.revert(cp);
+        if (child_exit == .return_ or child_exit == .revert) {
+            const out_len = child_frame.output_size;
+            if (out_len > 0) {
+                const src = child_frame.memory.slice(child_frame.output_offset, out_len);
+                @memcpy(evm.return_buffer[0..src.len], src);
+                evm.return_len = @intCast(src.len);
+                const copy_n = @min(src.len, args.out_size);
+                if (copy_n > 0) {
+                    const dst = parent.memory.slice(args.out_off, copy_n);
+                    @memcpy(dst, evm.return_buffer[0..copy_n]);
+                }
+            } else {
+                evm.return_len = 0;
+            }
+            return .{
+                .exit = null,
+                .gas_out = parent_rem + child_frame.gas,
+                .success = @intFromBool(status == .success),
+            };
+        }
+        evm.return_len = 0;
+        return .{
+            .exit = null,
+            .gas_out = parent_rem + (if (status == .halt) 0 else child_frame.gas),
+            .success = @intFromBool(status == .success),
+        };
     }
 
     fn traced_call(
@@ -556,7 +954,8 @@ pub const Evm = struct {
                 try evm.state.load(request.code_address);
         assert(std.mem.eql(u8, &code_account.address, &request.code_address));
         const code = try evm.state.code(code_account);
-        if (code.len == 0) {
+        const stepping = evm.tracer != null and evm.tracer.?.step != null;
+        if (code.len == 0 or (!stepping and code.len == 1 and code[0] == 0x00)) {
             return .{ .done = .{
                 .status = .success,
                 .exit = .stop,
@@ -790,11 +1189,20 @@ pub const Evm = struct {
         assert(index == spec.depth);
         const memory_base: u32 = if (parent) |p| p.memory_base + p.memory.len else 0;
         const arena_mark = evm.arena.mark();
-        const analyzed = try evm.analyze_frame_code(spec.code, spec.code_hash);
+        const stepping = evm.tracer != null and evm.tracer.?.step != null;
+        const analyzed = if (stepping)
+            try evm.analyze_frame_code(spec.code, spec.code_hash)
+        else
+            bytecode.Analyzed{ .code = &.{}, .ops = &.{}, .len = 0, .jumpdests = &.{} };
+        const fast_base: [*]u256 = @ptrCast(&evm.stacks[index][stack_module.limit]);
         evm.frames[index] = .{
             .analyzed = analyzed,
+            .raw_code = spec.code,
+            .code_hash = spec.code_hash,
+            .fast_base = fast_base,
+            .fast_sp = fast_base,
             .gas = spec.gas,
-            .stack = stack_module.Stack.init(&evm.stacks[index]),
+            .stack = stack_module.Stack.init(evm.stacks[index][0..stack_module.limit]),
             .memory = evm.shared_memory.frame(memory_base),
             .memory_base = memory_base,
             .input = spec.input,
@@ -885,19 +1293,28 @@ pub const Evm = struct {
             std.mem.copyForwards(u8, evm.return_buffer[0..output.len], output);
         }
         evm.return_len = @intCast(output.len);
+        const stepping = evm.tracer != null and evm.tracer.?.step != null;
         switch (parent.awaiting) {
             .call => {
-                parent.stack.push(@intFromBool(outcome.status == .success));
+                const ok: u256 = @intFromBool(outcome.status == .success);
+                if (stepping) parent.stack.push(ok) else {
+                    parent.fast_sp -= 1;
+                    parent.fast_sp[0] = ok;
+                }
                 const count = @min(output.len, parent.return_size);
                 const destination = parent.memory.slice(parent.return_offset, count);
                 @memcpy(destination, evm.return_buffer[0..count]);
             },
             .create => {
                 const created = outcome.created orelse primitives.address_zero;
-                parent.stack.push(if (outcome.created != null)
+                const word: u256 = if (outcome.created != null)
                     primitives.address_to_u256(created)
                 else
-                    0);
+                    0;
+                if (stepping) parent.stack.push(word) else {
+                    parent.fast_sp -= 1;
+                    parent.fast_sp[0] = word;
+                }
                 if (outcome.status == .success) evm.return_len = 0;
             },
         }

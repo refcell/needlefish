@@ -266,6 +266,14 @@ pub fn montgomery_mul(
         inline 1...specialized_limbs_max => |count| {
             montgomery_mul_n(count, out, a, b, m, constant, t);
         },
+        16 => {
+            var w = mul_wide_16(a[0..16], b[0..16]);
+            montgomery_reduce_fixed(16, out[0..16], &w, m[0..16], constant);
+        },
+        32 => {
+            var w = mul_wide_32(a[0..32], b[0..32]);
+            montgomery_reduce_fixed(32, out[0..32], &w, m[0..32], constant);
+        },
         else => montgomery_mul_n(m.len, out, a, b, m, constant, t),
     }
 }
@@ -311,6 +319,14 @@ pub fn montgomery_sqr(
 ) void {
     switch (m.len) {
         inline 1...specialized_limbs_max => |count| montgomery_sqr_n(count, out, a, m, constant, t),
+        16 => {
+            var w = sqr_wide_16(a[0..16]);
+            montgomery_reduce_fixed(16, out[0..16], &w, m[0..16], constant);
+        },
+        32 => {
+            var w = sqr_wide_32(a[0..32]);
+            montgomery_reduce_fixed(32, out[0..32], &w, m[0..32], constant);
+        },
         else => montgomery_sqr_n(m.len, out, a, m, constant, t),
     }
 }
@@ -425,18 +441,35 @@ inline fn mul_add_row_sized(n: usize, row: []Limb, m: []const Limb, q: Limb) Lim
 
 /// row += q * m over row.len limbs; returns the carry out. Unrolled by four so the
 /// independent multiplies of a group overlap.
+inline fn pack4(words: [4]Limb) u256 {
+    return @as(u256, words[0]) |
+        (@as(u256, words[1]) << 64) |
+        (@as(u256, words[2]) << 128) |
+        (@as(u256, words[3]) << 192);
+}
+
+inline fn mul_add_chunk(acc: *[4]Limb, a: *const [4]Limb, b: Limb, carry: Limb) Limb {
+    var low: [4]Limb = undefined;
+    var high: [4]Limb = undefined;
+    inline for (0..4) |k| {
+        const wide = @as(u128, a[k]) * b;
+        low[k] = @truncate(wide);
+        high[k] = @truncate(wide >> 64);
+    }
+    const first = @addWithOverflow(pack4(acc.*), pack4(low));
+    const second = @addWithOverflow(first[0], pack4(.{ carry, high[0], high[1], high[2] }));
+    inline for (0..4) |k| acc[k] = @truncate(second[0] >> (64 * k));
+    return high[3] + first[1] + second[1];
+}
+
+/// row += q * m over row.len limbs; returns the carry out. Processes 4-limb chunks as two
+/// hardware 256-bit carry chains so the four 64x64 multiplies execute in parallel.
 inline fn mul_add_row(row: []Limb, m: []const Limb, q: Limb) Limb {
     assert(row.len == m.len);
     var carry: Limb = 0;
     var j: usize = 0;
     while (j + 4 <= m.len) : (j += 4) {
-        var products: [4]u128 = undefined;
-        inline for (0..4) |k| products[k] = @as(u128, q) * m[j + k];
-        inline for (0..4) |k| {
-            const wide = products[k] + row[j + k] + carry;
-            row[j + k] = @truncate(wide);
-            carry = @intCast(wide >> 64);
-        }
+        carry = mul_add_chunk(row[j..][0..4], m[j..][0..4], q, carry);
     }
     while (j < m.len) : (j += 1) {
         const wide = @as(u128, q) * m[j] + row[j] + carry;
@@ -444,6 +477,129 @@ inline fn mul_add_row(row: []Limb, m: []const Limb, q: Limb) Limb {
         carry = @intCast(wide >> 64);
     }
     return carry;
+}
+
+inline fn mul_add_fixed(comptime n: usize, row: *[n]Limb, m: *const [n]Limb, q: Limb) Limb {
+    comptime assert(n % 4 == 0);
+    var carry: Limb = 0;
+    inline for (0..n / 4) |chunk| {
+        const off = chunk * 4;
+        carry = mul_add_chunk(row[off..][0..4], m[off..][0..4], q, carry);
+    }
+    return carry;
+}
+
+fn montgomery_reduce_fixed(
+    comptime n: usize,
+    out: *[n]Limb,
+    w: *[2 * n]Limb,
+    m: *const [n]Limb,
+    constant: Limb,
+) void {
+    assert(m[0] & 1 == 1);
+    var pending: Limb = 0;
+    for (0..n) |i| {
+        const q = w[i] *% constant;
+        const row_carry = mul_add_fixed(n, w[i..][0..n], m, q);
+        assert(w[i] == 0);
+        const top = @as(u128, w[i + n]) + row_carry + pending;
+        w[i + n] = @truncate(top);
+        pending = @intCast(top >> 64);
+    }
+    const result = w[n .. 2 * n];
+    if (pending != 0 or compare(result, m) != .lt) {
+        _ = sub(out, result, m);
+    } else {
+        out.* = result.*;
+    }
+}
+
+fn mul_wide_16(a: *const [16]Limb, b: *const [16]Limb) [32]Limb {
+    var w: [32]Limb = @splat(0);
+    inline for (0..16) |i| {
+        w[i + 16] = mul_add_fixed(16, w[i..][0..16], a, b[i]);
+    }
+    return w;
+}
+
+fn sqr_wide_16(a: *const [16]Limb) [32]Limb {
+    var w: [32]Limb = @splat(0);
+    inline for (0..15) |i| {
+        w[i + 16] = mul_add_row(w[2 * i + 1 .. i + 16], a[i + 1 .. 16], a[i]);
+    }
+    assert(shift_left_bits(&w, &w, 1) == 0);
+    var carry: Limb = 0;
+    inline for (0..16) |i| {
+        const sq = @as(u128, a[i]) * a[i];
+        const low = @as(u128, w[2 * i]) + @as(Limb, @truncate(sq)) + carry;
+        w[2 * i] = @truncate(low);
+        const high = @as(u128, w[2 * i + 1]) + @as(Limb, @intCast(sq >> 64)) + (low >> 64);
+        w[2 * i + 1] = @truncate(high);
+        carry = @intCast(high >> 64);
+    }
+    assert(carry == 0);
+    return w;
+}
+
+/// Computes `out = |a - b|` for 16-limb operands; returns true when `a < b`.
+fn abs_diff_16(out: *[16]Limb, a: *const [16]Limb, b: *const [16]Limb) bool {
+    const neg = compare(a, b) == .lt;
+    const hi = if (neg) b else a;
+    const lo = if (neg) a else b;
+    const borrow = sub(out, hi, lo);
+    assert(borrow == 0);
+    return neg;
+}
+
+/// Assembles `p0 + (p0 + p2 +/- pm) * B^16 + p2 * B^32` into 64 limbs.
+fn combine_karatsuba_32(
+    p0: *const [32]Limb,
+    p2: *const [32]Limb,
+    pm: *const [32]Limb,
+    add_pm: bool,
+) [64]Limb {
+    var mid: [32]Limb = undefined;
+    var mid_carry: Limb = add(&mid, p0, p2);
+    if (add_pm) {
+        mid_carry += add(&mid, &mid, pm);
+    } else {
+        const borrow = sub(&mid, &mid, pm);
+        assert(mid_carry >= borrow);
+        mid_carry -= borrow;
+    }
+    assert(mid_carry <= 1);
+    var out: [64]Limb = undefined;
+    out[0..32].* = p0.*;
+    out[32..64].* = p2.*;
+    var carry: Limb = add(out[16..48], out[16..48], &mid) + mid_carry;
+    for (48..64) |i| {
+        if (carry == 0) break;
+        const step = @addWithOverflow(out[i], carry);
+        out[i] = step[0];
+        carry = step[1];
+    }
+    assert(carry == 0);
+    return out;
+}
+
+fn mul_wide_32(a: *const [32]Limb, b: *const [32]Limb) [64]Limb {
+    const p0 = mul_wide_16(a[0..16], b[0..16]);
+    const p2 = mul_wide_16(a[16..32], b[16..32]);
+    var da: [16]Limb = undefined;
+    var db: [16]Limb = undefined;
+    const sa = abs_diff_16(&da, a[16..32], a[0..16]);
+    const sb = abs_diff_16(&db, b[16..32], b[0..16]);
+    const pm = mul_wide_16(&da, &db);
+    return combine_karatsuba_32(&p0, &p2, &pm, sa != sb);
+}
+
+fn sqr_wide_32(a: *const [32]Limb) [64]Limb {
+    const p0 = sqr_wide_16(a[0..16]);
+    const p2 = sqr_wide_16(a[16..32]);
+    var da: [16]Limb = undefined;
+    _ = abs_diff_16(&da, a[16..32], a[0..16]);
+    const pm = sqr_wide_16(&da);
+    return combine_karatsuba_32(&p0, &p2, &pm, false);
 }
 
 /// One Knuth-D step: rem = (rem * 2^64 + w) mod dn, for dn normalized (top bit set),

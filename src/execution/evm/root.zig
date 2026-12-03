@@ -15,6 +15,11 @@ pub const state = @import("state.zig");
 pub const memory_db = @import("memory_db.zig");
 pub const uint = @import("uint.zig");
 pub const interpreter = @import("interpreter.zig");
+pub const tco_abi = @import("tco_abi.zig");
+pub const tco_handlers = @import("tco_handlers.zig");
+pub const schedule = @import("schedule.zig");
+pub const tco_cold = @import("tco_cold.zig");
+pub const jit = @import("jit/root.zig");
 pub const evm = @import("evm.zig");
 pub const precompiles = @import("precompiles.zig");
 pub const transaction = @import("transaction.zig");
@@ -50,6 +55,7 @@ test {
     _ = @import("modexp_fuzz.zig");
     _ = @import("delegation_fuzz.zig");
     _ = @import("tx_check.zig");
+    _ = @import("jit/root.zig");
 }
 
 pub const Fork = fork.Fork;

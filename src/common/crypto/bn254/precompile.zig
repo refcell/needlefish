@@ -48,15 +48,21 @@ pub fn decode_g1(bytes: *const [g1_length]u8) Error!G1Affine {
     return point;
 }
 
-/// Decodes a G2 point and enforces the subgroup check required by EIP-197.
-pub fn decode_g2(bytes: *const [g2_length]u8) Error!G2Affine {
+/// Decodes a G2 point on the twist without running the subgroup check.
+fn decode_g2_on_curve(bytes: *const [g2_length]u8) Error!G2Affine {
     const x: Fp2 = .{ .c1 = try read_fp(bytes[0..32]), .c0 = try read_fp(bytes[32..64]) };
     const y: Fp2 = .{ .c1 = try read_fp(bytes[64..96]), .c0 = try read_fp(bytes[96..128]) };
     if (x.is_zero() and y.is_zero()) return G2Affine.infinity_affine;
     const point: G2Affine = .{ .x = x, .y = y, .is_infinity = false };
     if (!point.is_on_curve()) return error.PointNotOnCurve;
-    if (!g2.is_in_subgroup(point)) return error.PointNotInSubgroup;
     assert(!point.is_infinity);
+    return point;
+}
+
+/// Decodes a G2 point and enforces the subgroup check required by EIP-197.
+pub fn decode_g2(bytes: *const [g2_length]u8) Error!G2Affine {
+    const point = try decode_g2_on_curve(bytes);
+    if (!point.is_infinity and !g2.is_in_subgroup(point)) return error.PointNotInSubgroup;
     return point;
 }
 
@@ -109,12 +115,16 @@ pub fn precompile_bn254_pairing(input: []const u8) Error![32]u8 {
     while (offset < input.len) : (offset += pairing_pair_length) {
         const pair = input[offset..][0..pairing_pair_length];
         const p = try decode_g1(pair[0..g1_length]);
-        const q = try decode_g2(pair[g1_length..pairing_pair_length]);
-        checker.push(p, q);
+        const q = try decode_g2_on_curve(pair[g1_length..pairing_pair_length]);
+        if (p.is_infinity) {
+            if (!q.is_infinity and !g2.is_in_subgroup(q)) return error.PointNotInSubgroup;
+        } else {
+            try checker.push_checked(p, q);
+        }
     }
     assert(offset == input.len);
     var out: [32]u8 = @splat(0);
-    out[31] = @intFromBool(checker.finish());
+    out[31] = @intFromBool(try checker.finish_checked());
     return out;
 }
 

@@ -35,6 +35,26 @@ const CallKind = evm_module.CallKind;
 const Stack = stack_module.Stack;
 const write = stack_module.write;
 
+/// Zero-copy stack adapter for downward-growing Tier 0/1/2 operand stacks.
+pub const FastStack = struct {
+    sp: *[*]u256,
+
+    pub inline fn pop(s: FastStack) u256 {
+        const value = s.sp.*[0];
+        s.sp.* += 1;
+        return value;
+    }
+
+    pub inline fn push(s: FastStack, value: u256) void {
+        s.sp.* -= 1;
+        s.sp.*[0] = value;
+    }
+
+    pub inline fn peek(s: FastStack, comptime depth: u32) *u256 {
+        return &s.sp.*[depth];
+    }
+};
+
 /// Interpreter state kept in machine registers between opcodes; `Frame` holds the
 /// authoritative copy only at sync points and when `run` returns.
 const Registers = struct {
@@ -298,25 +318,81 @@ inline fn execute_registers(
 /// Sync-point opcodes: run on the frame (`f.pc`, `f.gas`, `f.stack` are current).
 fn execute(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *Evm) ?Exit {
     comptime assert(!in_registers(opcode));
-    const s = &f.stack;
+    return execute_with_stack(fork, opcode, f, &f.stack, evm);
+}
+
+/// Sync-point opcodes for downward-growing fast stacks (Tier 1 & Tier 2).
+pub fn execute_downward(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *Evm) ?Exit {
+    var s = FastStack{ .sp = &f.fast_sp };
+    return execute_with_stack(fork, opcode, f, &s, evm);
+}
+
+/// Runtime-dispatched sync-point opcodes for Tier 0 cold baseline.
+pub fn execute_downward_runtime(comptime fork: Fork, opcode: u8, f: *Frame, evm: *Evm) ?Exit {
+    var s = FastStack{ .sp = &f.fast_sp };
+    return switch (opcode) {
+        op.MCOPY => if (!memory_op(op.MCOPY, &s, &f.memory, &f.gas)) .out_of_gas else null,
+        op.EXP => exp(fork, f, &s),
+        op.KECCAK256 => keccak(f, &s, evm),
+        op.CALLDATACOPY => environment(fork, op.CALLDATACOPY, f, &s, evm),
+        op.CODECOPY => environment(fork, op.CODECOPY, f, &s, evm),
+        op.RETURNDATACOPY => environment(fork, op.RETURNDATACOPY, f, &s, evm),
+        op.BALANCE => environment(fork, op.BALANCE, f, &s, evm),
+        op.EXTCODESIZE => environment(fork, op.EXTCODESIZE, f, &s, evm),
+        op.EXTCODECOPY => environment(fork, op.EXTCODECOPY, f, &s, evm),
+        op.EXTCODEHASH => environment(fork, op.EXTCODEHASH, f, &s, evm),
+        op.BLOCKHASH => environment(fork, op.BLOCKHASH, f, &s, evm),
+        op.SELFBALANCE => environment(fork, op.SELFBALANCE, f, &s, evm),
+        op.SLOAD => sload(fork, f, &s, evm),
+        op.SSTORE => sstore(fork, f, &s, evm),
+        op.TLOAD => blk: {
+            write(s.peek(0), evm.state.transient_load(f.address, s.peek(0).*));
+            break :blk null;
+        },
+        op.TSTORE => tstore(f, &s, evm),
+        op.LOG0 => log(0, f, &s, evm),
+        op.LOG0 + 1 => log(1, f, &s, evm),
+        op.LOG0 + 2 => log(2, f, &s, evm),
+        op.LOG0 + 3 => log(3, f, &s, evm),
+        op.LOG4 => log(4, f, &s, evm),
+        op.CREATE => create(fork, false, f, &s, evm),
+        op.CREATE2 => create(fork, true, f, &s, evm),
+        op.CALL => call(fork, .call, f, &s, evm),
+        op.CALLCODE => call(fork, .callcode, f, &s, evm),
+        op.DELEGATECALL => call(fork, .delegatecall, f, &s, evm),
+        op.STATICCALL => call(fork, .staticcall, f, &s, evm),
+        op.RETURN => output(f, &s, .return_),
+        op.REVERT => output(f, &s, .revert),
+        op.SELFDESTRUCT => self_destruct(fork, f, &s, evm),
+        else => .invalid_opcode,
+    };
+}
+
+fn execute_with_stack(
+    comptime fork: Fork,
+    comptime opcode: u8,
+    f: *Frame,
+    s: anytype,
+    evm: *Evm,
+) ?Exit {
     switch (opcode) {
-        op.EXP => return exp(fork, f),
-        op.KECCAK256 => return keccak(f, evm),
-        op.ADDRESS...op.BLOBBASEFEE => return environment(fork, opcode, f, evm),
-        op.SLOAD => return sload(fork, f, evm),
-        op.SSTORE => return sstore(fork, f, evm),
+        op.EXP => return exp(fork, f, s),
+        op.KECCAK256 => return keccak(f, s, evm),
+        op.ADDRESS...op.BLOBBASEFEE => return environment(fork, opcode, f, s, evm),
+        op.SLOAD => return sload(fork, f, s, evm),
+        op.SSTORE => return sstore(fork, f, s, evm),
         op.TLOAD => write(s.peek(0), evm.state.transient_load(f.address, s.peek(0).*)),
-        op.TSTORE => return tstore(f, evm),
-        op.LOG0...op.LOG4 => return log(opcode - op.LOG0, f, evm),
-        op.CREATE => return create(fork, false, f, evm),
-        op.CREATE2 => return create(fork, true, f, evm),
-        op.CALL => return call(fork, .call, f, evm),
-        op.CALLCODE => return call(fork, .callcode, f, evm),
-        op.DELEGATECALL => return call(fork, .delegatecall, f, evm),
-        op.STATICCALL => return call(fork, .staticcall, f, evm),
-        op.RETURN => return output(f, .return_),
-        op.REVERT => return output(f, .revert),
-        op.SELFDESTRUCT => return self_destruct(fork, f, evm),
+        op.TSTORE => return tstore(f, s, evm),
+        op.LOG0...op.LOG4 => return log(opcode - op.LOG0, f, s, evm),
+        op.CREATE => return create(fork, false, f, s, evm),
+        op.CREATE2 => return create(fork, true, f, s, evm),
+        op.CALL => return call(fork, .call, f, s, evm),
+        op.CALLCODE => return call(fork, .callcode, f, s, evm),
+        op.DELEGATECALL => return call(fork, .delegatecall, f, s, evm),
+        op.STATICCALL => return call(fork, .staticcall, f, s, evm),
+        op.RETURN => return output(f, s, .return_),
+        op.REVERT => return output(f, s, .revert),
+        op.SELFDESTRUCT => return self_destruct(fork, f, s, evm),
         else => return .invalid_opcode,
     }
     return null;
@@ -445,9 +521,9 @@ pub fn exponent(base: u256, power: u256) u256 {
     return result;
 }
 
-fn exp(comptime fork: Fork, f: *Frame) ?Exit {
-    const base = f.stack.pop();
-    const power = f.stack.peek(0);
+fn exp(comptime fork: Fork, f: *Frame, s: anytype) ?Exit {
+    const base = s.pop();
+    const power = s.peek(0);
     const cost = gas.exp_cost(fork, power.*) - gas.high;
     if (f.gas < cost) return .out_of_gas;
     f.gas -= cost;
@@ -540,7 +616,7 @@ fn charge_copy(gas_left: *u64, size: u64) bool {
 
 /// MLOAD, MSTORE, MSTORE8, MCOPY: run on the registers (`gas_left` is the gas register).
 /// False when the gas cannot pay for the expansion or copy (out of gas).
-inline fn memory_op(comptime opcode: u8, s: *Stack, memory: *Memory, gas_left: *u64) bool {
+inline fn memory_op(comptime opcode: u8, s: anytype, memory: *Memory, gas_left: *u64) bool {
     switch (opcode) {
         op.MLOAD => {
             const offset = s.peek(0);
@@ -582,9 +658,9 @@ inline fn memory_op(comptime opcode: u8, s: *Stack, memory: *Memory, gas_left: *
     return true;
 }
 
-fn keccak(f: *Frame, evm: *Evm) ?Exit {
-    const offset = f.stack.pop();
-    const size = f.stack.peek(0);
+fn keccak(f: *Frame, s: anytype, evm: *Evm) ?Exit {
+    const offset = s.pop();
+    const size = s.peek(0);
     const range = memory_range(&f.memory, &f.gas, offset, size.*) orelse return .out_of_gas;
     const cost = gas.keccak256_word * gas.words_for(range.size);
     if (f.gas < cost) return .out_of_gas;
@@ -669,9 +745,9 @@ inline fn jump(
     return true;
 }
 
-fn output(f: *Frame, comptime exit: Exit) ?Exit {
-    const offset = f.stack.pop();
-    const size = f.stack.pop();
+fn output(f: *Frame, s: anytype, comptime exit: Exit) ?Exit {
+    const offset = s.pop();
+    const size = s.pop();
     const range = memory_range(&f.memory, &f.gas, offset, size) orelse return .out_of_gas;
     f.output_offset = range.offset;
     f.output_size = range.size;
@@ -717,8 +793,7 @@ inline fn calldata_word(input: []const u8, offset: u256) u256 {
 }
 
 /// Environment opcodes that copy into memory or read state (sync points).
-fn environment(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *Evm) ?Exit {
-    const s = &f.stack;
+fn environment(comptime fork: Fork, comptime opcode: u8, f: *Frame, s: anytype, evm: *Evm) ?Exit {
     switch (opcode) {
         op.CALLDATACOPY => {
             const memory_offset = s.pop();
@@ -730,13 +805,13 @@ fn environment(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *Evm) ?
             const memory_offset = s.pop();
             const offset = s.pop();
             const size = s.pop();
-            return copy_to_memory(f, memory_offset, f.analyzed.original(), offset, size);
+            return copy_to_memory(f, memory_offset, f.raw_code, offset, size);
         },
-        op.RETURNDATACOPY => return return_data_copy(f, evm),
+        op.RETURNDATACOPY => return return_data_copy(f, s, evm),
         op.BALANCE, op.EXTCODESIZE, op.EXTCODECOPY, op.EXTCODEHASH => {
-            return external_account(fork, opcode, f, evm);
+            return external_account(fork, opcode, f, s, evm);
         },
-        op.BLOCKHASH => return block_hash(f, evm),
+        op.BLOCKHASH => return block_hash(s, evm),
         op.SELFBALANCE => {
             const account = evm.state.load(f.address) catch |err| return evm.fail(err);
             s.push(account.info.balance);
@@ -771,10 +846,10 @@ inline fn block_value(comptime fork: Fork, comptime opcode: u8, s: *Stack, evm: 
     }
 }
 
-fn return_data_copy(f: *Frame, evm: *Evm) ?Exit {
-    const memory_offset = f.stack.pop();
-    const offset = f.stack.pop();
-    const size = f.stack.pop();
+fn return_data_copy(f: *Frame, s: anytype, evm: *Evm) ?Exit {
+    const memory_offset = s.pop();
+    const offset = s.pop();
+    const size = s.pop();
     const data = evm.return_data();
     const end = @as(u257, offset) + size;
     if (end > data.len) return .return_data_out_of_bounds;
@@ -828,8 +903,13 @@ fn fail_accessed(evm: *Evm, access: state_module.State.Access, exit: Exit) Exit 
     return exit;
 }
 
-fn external_account(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *Evm) ?Exit {
-    const s = &f.stack;
+fn external_account(
+    comptime fork: Fork,
+    comptime opcode: u8,
+    f: *Frame,
+    s: anytype,
+    evm: *Evm,
+) ?Exit {
     const address = primitives.u256_to_address(s.pop());
     const extra = gas.cold_account_access_extra;
     if (cold_account_unaffordable(fork, evm, address, f.gas, extra)) {
@@ -865,8 +945,8 @@ fn external_account(comptime fork: Fork, comptime opcode: u8, f: *Frame, evm: *E
     return null;
 }
 
-fn block_hash(f: *Frame, evm: *Evm) ?Exit {
-    const number = f.stack.peek(0);
+fn block_hash(s: anytype, evm: *Evm) ?Exit {
+    const number = s.peek(0);
     const current = evm.block.number;
     if (number.* >= current or current - number.* > 256) {
         write(number, 0);
@@ -879,8 +959,8 @@ fn block_hash(f: *Frame, evm: *Evm) ?Exit {
 
 // ------------------------------------------------------------------ storage and logs
 
-fn sload(comptime fork: Fork, f: *Frame, evm: *Evm) ?Exit {
-    const key = f.stack.peek(0);
+fn sload(comptime fork: Fork, f: *Frame, s: anytype, evm: *Evm) ?Exit {
+    const key = s.peek(0);
     if (cold_slot_unaffordable(fork, f, evm, key.*, gas.cold_sload_extra)) return .out_of_gas;
     const access = evm.state.storage_access(f.account, key.*) catch |err| return evm.fail(err);
     if (fork.at_least(.berlin) and access.is_cold) {
@@ -891,11 +971,11 @@ fn sload(comptime fork: Fork, f: *Frame, evm: *Evm) ?Exit {
     return null;
 }
 
-fn sstore(comptime fork: Fork, f: *Frame, evm: *Evm) ?Exit {
+fn sstore(comptime fork: Fork, f: *Frame, s: anytype, evm: *Evm) ?Exit {
     if (f.is_static) return .static_violation;
     if (gas.sstore_requires_stipend(fork) and f.gas <= gas.call_stipend) return .out_of_gas;
-    const key = f.stack.pop();
-    const value = f.stack.pop();
+    const key = s.pop();
+    const value = s.pop();
     // revm charges the warm read first, then skips the load below the cold surcharge.
     const cold_store = gas.warm_storage_read + gas.cold_sload;
     if (cold_slot_unaffordable(fork, f, evm, key, cold_store)) return .out_of_gas;
@@ -912,20 +992,20 @@ fn sstore(comptime fork: Fork, f: *Frame, evm: *Evm) ?Exit {
     return null;
 }
 
-fn tstore(f: *Frame, evm: *Evm) ?Exit {
+fn tstore(f: *Frame, s: anytype, evm: *Evm) ?Exit {
     if (f.is_static) return .static_violation;
-    const key = f.stack.pop();
-    const value = f.stack.pop();
+    const key = s.pop();
+    const value = s.pop();
     evm.state.transient_store(f.address, key, value) catch |err| return evm.fail(err);
     return null;
 }
 
-fn log(comptime topic_count: u8, f: *Frame, evm: *Evm) ?Exit {
+fn log(comptime topic_count: u8, f: *Frame, s: anytype, evm: *Evm) ?Exit {
     if (f.is_static) return .static_violation;
-    const offset = f.stack.pop();
-    const size = f.stack.pop();
+    const offset = s.pop();
+    const size = s.pop();
     var topics: [4]primitives.B256 = undefined;
-    inline for (0..topic_count) |i| topics[i] = primitives.u256_to_b256(f.stack.pop());
+    inline for (0..topic_count) |i| topics[i] = primitives.u256_to_b256(s.pop());
     const range = memory_range(&f.memory, &f.gas, offset, size) orelse return .out_of_gas;
     const cost = gas.log_data_byte * range.size;
     if (f.gas < cost) return .out_of_gas;
@@ -938,12 +1018,12 @@ fn log(comptime topic_count: u8, f: *Frame, evm: *Evm) ?Exit {
 
 // ------------------------------------------------------------------ calls
 
-fn create(comptime fork: Fork, comptime is_create2: bool, f: *Frame, evm: *Evm) ?Exit {
+fn create(comptime fork: Fork, comptime is_create2: bool, f: *Frame, s: anytype, evm: *Evm) ?Exit {
     if (f.is_static) return .static_violation;
-    const value = f.stack.pop();
-    const offset = f.stack.pop();
-    const size = f.stack.pop();
-    const salt: u256 = if (is_create2) f.stack.pop() else 0;
+    const value = s.pop();
+    const offset = s.pop();
+    const size = s.pop();
+    const salt: u256 = if (is_create2) s.pop() else 0;
     const range = memory_range(&f.memory, &f.gas, offset, size) orelse return .out_of_gas;
     if (fork.at_least(.shanghai)) {
         if (range.size > evm.config.initcode_size_max) return .out_of_gas;
@@ -970,8 +1050,7 @@ fn create(comptime fork: Fork, comptime is_create2: bool, f: *Frame, evm: *Evm) 
     return .create;
 }
 
-fn call(comptime fork: Fork, comptime kind: CallKind, f: *Frame, evm: *Evm) ?Exit {
-    const s = &f.stack;
+fn call(comptime fork: Fork, comptime kind: CallKind, f: *Frame, s: anytype, evm: *Evm) ?Exit {
     const gas_requested = s.pop();
     const target = primitives.u256_to_address(s.pop());
     const value: u256 = if (kind == .call or kind == .callcode) s.pop() else 0;
@@ -1060,8 +1139,8 @@ fn call_creates_account(
     return account.is_empty_for(fork);
 }
 
-fn self_destruct(comptime fork: Fork, f: *Frame, evm: *Evm) ?Exit {
-    const target = primitives.u256_to_address(f.stack.pop());
+fn self_destruct(comptime fork: Fork, f: *Frame, s: anytype, evm: *Evm) ?Exit {
+    const target = primitives.u256_to_address(s.pop());
     if (f.is_static) return .static_violation;
     if (cold_account_unaffordable(fork, evm, target, f.gas, gas.cold_account_access)) {
         return .out_of_gas;

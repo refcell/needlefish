@@ -74,6 +74,35 @@ pub const Fp12 = struct {
         return .{ .c0 = t1.mul_by_nonresidue().add(t0), .c1 = cross.sub(t0).sub(t1) };
     }
 
+    /// Product of two sparse D-type Miller lines: (a0 + (a3 + a4 v) w)(b0 + (b3 + b4 v) w).
+    /// Six Fp2 multiplications; the resulting element has `c1.c2 == 0`.
+    pub fn mul_lines(a0: Fp2, a3: Fp2, a4: Fp2, b0: Fp2, b3: Fp2, b4: Fp2) Fp12 {
+        const t0 = a0.mul(b0);
+        const t3 = a3.mul(b3);
+        const t4 = a4.mul(b4);
+        const s34 = a3.add(a4).mul(b3.add(b4)).sub(t3).sub(t4);
+        const s03 = a0.add(a3).mul(b0.add(b3)).sub(t0).sub(t3);
+        const s04 = a0.add(a4).mul(b0.add(b4)).sub(t0).sub(t4);
+        return .{
+            .c0 = .{ .c0 = t0.add(t4.mul_by_nonresidue()), .c1 = t3, .c2 = s34 },
+            .c1 = .{ .c0 = s03, .c1 = s04, .c2 = .zero },
+        };
+    }
+
+    /// Product with a line pair whose `b.c1.c2 == 0` (17 Fp2 multiplications vs 18 full).
+    pub fn mul_by_01234(a: Fp12, b: Fp12) Fp12 {
+        assert(b.c1.c2.is_zero());
+        const t0 = a.c0.mul(b.c0);
+        const t1 = a.c1.mul_by_01(b.c1.c0, b.c1.c1);
+        const b_sum: Fp6 = .{
+            .c0 = b.c0.c0.add(b.c1.c0),
+            .c1 = b.c0.c1.add(b.c1.c1),
+            .c2 = b.c0.c2,
+        };
+        const cross = a.c0.add(a.c1).mul(b_sum);
+        return .{ .c0 = t0.add(t1.mul_by_nonresidue()), .c1 = cross.sub(t0).sub(t1) };
+    }
+
     /// a^(p^power) for power in {1, 2, 3}.
     pub fn frobenius(a: Fp12, power: u32) Fp12 {
         assert(power >= 1 and power <= 3);
@@ -107,7 +136,10 @@ pub const Fp12 = struct {
                 .c2 = t45[0].sub(z3).double().add(t45[0]),
             },
             .c1 = .{
-                .c0 = t45[1].mul_by_nonresidue().add(z2).double().add(t45[1].mul_by_nonresidue()),
+                .c0 = blk: {
+                    const xi_t45_1 = t45[1].mul_by_nonresidue();
+                    break :blk xi_t45_1.add(z2).double().add(xi_t45_1);
+                },
                 .c1 = t01[1].add(z1).double().add(t01[1]),
                 .c2 = t23[1].add(z5).double().add(t23[1]),
             },

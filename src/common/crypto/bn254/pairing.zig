@@ -26,13 +26,6 @@ const ate_loop_naf = [65]i2{
     -1, 0, 0, -1, 0, 1, 0, -1, 0,  0, 0,  -1, 0, -1, 0, 0, 0, 1,  0, 1,  1,
 };
 
-/// Signed binary digits of x, least significant first (24 non-zero of 63).
-const x_naf = [63]i2{
-    1, 0, 0, 0,  -1, 0, 0, 0, 0, 1,  0, 1, 0, 0, 0,  0, 1,  0, 0,  1, 0, -1,
-    0, 1, 0, 1,  0,  1, 0, 0, 1, 0,  0, 0, 1, 0, -1, 0, -1, 0, -1, 0, 1, 0,
-    1, 0, 0, -1, 0,  1, 0, 1, 0, -1, 0, 0, 1, 0, 1,  0, 0,  0, 1,
-};
-
 comptime {
     @setEvalBranchQuota(10_000);
     var ate: i128 = 0;
@@ -40,29 +33,52 @@ comptime {
         ate += @as(i128, ate_loop_naf[index]) << @intCast(index);
     }
     assert(ate == 6 * @as(i128, fp.curve_x) + 2);
-    var x: i128 = 0;
-    for (0..x_naf.len) |index| x += @as(i128, x_naf[index]) << @intCast(index);
-    assert(x == fp.curve_x);
+    // Verify the 16-multiplication addition chain for fp.curve_x = 0x44e992b44a6909f1.
+    const c_10: u64 = 2;
+    const c_100: u64 = 4;
+    const c_1000: u64 = 8;
+    const c_10001: u64 = 17;
+    const c_10011: u64 = c_10 + c_10001;
+    const c_10100: u64 = 1 + c_10011;
+    const c_11001: u64 = c_1000 + c_10001;
+    const c_100111: u64 = c_10011 + c_10100;
+    const c_101001: u64 = c_10 + c_100111;
+    var acc: u64 = ((c_10001 << 7) + c_100 + c_11001);
+    acc = (acc << 7) + c_11001;
+    acc = (acc << 8) + c_101001 + c_10;
+    acc = (acc << 6) + c_10001;
+    acc = (acc << 8) + c_101001;
+    acc = (acc << 6) + c_101001;
+    acc = (acc << 10) + c_100111;
+    acc = (acc << 6) + c_101001 + c_1000;
+    assert(acc == fp.curve_x);
 }
 
 /// Pairs processed in lockstep per Miller loop; bounds the stack state.
 pub const chunk_pairs_max = 8;
 
-const two_inverse = Fp.from_int_comptime((fp.p + 1) / 2);
-
 /// G2 accumulator in homogeneous projective coordinates (x / z, y / z).
-const Accumulator = struct { x: Fp2, y: Fp2, z: Fp2 };
+const Accumulator = struct {
+    x: Fp2,
+    y: Fp2,
+    z: Fp2,
+
+    fn to_jacobian(a: Accumulator) g2.G2 {
+        if (a.z.is_zero()) return g2.G2.infinity;
+        return .{ .x = a.x.mul(a.z), .y = a.y.mul(a.z.square()), .z = a.z };
+    }
+};
 
 /// Line coefficients before scaling by the G1 point: l = c0 yP + c1 xP w + c2 v w.
 const Line = struct { c0: Fp2, c1: Fp2, c2: Fp2 };
 
-fn double_step(state: *Accumulator) Line {
-    const a = state.x.mul(state.y).mul_by_fp(two_inverse);
+fn double_step(state: *Accumulator, degenerate: *bool) Line {
+    const a = state.x.mul(state.y).half();
     const b = state.y.square();
     const c = state.z.square();
     const e = g2.twist_b.mul(c.double().add(c));
     const f = e.double().add(e);
-    const g = b.add(f).mul_by_fp(two_inverse);
+    const g = b.add(f).half();
     const h = state.y.add(state.z).square().sub(b.add(c));
     const i = e.sub(b);
     const j = state.x.square();
@@ -70,11 +86,11 @@ fn double_step(state: *Accumulator) Line {
     state.x = a.mul(b.sub(f));
     state.y = g.square().sub(e_squared.double().add(e_squared));
     state.z = b.mul(h);
-    assert(!state.z.is_zero());
+    if (state.z.is_zero()) degenerate.* = true;
     return .{ .c0 = h.neg(), .c1 = j.double().add(j), .c2 = i };
 }
 
-fn add_step(state: *Accumulator, q: G2Affine) Line {
+fn add_step(state: *Accumulator, q: G2Affine, degenerate: *bool) Line {
     assert(!q.is_infinity);
     const theta = state.y.sub(q.y.mul(state.z));
     const lambda = state.x.sub(q.x.mul(state.z));
@@ -87,6 +103,7 @@ fn add_step(state: *Accumulator, q: G2Affine) Line {
     state.x = lambda.mul(h);
     state.y = theta.mul(g.sub(h)).sub(e.mul(state.y));
     state.z = state.z.mul(e);
+    if (state.z.is_zero()) degenerate.* = true;
     const j = theta.mul(q.x).sub(lambda.mul(q.y));
     return .{ .c0 = lambda, .c1 = theta.neg(), .c2 = j };
 }
@@ -95,12 +112,61 @@ fn evaluate(f: Fp12, line: Line, p: G1Affine) Fp12 {
     return f.mul_by_034(line.c0.mul_by_fp(p.y), line.c1.mul_by_fp(p.x), line.c2);
 }
 
-/// Miller loop product over up to `chunk_pairs_max` pairs, none at infinity.
-pub fn miller_loop(g1_points: []const G1Affine, g2_points: []const G2Affine) Fp12 {
+fn evaluate_batch(
+    acc: Fp12,
+    lines: []const Line,
+    g1_points: []const G1Affine,
+    is_first: bool,
+) Fp12 {
+    assert(lines.len == g1_points.len);
+    var f = acc;
+    var index: usize = 0;
+    while (index + 1 < lines.len) : (index += 2) {
+        const l0 = lines[index];
+        const l1 = lines[index + 1];
+        const p0 = g1_points[index];
+        const p1 = g1_points[index + 1];
+        const pair = Fp12.mul_lines(
+            l0.c0.mul_by_fp(p0.y),
+            l0.c1.mul_by_fp(p0.x),
+            l0.c2,
+            l1.c0.mul_by_fp(p1.y),
+            l1.c1.mul_by_fp(p1.x),
+            l1.c2,
+        );
+        f = if (is_first and index == 0) pair else f.mul_by_01234(pair);
+    }
+    if (index < lines.len) {
+        f = evaluate(f, lines[index], g1_points[index]);
+    }
+    return f;
+}
+
+fn verify_chunk_subgroups(
+    g2_points: []const G2Affine,
+    states: []const Accumulator,
+    degenerate: []const bool,
+) error{PointNotInSubgroup}!void {
+    for (g2_points, 0..) |q, index| {
+        const ok = if (degenerate[index])
+            g2.is_in_subgroup(q)
+        else
+            g2.is_in_subgroup_from_six_x_plus_two(q, states[index].to_jacobian());
+        if (!ok) return error.PointNotInSubgroup;
+    }
+}
+
+fn miller_loop_impl(
+    g1_points: []const G1Affine,
+    g2_points: []const G2Affine,
+    comptime check_subgroup: bool,
+) error{PointNotInSubgroup}!Fp12 {
     assert(g1_points.len == g2_points.len);
     assert(g1_points.len <= chunk_pairs_max);
     var states: [chunk_pairs_max]Accumulator = undefined;
     var negated: [chunk_pairs_max]G2Affine = undefined;
+    var degenerate: [chunk_pairs_max]bool = @splat(false);
+    var lines: [chunk_pairs_max]Line = undefined;
     for (g1_points, g2_points, 0..) |p, q, index| {
         assert(!p.is_infinity and !q.is_infinity);
         states[index] = .{ .x = q.x, .y = q.y, .z = Fp2.one };
@@ -110,41 +176,83 @@ pub fn miller_loop(g1_points: []const G1Affine, g2_points: []const G2Affine) Fp1
     var bit_index: u32 = ate_loop_naf.len - 1;
     while (bit_index > 0) {
         bit_index -= 1;
-        if (bit_index != ate_loop_naf.len - 2) f = f.square();
-        for (g1_points, 0..) |p, index| f = evaluate(f, double_step(&states[index]), p);
+        const is_first = bit_index == ate_loop_naf.len - 2;
+        if (!is_first) f = f.square();
+        for (0..g1_points.len) |index| {
+            lines[index] = double_step(&states[index], &degenerate[index]);
+        }
+        f = evaluate_batch(f, lines[0..g1_points.len], g1_points, is_first);
         const digit = ate_loop_naf[bit_index];
         if (digit == 0) continue;
-        for (g1_points, g2_points, 0..) |p, q, index| {
+        for (g2_points, 0..) |q, index| {
             const addend = if (digit == 1) q else negated[index];
-            f = evaluate(f, add_step(&states[index], addend), p);
+            lines[index] = add_step(&states[index], addend, &degenerate[index]);
         }
+        f = evaluate_batch(f, lines[0..g1_points.len], g1_points, false);
     }
-    // Final additions with psi(Q) and -psi^2(Q).
+    if (check_subgroup) {
+        try verify_chunk_subgroups(
+            g2_points,
+            states[0..g1_points.len],
+            degenerate[0..g1_points.len],
+        );
+    }
     for (g1_points, g2_points, 0..) |p, q, index| {
         const q1 = g2.psi_affine(q);
         const q2 = g2.psi_affine(q1).neg();
-        f = evaluate(f, add_step(&states[index], q1), p);
-        f = evaluate(f, add_step(&states[index], q2), p);
+        const l1 = add_step(&states[index], q1, &degenerate[index]);
+        const l2 = add_step(&states[index], q2, &degenerate[index]);
+        const pair = Fp12.mul_lines(
+            l1.c0.mul_by_fp(p.y),
+            l1.c1.mul_by_fp(p.x),
+            l1.c2,
+            l2.c0.mul_by_fp(p.y),
+            l2.c1.mul_by_fp(p.x),
+            l2.c2,
+        );
+        f = f.mul_by_01234(pair);
     }
     return f;
 }
 
-/// f^x for f in the cyclotomic subgroup.
-fn cyclotomic_pow_x(f: Fp12) Fp12 {
-    const f_inverse = f.conjugate();
-    var result = f;
-    var index: u32 = x_naf.len - 1;
-    assert(x_naf[index] == 1);
-    while (index > 0) {
-        index -= 1;
-        result = result.cyclotomic_square();
-        switch (x_naf[index]) {
-            1 => result = result.mul(f),
-            -1 => result = result.mul(f_inverse),
-            else => {},
-        }
-    }
+/// Miller loop product over up to `chunk_pairs_max` pairs, none at infinity.
+pub fn miller_loop(g1_points: []const G1Affine, g2_points: []const G2Affine) Fp12 {
+    return miller_loop_impl(g1_points, g2_points, false) catch unreachable;
+}
+
+/// Miller loop that also verifies G2 subgroup membership from the `[6x + 2] Q` state.
+pub fn miller_loop_checked(
+    g1_points: []const G1Affine,
+    g2_points: []const G2Affine,
+) error{PointNotInSubgroup}!Fp12 {
+    return miller_loop_impl(g1_points, g2_points, true);
+}
+
+inline fn cyclotomic_square_n(value: Fp12, comptime count: u32) Fp12 {
+    var result = value;
+    for (0..count) |_| result = result.cyclotomic_square();
     return result;
+}
+
+/// f^x for f in the cyclotomic subgroup via a 16-mul addition chain (vs 23 in NAF).
+fn cyclotomic_pow_x(f: Fp12) Fp12 {
+    const x_10 = f.cyclotomic_square();
+    const x_100 = x_10.cyclotomic_square();
+    const x_1000 = x_100.cyclotomic_square();
+    const x_10001 = f.mul(x_1000.cyclotomic_square());
+    const x_10011 = x_10.mul(x_10001);
+    const x_10100 = f.mul(x_10011);
+    const x_11001 = x_1000.mul(x_10001);
+    const x_100111 = x_10011.mul(x_10100);
+    const x_101001 = x_10.mul(x_100111);
+    var res = cyclotomic_square_n(x_10001, 7).mul(x_100).mul(x_11001);
+    res = cyclotomic_square_n(res, 7).mul(x_11001);
+    res = cyclotomic_square_n(res, 8).mul(x_101001).mul(x_10);
+    res = cyclotomic_square_n(res, 6).mul(x_10001);
+    res = cyclotomic_square_n(res, 8).mul(x_101001);
+    res = cyclotomic_square_n(res, 6).mul(x_101001);
+    res = cyclotomic_square_n(res, 10).mul(x_100111);
+    return cyclotomic_square_n(res, 6).mul(x_101001).mul(x_1000);
 }
 
 fn cyclotomic_pow_negative_x(f: Fp12) Fp12 {
@@ -218,6 +326,41 @@ pub const Checker = struct {
     /// True when the product of all pushed pairings is 1.
     pub fn finish(checker: *Checker) bool {
         checker.flush();
+        assert(checker.pending == 0);
+        if (checker.product.is_one()) return true;
+        return final_exponentiation(checker.product).is_one();
+    }
+
+    /// Adds an on-curve pair whose G2 subgroup check is deferred to the Miller loop.
+    pub fn push_checked(
+        checker: *Checker,
+        p: G1Affine,
+        q: G2Affine,
+    ) error{PointNotInSubgroup}!void {
+        assert(p.is_on_curve() and q.is_on_curve());
+        if (p.is_infinity or q.is_infinity) return;
+        assert(checker.pending < chunk_pairs_max);
+        checker.g1_points[checker.pending] = p;
+        checker.g2_points[checker.pending] = q;
+        checker.pending += 1;
+        if (checker.pending == chunk_pairs_max) try checker.flush_checked();
+    }
+
+    fn flush_checked(checker: *Checker) error{PointNotInSubgroup}!void {
+        assert(checker.pending <= chunk_pairs_max);
+        if (checker.pending == 0) return;
+        const count = checker.pending;
+        const loop = try miller_loop_checked(
+            checker.g1_points[0..count],
+            checker.g2_points[0..count],
+        );
+        checker.product = checker.product.mul(loop);
+        checker.pending = 0;
+    }
+
+    /// Verifies deferred G2 subgroups and returns whether the pairing product is 1.
+    pub fn finish_checked(checker: *Checker) error{PointNotInSubgroup}!bool {
+        try checker.flush_checked();
         assert(checker.pending == 0);
         if (checker.product.is_one()) return true;
         return final_exponentiation(checker.product).is_one();
