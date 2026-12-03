@@ -84,6 +84,7 @@ pub fn write_transaction(w: *Writer, envelope: Envelope, context: TransactionCon
         .eip4844 => |signed| try write_eip4844(&object, signed, price),
         .eip7702 => |signed| try write_eip7702(&object, signed, price),
         .eip8130 => |signed| try eip8130.write_fields(&object, signed, price),
+        .pq => |signed| try write_pq(&object, signed, price),
         .deposit => |deposit| try write_deposit(&object, deposit, context),
     }
     if (envelope != .deposit) try object.address("from", context.from);
@@ -186,6 +187,14 @@ fn write_eip7702(object: *Object, signed: tx.Signed(tx.Eip7702), price: ?u128) E
     }
     try object.w.writeByte(']');
     try write_typed_signature(object, signed.signature);
+}
+
+fn write_pq(object: *Object, signed: tx.pq_tx.Signed, price: ?u128) Error!void {
+    try write_dynamic_fee(object, signed.tx, price);
+    try write_to(object, signed.tx.to);
+    try object.quantity("algId", @backingInt(signed.alg_id));
+    try object.data("publicKey", signed.public_key);
+    try object.data("signature", signed.signature);
 }
 
 fn write_deposit(object: *Object, deposit: tx.Deposit, context: TransactionContext) Error!void {

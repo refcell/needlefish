@@ -58,7 +58,7 @@ pub const RejectError = tx.DecodeError || error{Rejected};
 /// the RLP/signature level.
 pub fn check(bytes: []const u8) RejectError!Accepted {
     const envelope = try tx.Envelope.decode(bytes);
-    if (envelope.is_deposit() or envelope == .eip8130) return error.Rejected; // Not Ethereum.
+    if (envelope.is_deposit() or envelope == .eip8130 or envelope == .pq) return error.Rejected;
     const signature = envelope.signature().?;
     if (!signature.is_in_range() or !signature.is_low_s()) return error.Rejected; // EIP-2.
     if (envelope.chain_id()) |id| {

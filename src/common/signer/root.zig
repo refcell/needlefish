@@ -25,7 +25,7 @@ pub fn write_sign_request(
     unsigned: Envelope,
     from: Address,
 ) json.Error!void {
-    assert(unsigned != .deposit and unsigned != .eip8130);
+    assert(unsigned != .deposit and unsigned != .eip8130 and unsigned != .pq);
     try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"eth_signTransaction\",", .{id});
     try w.writeAll("\"params\":[");
     var object = try Object.begin(w);
@@ -45,7 +45,7 @@ pub fn write_sign_request(
             try write_common(&object, signed.tx, .{ .call = signed.tx.to });
             try write_authorizations(&object, signed.tx.authorization_list);
         },
-        .deposit, .eip8130 => unreachable, // Asserted above.
+        .deposit, .eip8130, .pq => unreachable, // Asserted above.
     }
     try object.end();
     try w.writeAll("]}");
@@ -157,9 +157,9 @@ pub const VerifyError = error{
 /// Decodes the signed transaction and checks it against the request. Returns the
 /// verified envelope (borrowing `raw`).
 pub fn verify_signed(raw: []const u8, unsigned: Envelope, expected: Address) VerifyError!Envelope {
-    assert(unsigned != .deposit and unsigned != .eip8130);
+    assert(unsigned != .deposit and unsigned != .eip8130 and unsigned != .pq);
     const signed = Envelope.decode(raw) catch return error.Decode;
-    if (signed == .deposit or signed == .eip8130) return error.ContentMismatch;
+    if (signed == .deposit or signed == .eip8130 or signed == .pq) return error.ContentMismatch;
     const expected_hash = unsigned.signing_hash().?;
     if (!signed.signing_hash().?.eql(expected_hash)) return error.ContentMismatch;
     const recovered = signed.recover_sender(consensus.signature.recover_address) orelse

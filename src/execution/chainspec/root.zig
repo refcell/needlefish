@@ -71,6 +71,9 @@ pub const ChainSpec = struct {
     /// `activation_admin_address`: the built-in chain's Beryl admin, or a genesis file's
     /// `config.activationAdminAddress`).
     activation_admin: ?[20]u8 = null,
+    /// Activation timestamp for post-quantum transactions (0x7a) and EIP-8355 precompiles
+    /// (0x12..0x14); `null` means disabled.
+    post_quantum_time: ?u64 = null,
 
     pub const presets = @import("presets.zig");
 
@@ -86,6 +89,11 @@ pub const ChainSpec = struct {
     pub fn is_upgrade_active(spec: *const ChainSpec, upgrade: Upgrade, timestamp: u64) bool {
         if (spec.mode != .l2) return false;
         const at = spec.upgrades[@backingInt(upgrade)] orelse return false;
+        return timestamp >= at;
+    }
+
+    pub fn is_post_quantum_active(spec: *const ChainSpec, timestamp: u64) bool {
+        const at = spec.post_quantum_time orelse return false;
         return timestamp >= at;
     }
 
@@ -246,6 +254,20 @@ test "chainspec: jovian base fee uses blob gas and min base fee" {
     try testing.expectEqual(@as(u64, 5_000_000_000), try spec.next_base_fee(parent, 2));
     parent.extra_data = &.{};
     try testing.expectError(error.InvalidExtraDataLength, spec.next_base_fee(parent, 2));
+}
+
+test "chainspec: post_quantum_time defaults off and activates at timestamp" {
+    const max_ts = std.math.maxInt(u64);
+    try testing.expect(!ChainSpec.presets.base_mainnet.is_post_quantum_active(max_ts));
+    try testing.expect(!ChainSpec.presets.base_sepolia.is_post_quantum_active(max_ts));
+    try testing.expect(!ChainSpec.presets.base_devnet.is_post_quantum_active(max_ts));
+    try testing.expect(!ChainSpec.presets.l1_dev.is_post_quantum_active(max_ts));
+    var spec = ChainSpec.presets.l1_dev;
+    spec.post_quantum_time = 100;
+    try testing.expect(!spec.is_post_quantum_active(0));
+    try testing.expect(!spec.is_post_quantum_active(99));
+    try testing.expect(spec.is_post_quantum_active(100));
+    try testing.expect(spec.is_post_quantum_active(1_000));
 }
 
 test "chainspec: l1 dev schedule" {

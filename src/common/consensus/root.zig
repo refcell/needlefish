@@ -21,6 +21,7 @@ pub const eip8130 = @import("eip8130.zig");
 pub const eip8130_structure = @import("eip8130_structure.zig");
 pub const eip8130_gas = @import("eip8130_gas.zig");
 pub const eip8130_test = @import("eip8130_test.zig");
+pub const pq_tx = @import("pq_tx.zig");
 
 pub const Signature = signature.Signature;
 pub const Recoverer = signature.Recoverer;
@@ -39,6 +40,8 @@ pub const Eip7702 = tx.Eip7702;
 pub const Deposit = tx.Deposit;
 pub const Envelope = tx.Envelope;
 pub const Signed = tx.Signed;
+pub const PqTx = pq_tx.Unsigned;
+pub const SignedPqTx = pq_tx.Signed;
 pub const Sidecar = sidecar.Sidecar;
 pub const PooledBlobTx = sidecar.PooledBlobTx;
 pub const PooledTx = sidecar.PooledTx;

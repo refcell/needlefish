@@ -32,6 +32,7 @@ test {
     _ = @import("durable_test.zig");
     _ = @import("witness_memory_test.zig");
     _ = @import("history_test.zig");
+    _ = @import("pq_execution_test.zig");
 }
 
 test {

@@ -467,7 +467,7 @@ pub const TxData = union(enum) {
             // Base has no blob transactions: its envelope decoder rejects type 0x03.
             .eip4844 => return error.InvalidTransactionData,
             .eip8130 => |signed| .{ .eip8130 = (try Eip8130.from_signed(signed)).data },
-            .deposit => return error.InvalidTransactionType,
+            .pq, .deposit => return error.InvalidTransactionType,
         };
         assert(tx_data.tx_type() == @backingInt(envelope.tx_type()));
         return tx_data;

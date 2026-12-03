@@ -1036,6 +1036,7 @@ pub const Executor = struct {
             .prevrandao = block.prev_randao,
             .blob_base_fee = blob_base_fee,
             .op = op_rules.context(executor.spec, block.timestamp),
+            .post_quantum_precompiles = executor.spec.is_post_quantum_active(block.timestamp),
         };
     }
 
@@ -1066,6 +1067,9 @@ pub const Executor = struct {
             // Base EIP-8130 account abstraction, from Everest on L2 only.
             const context = op orelse return error.TxTypeNotSupported;
             if (!context.upgrade.at_least(.everest)) return error.TxTypeNotSupported;
+        }
+        if (envelope == .pq and !executor.spec.is_post_quantum_active(block.timestamp)) {
+            return error.TxTypeNotSupported;
         }
         // `tx.eip8130` points into `envelope`, which outlives `transact` below.
         var tx = if (envelope == .eip8130)
@@ -1197,6 +1201,9 @@ pub const Executor = struct {
             },
             .eip7702 => |signed| {
                 tx.authorization_list = try executor.authorizations(signed.tx.authorization_list);
+            },
+            .pq => |signed| {
+                tx.pq_verify_gas = signed.verify_gas_surcharge();
             },
             else => {},
         }

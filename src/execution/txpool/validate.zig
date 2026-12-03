@@ -104,10 +104,14 @@ pub fn validate_known(
     if (envelope.gas_limit() > spec.gas_limit) return error.GasLimitExceeded;
     try check_gas(envelope, spec.spec_at(timestamp));
     if (envelope == .eip4844) try check_sidecar(envelope, pooled.sidecar, spec, timestamp);
-    const signature = envelope.signature().?;
-    if (!signature.is_in_range() or !signature.is_low_s()) return error.InvalidSignature;
-    const sender = known_sender orelse
-        envelope.recover_sender(recoverer) orelse return error.InvalidSignature;
+    const sender = if (envelope == .pq)
+        known_sender orelse envelope.pq.verify_and_sender() orelse return error.InvalidSignature
+    else blk: {
+        const signature = envelope.signature().?;
+        if (!signature.is_in_range() or !signature.is_low_s()) return error.InvalidSignature;
+        break :blk known_sender orelse
+            envelope.recover_sender(recoverer) orelse return error.InvalidSignature;
+    };
     return .{
         .tx = .{
             .hash = envelope.hash(),
@@ -180,6 +184,7 @@ fn check_type(
     switch (envelope) {
         // EIP-8130 is admitted by `eip8130.zig` before this check.
         .deposit, .eip8130 => return error.TxTypeNotSupported,
+        .pq => if (!spec.is_post_quantum_active(timestamp)) return error.TxTypeNotSupported,
         .eip4844 => if (spec.blob_params_at(timestamp) == null) return error.TxTypeNotSupported,
         .eip7702 => |signed| {
             if (!spec.is_ethereum_fork_active(.prague, timestamp)) return error.TxTypeNotSupported;
@@ -275,6 +280,9 @@ pub fn intrinsic_gas(envelope: Envelope, rules: chainspec.Spec) IntrinsicGas {
     gas += @as(u64, access_list.storage_key_count) * 1_900;
     if (envelope == .eip7702) {
         gas += @as(u64, envelope.eip7702.tx.authorization_list.count) * 25_000;
+    }
+    if (envelope == .pq) {
+        gas += envelope.pq.verify_gas_surcharge();
     }
     const prague = @backingInt(rules) >= @backingInt(chainspec.Spec.prague);
     const floor: u64 = if (prague) 21_000 + 10 * (zeros + 4 * non_zeros) else 0;

@@ -49,6 +49,7 @@ pub fn parse_transaction(arena: Allocator, value: Value) ParseError!Transaction 
         .legacy => .{ .legacy = try legacy(object, request) },
         .eip2930, .eip1559, .eip4844, .eip7702 => try signed_typed(tx_type, object, request),
         .eip8130 => .{ .eip8130 = try eip8130(request) },
+        .pq => return error.UnknownType,
         .deposit => .{ .deposit = try deposit(object, request) },
     };
     assert(envelope.tx_type() == tx_type);
@@ -83,7 +84,7 @@ fn signed_typed(
         .eip1559 => .{ .eip1559 = .{ .tx = try eip1559(request), .signature = signature } },
         .eip4844 => .{ .eip4844 = .{ .tx = try eip4844(request), .signature = signature } },
         .eip7702 => .{ .eip7702 = .{ .tx = try eip7702(request), .signature = signature } },
-        .legacy, .eip8130, .deposit => unreachable, // Dispatched by parse_transaction.
+        .legacy, .eip8130, .pq, .deposit => unreachable, // Dispatched by parse_transaction.
     };
 }
 

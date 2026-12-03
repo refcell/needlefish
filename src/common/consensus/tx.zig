@@ -13,6 +13,7 @@ const rlp = @import("../rlp/root.zig");
 const fields = @import("tx_fields.zig");
 const signature_module = @import("signature.zig");
 pub const eip8130 = @import("eip8130.zig");
+pub const pq_tx = @import("pq_tx.zig");
 const Address = primitives.Address;
 const B256 = primitives.B256;
 const Encoder = rlp.Encoder;
@@ -32,6 +33,8 @@ pub const TxType = enum(u8) {
     eip7702 = 0x04,
     /// Base account abstraction (Everest).
     eip8130 = 0x79,
+    /// Algorithm-agile native post-quantum transaction.
+    pq = 0x7a,
     deposit = 0x7e,
 };
 
@@ -245,7 +248,7 @@ fn tx_type_of(comptime T: type) TxType {
     };
 }
 
-pub const DecodeError = rlp.Error || error{
+pub const DecodeError = rlp.Error || pq_tx.DecodeError || error{
     UnknownTxType,
     /// Legacy `v` that is neither 27/28 nor a valid EIP-155 value.
     InvalidV,
@@ -324,6 +327,7 @@ pub const Envelope = union(TxType) {
     eip4844: Signed(Eip4844),
     eip7702: Signed(Eip7702),
     eip8130: eip8130.Signed,
+    pq: pq_tx.Signed,
     deposit: Deposit,
 
     pub fn tx_type(envelope: Envelope) TxType {
@@ -336,6 +340,7 @@ pub const Envelope = union(TxType) {
             .legacy => |signed| rlp.list_length(legacy_payload_length(signed.tx, signed.signature)),
             .deposit => |tx| 1 + rlp.list_length(typed_payload_length(tx, null)),
             .eip8130 => |signed| signed.encoded_length(),
+            .pq => |signed| signed.encoded_length(),
             inline else => |signed| 1 + rlp.list_length(
                 typed_payload_length(signed.tx, signed.signature),
             ),
@@ -349,6 +354,7 @@ pub const Envelope = union(TxType) {
             .legacy => |signed| encode_legacy(encoder, signed.tx, signed.signature),
             .deposit => |tx| encode_typed(encoder, .deposit, tx, null),
             .eip8130 => |signed| signed.encode(encoder),
+            .pq => |signed| signed.encode(encoder),
             inline else => |signed| encode_typed(
                 encoder,
                 tx_type_of(@TypeOf(signed.tx)),
@@ -390,6 +396,7 @@ pub const Envelope = union(TxType) {
             .eip4844 => .{ .eip4844 = try decode_typed(Eip4844, payload) },
             .eip7702 => .{ .eip7702 = try decode_typed(Eip7702, payload) },
             .eip8130 => .{ .eip8130 = try eip8130.Signed.decode_payload(payload) },
+            .pq => .{ .pq = try pq_tx.Signed.decode_payload(payload) },
             .deposit => .{ .deposit = try rlp.decode_exact(Deposit, payload) },
         };
     }
@@ -419,6 +426,7 @@ pub const Envelope = union(TxType) {
             .legacy => |signed| encode_legacy(&encoder, signed.tx, null),
             .deposit => return null,
             .eip8130 => |signed| return signed.tx.sender_signature_hash(),
+            .pq => |signed| return signed.signing_hash(),
             inline else => |signed| {
                 encode_typed(&encoder, tx_type_of(@TypeOf(signed.tx)), signed.tx, null);
             },
@@ -426,10 +434,10 @@ pub const Envelope = union(TxType) {
         return sink.final();
     }
 
-    /// The secp256k1 signature; null for deposits and EIP-8130 (auth blobs).
+    /// The secp256k1 signature; null for deposits, EIP-8130 (auth blobs), and PQ (0x7a).
     pub fn signature(envelope: Envelope) ?Signature {
         return switch (envelope) {
-            .deposit, .eip8130 => null,
+            .deposit, .eip8130, .pq => null,
             inline else => |signed| signed.signature,
         };
     }
@@ -439,6 +447,7 @@ pub const Envelope = union(TxType) {
         switch (envelope) {
             .deposit => |tx| return tx.from,
             .eip8130 => |signed| return signed.recover_sender(recoverer),
+            .pq => |signed| return signed.verify_and_sender(),
             else => {},
         }
         const sig = envelope.signature().?;
@@ -554,7 +563,7 @@ pub fn sign(
     var envelope = @unionInit(Envelope, @tagName(tx_type_of(T)), .{ .tx = tx, .signature = zero });
     const sig = try signature_module.sign(private_key, envelope.signing_hash().?);
     switch (envelope) {
-        .deposit, .eip8130 => unreachable, // tx_type_of rejects both at comptime.
+        .deposit, .eip8130, .pq => unreachable, // tx_type_of rejects them at comptime.
         inline else => |*signed| signed.signature = sig,
     }
     return envelope;

@@ -30,6 +30,8 @@ pub const TxType = enum(u8) {
     eip7702 = 4,
     /// Base EIP-8130 account abstraction (Everest); runs in `eip8130_execute`.
     eip8130 = 0x79,
+    /// Algorithm-agile native post-quantum transaction.
+    pq = 0x7a,
     deposit = 0x7e,
 };
 
@@ -75,6 +77,8 @@ pub const TxEnv = struct {
     is_system_transaction: bool = false,
     /// EIP-8130: the signed transaction; `envelope` must carry its EIP-2718 encoding.
     eip8130: ?*const eip8130.Signed = null,
+    /// Native PQ transaction (0x7a): EIP-8355-aligned signature verification surcharge.
+    pq_verify_gas: u64 = 0,
     /// An unsigned call (eth_call, eth_simulateV1): a sender with code may call, as geth
     /// and reth allow. EIP-3607 rejects it only for signed transactions.
     skip_sender_code_check: bool = false,
@@ -166,6 +170,10 @@ pub fn intrinsic_gas(comptime fork: Fork, tx: *const TxEnv) Intrinsic {
         total += gas.access_list_storage_key * @as(u64, item.storage_keys.len);
     }
     total += gas.per_empty_account * @as(u64, tx.authorization_list.len);
+    if (tx.tx_type == .pq) {
+        assert(tx.pq_verify_gas >= 6_500);
+        total += tx.pq_verify_gas;
+    }
     var floor: u64 = 0;
     if (fork.at_least(.prague)) {
         const tokens = zero_bytes + nonzero_bytes * gas.floor_tokens_per_nonzero_byte;
@@ -219,6 +227,7 @@ fn type_supported(comptime fork: Fork, tx_type: TxType) bool {
         .eip4844 => fork.at_least(.cancun),
         .eip7702 => fork.at_least(.prague),
         .eip8130 => false, // Never validated here: dispatched to `eip8130_execute`.
+        .pq => fork.at_least(.london),
         .deposit => true, // Gated on `BlockEnv.op` in `transact_deposit`.
     };
 }
@@ -226,6 +235,7 @@ fn type_supported(comptime fork: Fork, tx_type: TxType) bool {
 /// Checks that need no state.
 fn validate_env(comptime fork: Fork, evm: *const Evm, tx: *const TxEnv) ?Invalid {
     if (!type_supported(fork, tx.tx_type)) return .type_not_supported;
+    if (tx.tx_type == .pq and !evm.block.post_quantum_precompiles) return .type_not_supported;
     if (fork.at_least(.osaka) and !tx.disable_tx_gas_cap and tx.gas_limit > tx_gas_limit_cap) {
         return .gas_cap_exceeded;
     }
