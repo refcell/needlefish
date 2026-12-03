@@ -89,6 +89,14 @@ pub fn signer_fingerprint(public_key_bytes: []const u8) [32]u8 {
     return digest;
 }
 
+/// Returns the algorithm-bound SHA3-256 fingerprint of an encoded public key.
+pub fn signer_fingerprint_for(alg_id: AlgorithmId, public_key_bytes: []const u8) [32]u8 {
+    assert(public_key_bytes.len > 0);
+    const digest = signature.fingerprint_for(alg_id, public_key_bytes);
+    assert(digest.len == 32);
+    return digest;
+}
+
 /// Extracts and validates the `state_root` from a serialized `snapshot.zig` body header.
 pub fn extract_snapshot_state_root(snapshot_body: []const u8) Error![32]u8 {
     if (snapshot_body.len < snapshot_header_min_length) return error.InvalidSnapshotBody;
@@ -285,7 +293,7 @@ pub fn verify_snapshot(
 ) Error!VerifiedSnapshot {
     const parsed = try parse_manifest(manifest_bytes);
     if (parsed.chain_id != expected_chain_id) return error.ChainIdMismatch;
-    const got_fp = signer_fingerprint(parsed.pk);
+    const got_fp = signature.fingerprint_for(parsed.alg_id, parsed.pk);
     if (!std.crypto.timing_safe.eql([32]u8, got_fp, expected_signer_fingerprint)) {
         return error.SignerMismatch;
     }
@@ -335,9 +343,13 @@ pub fn load_verified(
         expected_signer_fingerprint,
     );
     var source: snapshot.BufferSource = .{ .buffer = snapshot_body };
-    try snapshot.load(state, &source, scratch);
+    snapshot.load(state, &source, scratch) catch |err| {
+        return if (err == error.RootMismatch) error.StateRootMismatch else err;
+    };
     const loaded_root = try state.state_root();
-    assert(std.mem.eql(u8, &loaded_root, &verified.state_root));
+    if (!std.mem.eql(u8, &loaded_root, &verified.state_root)) {
+        return error.StateRootMismatch;
+    }
     return verified;
 }
 
@@ -439,7 +451,7 @@ test "pq_snapshot: CNSA 2.0 LMS signs checkpoints, advances leaves, and rejects 
     const seed: [Lms.seed_length]u8 = @splat(0x73);
     var kp = Lms.keygen(&id, &seed);
     defer kp.state.zeroize();
-    const fp = signer_fingerprint(&kp.public_key);
+    const fp = signer_fingerprint_for(.lms_sha256_m24_h5_w4, &kp.public_key);
     const rand_c: [Lms.randomizer_length]u8 = @splat(0x99);
     var manifest_buf: [max_manifest_length]u8 = undefined;
     const manifest = try sign_snapshot_lms(
@@ -486,6 +498,46 @@ test "pq_snapshot: CNSA 2.0 LMS signs checkpoints, advances leaves, and rejects 
     try testing.expectError(
         error.NonPostQuantumAlgorithm,
         verify_snapshot(downgrade[0..manifest.len], snap.body, 8453, fp),
+    );
+}
+
+test "pq_snapshot: load_verified returns StateRootMismatch on forged header root" {
+    const S = signature.MlDsa44;
+    const body_buf = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(body_buf);
+    const scratch = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(scratch);
+    const snap = try build_test_snapshot_body(testing.allocator, 0x5049_0003, body_buf);
+    const seed: [S.seed_length]u8 = @splat(0x37);
+    const kp = S.keygen_deterministic(&seed);
+    const fp = S.public_key_fingerprint(&kp.public_key);
+    var manifest_buf: [max_manifest_length]u8 = undefined;
+
+    // Forge header state_root (bytes 6..38) and validly sign the forged body: verify_snapshot
+    // passes, then load_verified must return StateRootMismatch cleanly instead of panicking.
+    body_buf[6] ^= 0xff;
+    const forged_manifest = try sign_snapshot(
+        S,
+        &kp.secret_key,
+        &kp.public_key,
+        8453,
+        200,
+        snap.body,
+        null,
+        &manifest_buf,
+    );
+    var loaded = try State.init(testing.allocator, test_state_config);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectError(
+        error.StateRootMismatch,
+        load_verified(&loaded, forged_manifest, snap.body, 8453, fp, scratch),
+    );
+
+    // Restore real body so manifest state_root mismatches embedded header root in verify_snapshot.
+    body_buf[6] ^= 0xff;
+    try testing.expectError(
+        error.StateRootMismatch,
+        verify_snapshot(forged_manifest, snap.body, 8453, fp),
     );
 }
 

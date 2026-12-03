@@ -49,7 +49,7 @@ pub fn parse_transaction(arena: Allocator, value: Value) ParseError!Transaction 
         .legacy => .{ .legacy = try legacy(object, request) },
         .eip2930, .eip1559, .eip4844, .eip7702 => try signed_typed(tx_type, object, request),
         .eip8130 => .{ .eip8130 = try eip8130(request) },
-        .pq => return error.UnknownType,
+        .pq => .{ .pq = try pq(arena, object, request) },
         .deposit => .{ .deposit = try deposit(object, request) },
     };
     assert(envelope.tx_type() == tx_type);
@@ -227,6 +227,41 @@ fn eip8130(request: Request) ParseError!consensus.eip8130.Signed {
     };
 }
 
+fn pq(
+    arena: Allocator,
+    object: std.json.ObjectMap,
+    request: Request,
+) ParseError!consensus.pq_tx.Signed {
+    const base = try eip1559(request);
+    const alg_byte = try quantity(u8, try required(object, "algId"));
+    const alg_id = consensus.pq_tx.AlgorithmId.from_byte(alg_byte) orelse {
+        return error.InvalidSignature;
+    };
+    if (!alg_id.is_post_quantum() or alg_id.is_stateful()) return error.InvalidSignature;
+    const public_key = try request_module.data_of(arena, try required(object, "publicKey"));
+    const signature = try request_module.data_of(arena, try required(object, "signature"));
+    if (public_key.len != alg_id.public_key_length()) return error.InvalidSignature;
+    if (signature.len != alg_id.signature_length()) return error.InvalidSignature;
+    assert(alg_id.is_post_quantum() and !alg_id.is_stateful());
+    assert(public_key.len == alg_id.public_key_length());
+    return .{
+        .tx = .{
+            .chain_id = base.chain_id,
+            .nonce = base.nonce,
+            .max_priority_fee_per_gas = base.max_priority_fee_per_gas,
+            .max_fee_per_gas = base.max_fee_per_gas,
+            .gas_limit = base.gas_limit,
+            .to = base.to,
+            .value = base.value,
+            .input = base.input,
+            .access_list = base.access_list,
+        },
+        .alg_id = alg_id,
+        .public_key = public_key,
+        .signature = signature,
+    };
+}
+
 /// `mint` and `isSystemTx` default to zero/false like op-alloy.
 fn deposit(object: std.json.ObjectMap, request: Request) ParseError!tx.Deposit {
     const system = field(object, "isSystemTx");
@@ -241,4 +276,54 @@ fn deposit(object: std.json.ObjectMap, request: Request) ParseError!tx.Deposit {
         .is_system_transaction = if (system) |flag| flag.bool else false,
         .input = try need([]const u8, request.input),
     };
+}
+
+const testing = std.testing;
+const rpc_root = @import("root.zig");
+const scheme = @import("../crypto/scheme/root.zig");
+
+test "rpc types: 0x7a PQ transaction write and parse round-trip" {
+    const schemes = .{ scheme.signature.MlDsa44, scheme.signature.HybridSecp256k1MlDsa87 };
+    const wire_buf = try testing.allocator.alloc(u8, 16_384);
+    defer testing.allocator.free(wire_buf);
+    const reenc_buf = try testing.allocator.alloc(u8, 16_384);
+    defer testing.allocator.free(reenc_buf);
+    const json_buf = try testing.allocator.alloc(u8, 32_768);
+    defer testing.allocator.free(json_buf);
+    inline for (schemes, 0..) |S, idx| {
+        var seed: [S.seed_length]u8 = undefined;
+        for (&seed, 0..) |*b, i| b.* = @truncate(i *% 17 +% idx +% 3);
+        const kp = S.keygen_deterministic(&seed);
+        const unsigned: consensus.pq_tx.Unsigned = .{
+            .chain_id = 8453,
+            .nonce = idx + 1,
+            .max_priority_fee_per_gas = 1_000_000_000,
+            .max_fee_per_gas = 20_000_000_000,
+            .gas_limit = 100_000,
+            .to = .{ .call = Address.comptime_hex("4200000000000000000000000000000000000006") },
+            .value = 42_000,
+            .input = &.{ 0xde, 0xad, 0xbe, 0xef },
+            .access_list = .empty,
+        };
+        const encoded = try consensus.pq_tx.sign_with(S, unsigned, &kp, null, wire_buf);
+        const envelope = try tx.Envelope.decode(encoded);
+        const sender = envelope.pq.verify_and_sender() orelse return error.TestUnexpectedResult;
+        var w: std.Io.Writer = .fixed(json_buf);
+        try rpc_root.write_transaction(&w, envelope, .{
+            .hash = envelope.hash(),
+            .from = sender,
+        });
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const parsed_json = try std.json.parseFromSliceLeaky(
+            Value,
+            arena.allocator(),
+            w.buffered(),
+            .{},
+        );
+        const parsed_tx = try parse_transaction(arena.allocator(), parsed_json);
+        try testing.expect(parsed_tx.hash.eql(envelope.hash()));
+        try testing.expectEqual(S.algorithm_id, parsed_tx.envelope.pq.alg_id);
+        try testing.expectEqualSlices(u8, encoded, parsed_tx.envelope.encode_to(reenc_buf));
+    }
 }

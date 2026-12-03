@@ -31,6 +31,7 @@ pub const signing_namespace: []const u8 = "needlefish-pq-tx-v1";
 pub const DecodeError = rlp.Error || error{
     UnknownPqAlgorithm,
     ClassicalAlgorithmNotAllowed,
+    UnsupportedPqAlgorithm,
     InvalidPqPublicKeyLength,
     InvalidPqSignatureLength,
 };
@@ -142,9 +143,10 @@ pub const Signed = struct {
         try items.finish();
         const alg_id = AlgorithmId.from_byte(alg_byte) orelse return error.UnknownPqAlgorithm;
         if (!alg_id.is_post_quantum()) return error.ClassicalAlgorithmNotAllowed;
+        if (alg_id.is_stateful()) return error.UnsupportedPqAlgorithm;
         if (public_key.len != alg_id.public_key_length()) return error.InvalidPqPublicKeyLength;
         if (signature.len != alg_id.signature_length()) return error.InvalidPqSignatureLength;
-        assert(alg_id.is_post_quantum());
+        assert(alg_id.is_post_quantum() and !alg_id.is_stateful());
         assert(public_key.len == alg_id.public_key_length());
         return .{
             .tx = tx,
@@ -181,6 +183,7 @@ pub const Signed = struct {
     /// Verifies the post-quantum signature via `DynamicVerifier` and derives the sender address.
     pub fn verify_and_sender(signed: *const Signed) ?Address {
         if (!signed.alg_id.is_post_quantum()) return null;
+        if (signed.alg_id.is_stateful()) return null;
         if (signed.public_key.len != signed.alg_id.public_key_length()) return null;
         if (signed.signature.len != signed.alg_id.signature_length()) return null;
         const digest = signed.signing_hash();
@@ -222,6 +225,7 @@ pub fn sign_with(
         scheme.signature.validate(S);
         assert(S.is_post_quantum);
         assert(S.algorithm_id.is_post_quantum());
+        assert(!S.algorithm_id.is_stateful());
     }
     const digest = unsigned.signing_hash(S.algorithm_id, &kp.public_key);
     const sig = try S.sign_namespaced(&kp.secret_key, signing_namespace, &digest.bytes, noise);
@@ -338,6 +342,32 @@ test "pq_tx: rejects classical alg_id, unknown alg_id, length mismatch, and tamp
     unk_enc.bytes(&fake_pk);
     unk_enc.bytes(&fake_sig);
     try testing.expectError(error.UnknownPqAlgorithm, Signed.decode(unk_enc.written()));
+}
+
+test "pq_tx: rejects stateful LMS algorithms (0x30, 0x31) at decode time" {
+    const stateful_algs = [_]AlgorithmId{
+        .lms_sha256_m24_h5_w4,
+        .lms_sha256_m24_h10_w4,
+    };
+    var wire_buf: [4096]u8 = undefined;
+    var pk_buf: [64]u8 = @splat(0xaa);
+    var sig_buf: [2048]u8 = @splat(0xbb);
+    for (stateful_algs) |alg_id| {
+        const pk = pk_buf[0..alg_id.public_key_length()];
+        const sig = sig_buf[0..alg_id.signature_length()];
+        const alg_byte: u8 = @backingInt(alg_id);
+        const unsigned = sample_unsigned(0);
+        const payload_len = rlp.codec.fields_length(unsigned) +
+            rlp.int_length(alg_byte) + rlp.bytes_length(pk) + rlp.bytes_length(sig);
+        var enc = Encoder.init(&wire_buf);
+        enc.raw(&.{tx_type});
+        enc.list_header(payload_len);
+        rlp.codec.encode_fields(&enc, unsigned);
+        enc.int(alg_byte);
+        enc.bytes(pk);
+        enc.bytes(sig);
+        try testing.expectError(error.UnsupportedPqAlgorithm, Signed.decode(enc.written()));
+    }
 }
 
 test "pq_tx: algorithm substitution attack fails decode or verification" {

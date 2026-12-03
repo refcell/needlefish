@@ -146,6 +146,19 @@ pub fn derive_pq_address(alg_id: AlgorithmId, public_key_bytes: []const u8) [20]
     return digest[12..32].*;
 }
 
+/// Algorithm-bound 32-byte public key fingerprint:
+/// `SHA3-256("needlefish-pk-fp-v1:" || alg_id || public_key_bytes)`.
+pub fn fingerprint_for(alg_id: AlgorithmId, public_key_bytes: []const u8) [32]u8 {
+    assert(public_key_bytes.len > 0);
+    var h = shake.Sha3_256.Hasher.init();
+    h.update("needlefish-pk-fp-v1:");
+    h.update(&[_]u8{@backingInt(alg_id)});
+    h.update(public_key_bytes);
+    const digest = h.final();
+    assert(digest.len == 32);
+    return digest;
+}
+
 fn namespaced_digest(namespace: []const u8, message: []const u8) [32]u8 {
     assert(namespace.len <= namespace_length_max);
     var len_be: [2]u8 = undefined;
@@ -206,9 +219,7 @@ pub const Secp256k1 = struct {
     }
 
     pub fn public_key_fingerprint(public_key: *const PublicKey) [32]u8 {
-        const digest = shake.sha3_256(public_key);
-        assert(digest.len == 32);
-        return digest;
+        return fingerprint_for(algorithm_id, public_key);
     }
 
     pub fn sign_namespaced(
@@ -221,10 +232,12 @@ pub const Secp256k1 = struct {
         if (namespace.len > namespace_length_max) return error.NamespaceTooLong;
         const digest = namespaced_digest(namespace, message);
         const sig = secp256k1.sign(secret_key.*, digest) catch return error.InvalidSecretKey;
+        if (sig.recovery_id > 1) return error.InvalidSignature;
         var out: Signature = undefined;
         out[0..32].* = sig.r;
         out[32..64].* = sig.s;
         out[64] = sig.recovery_id;
+        assert(out[64] <= 1);
         assert(secp256k1.is_low_s(out[32..64].*));
         return out;
     }
@@ -236,14 +249,22 @@ pub const Secp256k1 = struct {
         signature: *const Signature,
     ) bool {
         if (namespace.len > namespace_length_max) return false;
-        if (signature[64] > 3) return false;
-        const uncompressed = secp256k1.decompress_public_key(public_key) orelse return false;
+        if (signature[64] > 1) return false;
+        if (public_key[0] != 0x02 and public_key[0] != 0x03) return false;
         const r = signature[0..32].*;
         const s = signature[32..64].*;
         if (!secp256k1.is_low_s(s)) return false;
         const digest = namespaced_digest(namespace, message);
         assert(digest.len == 32);
-        return secp256k1.verify(digest, r, s, &uncompressed);
+        const recovered = secp256k1.ecrecover(
+            digest,
+            @intCast(signature[64]),
+            r,
+            s,
+        ) orelse return false;
+        const rec_compressed = secp256k1.compress_public_key(&recovered) orelse return false;
+        assert(rec_compressed[0] == 0x02 or rec_compressed[0] == 0x03);
+        return std.crypto.timing_safe.eql([33]u8, rec_compressed, public_key.*);
     }
 };
 
@@ -280,9 +301,7 @@ pub fn MlDsaScheme(comptime Dsa: type, comptime alg_id: AlgorithmId) type {
         }
 
         pub fn public_key_fingerprint(public_key: *const PublicKey) [32]u8 {
-            const digest = shake.sha3_256(public_key);
-            assert(digest.len == 32);
-            return digest;
+            return fingerprint_for(algorithm_id, public_key);
         }
 
         pub fn sign_namespaced(
@@ -375,10 +394,12 @@ pub fn Hybrid(comptime Classical: type, comptime Pq: type, comptime alg_id: Algo
         }
 
         pub fn keygen_deterministic(seed: *const [seed_length]u8) KeyPair {
-            const c_kp = Classical.keygen_deterministic(seed[0..Classical.seed_length]);
-            const pq_kp = PostQuantum.keygen_deterministic(
+            var c_kp = Classical.keygen_deterministic(seed[0..Classical.seed_length]);
+            defer std.crypto.secureZero(u8, &c_kp.secret_key);
+            var pq_kp = PostQuantum.keygen_deterministic(
                 seed[Classical.seed_length..][0..PostQuantum.seed_length],
             );
+            defer std.crypto.secureZero(u8, &pq_kp.secret_key);
             var pk: PublicKey = undefined;
             pk[0..c_pk_len].* = c_kp.public_key;
             pk[c_pk_len..].* = pq_kp.public_key;
@@ -396,9 +417,7 @@ pub fn Hybrid(comptime Classical: type, comptime Pq: type, comptime alg_id: Algo
         }
 
         pub fn public_key_fingerprint(public_key: *const PublicKey) [32]u8 {
-            const digest = shake.sha3_256(public_key);
-            assert(digest.len == 32);
-            return digest;
+            return fingerprint_for(algorithm_id, public_key);
         }
 
         pub fn sign_namespaced(
@@ -412,7 +431,8 @@ pub fn Hybrid(comptime Classical: type, comptime Pq: type, comptime alg_id: Algo
             const pq_sk = secret_key[c_sk_len..][0..pq_sk_len];
             const c_pk = secret_key[c_sk_len + pq_sk_len ..][0..c_pk_len];
             const c_sig = try Classical.sign_namespaced(c_sk, namespace, message, noise);
-            const bound = pq_binding_digest(c_pk, namespace, message);
+            var bound = pq_binding_digest(c_pk, namespace, message);
+            defer std.crypto.secureZero(u8, &bound);
             const pq_sig = try PostQuantum.sign_namespaced(pq_sk, namespace, &bound, noise);
             var out: Signature = undefined;
             out[0..c_sig_len].* = c_sig;
@@ -660,6 +680,61 @@ test "scheme/signature: hybrid combinator rejects single-component forgery" {
     try testing.expect(batch.verify_all());
     try batch.add(&kp.public_key, "block-v1", "payload", &bad_pq);
     try testing.expect(!batch.verify_all());
+}
+
+test "scheme/signature: strict recovery_id eliminates secp256k1 and hybrid malleability" {
+    const s_seed: [Secp256k1.seed_length]u8 = @splat(0x71);
+    const s_kp = Secp256k1.keygen_deterministic(&s_seed);
+    const s_sig = try Secp256k1.sign_namespaced(&s_kp.secret_key, "malleability-v1", "msg", null);
+    try testing.expect(s_sig[64] <= 1);
+    try testing.expect(Secp256k1.verify_namespaced(
+        &s_kp.public_key,
+        "malleability-v1",
+        "msg",
+        &s_sig,
+    ));
+    for (0..256) |alt_usize| {
+        const alt: u8 = @intCast(alt_usize);
+        if (alt == s_sig[64]) continue;
+        var mutated = s_sig;
+        mutated[64] = alt;
+        try testing.expect(!Secp256k1.verify_namespaced(
+            &s_kp.public_key,
+            "malleability-v1",
+            "msg",
+            &mutated,
+        ));
+    }
+
+    const H = HybridSecp256k1MlDsa87;
+    const h_seed: [H.seed_length]u8 = @splat(0x82);
+    const h_kp = H.keygen_deterministic(&h_seed);
+    const h_sig = try H.sign_namespaced(&h_kp.secret_key, "malleability-v1", "msg", null);
+    try testing.expect(h_sig[64] <= 1);
+    try testing.expect(H.verify_namespaced(&h_kp.public_key, "malleability-v1", "msg", &h_sig));
+    for (0..256) |alt_usize| {
+        const alt: u8 = @intCast(alt_usize);
+        if (alt == h_sig[64]) continue;
+        var mutated = h_sig;
+        mutated[64] = alt;
+        try testing.expect(!H.verify_namespaced(
+            &h_kp.public_key,
+            "malleability-v1",
+            "msg",
+            &mutated,
+        ));
+    }
+
+    // Algorithm-bound fingerprints distinguish identical raw key bytes across AlgorithmIds.
+    const fp_c = Secp256k1.public_key_fingerprint(&s_kp.public_key);
+    const fp_c_direct = fingerprint_for(.secp256k1, &s_kp.public_key);
+    const fp_other = fingerprint_for(.ml_dsa_44, &s_kp.public_key);
+    try testing.expectEqual(fp_c_direct, fp_c);
+    try testing.expect(!std.mem.eql(u8, &fp_c, &fp_other));
+    try testing.expectEqual(
+        fingerprint_for(H.algorithm_id, &h_kp.public_key),
+        H.public_key_fingerprint(&h_kp.public_key),
+    );
 }
 
 fn fuzz_dynamic_verifier(_: void, input: []const u8) anyerror!void {

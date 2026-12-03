@@ -221,9 +221,17 @@ pub const Sha3MerkleCommitment = struct {
         proof: *const Proof,
     ) bool {
         if (commitment.data_length > max_data_bytes) return false;
-        if (commitment.chunk_count == 0 or commitment.chunk_count > max_chunks) return false;
+        if (commitment.chunk_count != chunks_for_len(commitment.data_length)) return false;
         if (chunk_index >= commitment.chunk_count or proof.chunk_index != chunk_index) return false;
-        if (chunk_data.len > chunk_bytes or proof.depth > max_depth) return false;
+        if (proof.depth > max_depth) return false;
+        assert(commitment.data_length == 0 or
+            @as(usize, chunk_index) * chunk_bytes < commitment.data_length);
+        const expected_len: usize = if (commitment.data_length == 0)
+            0
+        else
+            @min(chunk_bytes, @as(usize, commitment.data_length) -
+                @as(usize, chunk_index) * chunk_bytes);
+        if (chunk_data.len != expected_len) return false;
         const expected_width = next_pow2(commitment.chunk_count);
         if ((@as(u16, 1) << @intCast(proof.depth)) != expected_width) return false;
         var current = leaf_hash(chunk_index, commitment.data_length, chunk_data);
@@ -296,6 +304,54 @@ test "scheme/commitment: SHA3-256 Merkle commits, proves every chunk, and reject
             }
         }
     }
+}
+
+test "scheme/commitment: verify_chunk rejects inflated chunk_count and wrong chunk_data length" {
+    const len: usize = 2 * Sha3MerkleCommitment.chunk_bytes + 100;
+    var data: [len]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    const comm = try Sha3MerkleCommitment.commit(&data);
+    try testing.expectEqual(@as(u16, 3), comm.chunk_count);
+    const proof0 = try Sha3MerkleCommitment.prove_chunk(&data, 0);
+    const proof2 = try Sha3MerkleCommitment.prove_chunk(&data, 2);
+    const chunk0 = data[0..Sha3MerkleCommitment.chunk_bytes];
+    const chunk2 = data[2 * Sha3MerkleCommitment.chunk_bytes ..];
+    try testing.expect(Sha3MerkleCommitment.verify_chunk(comm, 0, chunk0, &proof0));
+    try testing.expect(Sha3MerkleCommitment.verify_chunk(comm, 2, chunk2, &proof2));
+
+    // Inflated chunk_count (4 instead of 3) must be rejected even with matching depth=2.
+    var inflated = comm;
+    inflated.chunk_count = 4;
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(inflated, 0, chunk0, &proof0));
+    var pad_proof = proof2;
+    pad_proof.chunk_index = 3;
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(inflated, 3, &.{}, &pad_proof));
+
+    // Deflated chunk_count (2 instead of 3) must be rejected.
+    var deflated = comm;
+    deflated.chunk_count = 2;
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(deflated, 0, chunk0, &proof0));
+
+    // Wrong-length chunk_data (shorter than expected on full or final chunk) must be rejected.
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(
+        comm,
+        0,
+        chunk0[0 .. chunk0.len - 1],
+        &proof0,
+    ));
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(
+        comm,
+        2,
+        chunk2[0 .. chunk2.len - 1],
+        &proof2,
+    ));
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(comm, 2, chunk0, &proof2));
+
+    // Empty payload (data_length == 0) must reject non-empty chunk_data.
+    const empty_comm = try Sha3MerkleCommitment.commit(&.{});
+    const empty_proof = try Sha3MerkleCommitment.prove_chunk(&.{}, 0);
+    try testing.expect(Sha3MerkleCommitment.verify_chunk(empty_comm, 0, &.{}, &empty_proof));
+    try testing.expect(!Sha3MerkleCommitment.verify_chunk(empty_comm, 0, &.{0x00}, &empty_proof));
 }
 
 fn fuzz_commitment(_: void, input: []const u8) anyerror!void {

@@ -356,6 +356,7 @@ pub fn PqRlpx(comptime Kem: type, comptime Signer: type) type {
             /// and derives the `rlpx.Session`.
             pub fn finish(self: *Initiator, ack_bytes: []const u8) Error!rlpx.Session {
                 assert(self.started and !self.finished);
+                defer self.scrub();
                 const ack = try decode_ack(ack_bytes);
                 if (!std.crypto.timing_safe.eql(
                     Signer.PublicKey,
@@ -387,7 +388,6 @@ pub fn PqRlpx(comptime Kem: type, comptime Signer: type) type {
 
                 const ack_hash = Sha3_256.hash(ack_bytes);
                 const session = derive_session(&shared_secret, &self.auth_hash, &ack_hash, true);
-                self.scrub();
                 self.finished = true;
                 assert(self.finished);
                 return session;
@@ -698,6 +698,7 @@ test "pq_rlpx: active MITM tampering of every Auth and Ack field fails" {
         error.InvalidHandshake,
         initiator.finish(resp.ack[0 .. Suite.ack_length - 1]),
     );
+    try testing.expect(std.mem.allEqual(u8, &initiator.ephemeral_kem_secret, 0));
     initiator.scrub();
 }
 

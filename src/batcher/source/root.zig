@@ -15,12 +15,20 @@ const primitives = @import("../../common/primitives/root.zig");
 const protocol = @import("../../consensus/protocol/root.zig");
 const l1_info = @import("../../consensus/protocol/l1_info.zig");
 const rlp = @import("../../common/rlp/root.zig");
+const scheme = @import("../../common/crypto/scheme/root.zig");
 
 const B256 = primitives.B256;
 const Address = primitives.Address;
 const BlockId = protocol.BlockId;
 
 pub const deposit_tx_type = 0x7e;
+const pq_public_key_max: usize = scheme.signature.HybridSecp256k1MlDsa87.public_key_length;
+const pq_signature_max: usize = scheme.signature.HybridSecp256k1MlDsa87.signature_length;
+
+comptime {
+    assert(pq_public_key_max >= scheme.signature.MlDsa87.public_key_length);
+    assert(pq_signature_max >= scheme.signature.MlDsa87.signature_length);
+}
 
 pub const L2Block = struct {
     number: u64,
@@ -58,6 +66,8 @@ pub const Decoder = struct {
     spans: [][]const u8,
     input_scratch: []u8,
     access_list_scratch: []u8,
+    pq_pk_scratch: []u8,
+    pq_sig_scratch: []u8,
 
     pub fn init(allocator: std.mem.Allocator, limits: Limits) !Decoder {
         assert(limits.tx_count_max > 0);
@@ -68,12 +78,18 @@ pub const Decoder = struct {
         const input_scratch = try allocator.alloc(u8, limits.input_bytes_max);
         errdefer allocator.free(input_scratch);
         const access_list_scratch = try allocator.alloc(u8, limits.input_bytes_max);
+        errdefer allocator.free(access_list_scratch);
+        const pq_pk_scratch = try allocator.alloc(u8, pq_public_key_max);
+        errdefer allocator.free(pq_pk_scratch);
+        const pq_sig_scratch = try allocator.alloc(u8, pq_signature_max);
         return .{
             .storage = storage,
             .storage_used = 0,
             .spans = spans,
             .input_scratch = input_scratch,
             .access_list_scratch = access_list_scratch,
+            .pq_pk_scratch = pq_pk_scratch,
+            .pq_sig_scratch = pq_sig_scratch,
         };
     }
 
@@ -82,6 +98,8 @@ pub const Decoder = struct {
         allocator.free(decoder.spans);
         allocator.free(decoder.input_scratch);
         allocator.free(decoder.access_list_scratch);
+        allocator.free(decoder.pq_pk_scratch);
+        allocator.free(decoder.pq_sig_scratch);
         decoder.* = undefined;
     }
 
@@ -182,8 +200,57 @@ pub const Decoder = struct {
                 .access_list = try decoder.access_list(tx),
                 .authorization_list = try authorization_list(decoder, tx),
             }, .signature = try typed_signature(tx) } },
+            consensus.pq_tx.tx_type => return decoder.pq_from_json(
+                tx,
+                nonce,
+                gas_limit,
+                to,
+                value,
+                input,
+            ),
             else => return error.UnsupportedTxType,
         }
+    }
+
+    fn pq_from_json(
+        decoder: *Decoder,
+        tx: json.Value,
+        nonce: u64,
+        gas_limit: u64,
+        to: consensus.TxKind,
+        value: u256,
+        input: []const u8,
+    ) Error!consensus.Envelope {
+        const alg_byte = try rpc.quantity(u8, try rpc.field(tx, "algId"));
+        const alg_id = consensus.pq_tx.AlgorithmId.from_byte(alg_byte) orelse {
+            return error.InvalidSignature;
+        };
+        if (!alg_id.is_post_quantum() or alg_id.is_stateful()) return error.InvalidSignature;
+        const public_key = try rpc.data(try rpc.field(tx, "publicKey"), decoder.pq_pk_scratch);
+        const signature = try rpc.data(try rpc.field(tx, "signature"), decoder.pq_sig_scratch);
+        if (public_key.len != alg_id.public_key_length()) return error.InvalidSignature;
+        if (signature.len != alg_id.signature_length()) return error.InvalidSignature;
+        assert(alg_id.is_post_quantum() and !alg_id.is_stateful());
+        assert(public_key.len == alg_id.public_key_length());
+        return .{ .pq = .{
+            .tx = .{
+                .chain_id = try rpc.quantity(u64, try rpc.field(tx, "chainId")),
+                .nonce = nonce,
+                .max_priority_fee_per_gas = try rpc.quantity(
+                    u128,
+                    try rpc.field(tx, "maxPriorityFeePerGas"),
+                ),
+                .max_fee_per_gas = try rpc.quantity(u128, try rpc.field(tx, "maxFeePerGas")),
+                .gas_limit = gas_limit,
+                .to = to,
+                .value = value,
+                .input = input,
+                .access_list = try decoder.access_list(tx),
+            },
+            .alg_id = alg_id,
+            .public_key = public_key,
+            .signature = signature,
+        } };
     }
 
     /// Rebuilds the RLP payload of the JSON `accessList` into scratch memory.
@@ -484,4 +551,58 @@ test "source: rebuilds an EIP-7702 transaction with its authorization list" {
     const encoded = try decoder.encode_transaction(parsed.value, 4);
     var expected: [1024]u8 = undefined;
     try testing.expectEqualSlices(u8, envelope.encode_to(&expected), encoded);
+}
+
+test "source: decodes a block containing a 0x7a PQ transaction" {
+    const rpc_types = @import("../../common/rpc_types/root.zig");
+    const S = scheme.signature.HybridSecp256k1MlDsa87;
+    const seed: [S.seed_length]u8 = @splat(0x7a);
+    const kp = S.keygen_deterministic(&seed);
+    const wire_buf = try testing.allocator.alloc(u8, 16_384);
+    defer testing.allocator.free(wire_buf);
+    const pq_raw = try consensus.pq_tx.sign_with(S, .{
+        .chain_id = 901,
+        .nonce = 2,
+        .max_priority_fee_per_gas = 2,
+        .max_fee_per_gas = 100,
+        .gas_limit = 100_000,
+        .to = .{ .call = .{ .bytes = @splat(0x33) } },
+        .value = 500,
+        .input = &.{ 0xca, 0xfe },
+        .access_list = .empty,
+    }, &kp, null, wire_buf);
+    const pq_env = try consensus.Envelope.decode(pq_raw);
+    const sender = pq_env.pq.verify_and_sender() orelse return error.TestUnexpectedResult;
+    const info: l1_info.L1BlockInfo = .{
+        .format = .jovian,
+        .number = 88,
+        .block_hash = .{ .bytes = @splat(0x88) },
+        .sequence_number = 1,
+    };
+    var calldata: [l1_info.calldata_length_max]u8 = undefined;
+    const info_input = info.encode_calldata(&calldata);
+    const block_hash: [32]u8 = @splat(0xaa);
+    const parent_hash: [32]u8 = @splat(0xbb);
+    const text = try testing.allocator.alloc(u8, 32_768);
+    defer testing.allocator.free(text);
+    var w: std.Io.Writer = .fixed(text);
+    try w.print(
+        "{{\"number\":\"0x11\",\"hash\":\"0x{x}\",\"parentHash\":\"0x{x}\"," ++
+            "\"timestamp\":\"0x65\"," ++
+            "\"transactions\":[{{\"type\":\"0x7e\",\"input\":\"0x{x}\"}},",
+        .{ &block_hash, &parent_hash, info_input },
+    );
+    try rpc_types.write_transaction(&w, pq_env, .{ .hash = pq_env.hash(), .from = sender });
+    try w.writeAll("]}");
+    const parsed = try json.parseFromSlice(json.Value, testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    var decoder = try Decoder.init(testing.allocator, .{
+        .tx_count_max = 4,
+        .tx_bytes_max = 16_384,
+        .input_bytes_max = 4096,
+    });
+    defer decoder.deinit(testing.allocator);
+    const block = try decoder.decode(parsed.value);
+    try testing.expectEqual(@as(usize, 1), block.transactions.len);
+    try testing.expectEqualSlices(u8, pq_raw, block.transactions[0]);
 }

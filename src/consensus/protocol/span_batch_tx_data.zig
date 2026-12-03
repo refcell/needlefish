@@ -28,6 +28,7 @@ pub const tx_type_eip2930: u8 = 0x01;
 pub const tx_type_eip1559: u8 = 0x02;
 pub const tx_type_eip7702: u8 = 0x04;
 pub const tx_type_eip8130: u8 = 0x79;
+pub const tx_type_pq: u8 = 0x7a;
 pub const tx_type_deposit: u8 = 0x7e;
 
 /// base/base `OpTxType::try_from(u8)`: the type bytes a span batch may carry.
@@ -38,6 +39,7 @@ pub fn is_known_tx_type(tx_type: u8) bool {
         tx_type_eip1559,
         tx_type_eip7702,
         tx_type_eip8130,
+        tx_type_pq,
         tx_type_deposit,
         => true,
         else => false,
@@ -80,6 +82,32 @@ pub const Eip7702 = struct {
     data: []const u8,
     access_list: AccessList,
     authorization_list: AuthorizationList,
+};
+
+pub const Pq = struct {
+    value: u256,
+    max_priority_fee_per_gas: u256,
+    max_fee_per_gas: u256,
+    data: []const u8,
+    access_list: AccessList,
+    alg_id: u8,
+    public_key: []const u8,
+    signature: []const u8,
+
+    pub fn decode(payload: []const u8) Error!Pq {
+        assert(payload.len > 0);
+        var decoder = rlp.Decoder.init(payload);
+        const item = rlp.decode(Pq, &decoder) catch return error.InvalidTransactionData;
+        decoder.finish() catch return error.InvalidTransactionData;
+        const alg = consensus.pq_tx.AlgorithmId.from_byte(item.alg_id) orelse {
+            return error.InvalidTransactionData;
+        };
+        if (!alg.is_post_quantum() or alg.is_stateful()) return error.InvalidTransactionData;
+        if (item.public_key.len != alg.public_key_length()) return error.InvalidTransactionData;
+        if (item.signature.len != alg.signature_length()) return error.InvalidTransactionData;
+        assert(alg.is_post_quantum() and !alg.is_stateful());
+        return item;
+    }
 };
 
 /// The `(sender_proof, payer_proof)` pair of one EIP-8130 transaction.
@@ -297,6 +325,7 @@ pub const TxData = union(enum) {
     eip1559: Eip1559,
     eip7702: Eip7702,
     eip8130: Eip8130,
+    pq: Pq,
 
     pub fn tx_type(tx_data: TxData) u8 {
         return switch (tx_data) {
@@ -305,6 +334,7 @@ pub const TxData = union(enum) {
             .eip1559 => tx_type_eip1559,
             .eip7702 => tx_type_eip7702,
             .eip8130 => tx_type_eip8130,
+            .pq => tx_type_pq,
         };
     }
 
@@ -320,6 +350,7 @@ pub const TxData = union(enum) {
             tx_type_eip1559 => .{ .eip1559 = try decode_item(Eip1559, payload) },
             tx_type_eip7702 => .{ .eip7702 = try decode_item(Eip7702, payload) },
             tx_type_eip8130 => .{ .eip8130 = try Eip8130.decode(payload) },
+            tx_type_pq => .{ .pq = try Pq.decode(payload) },
             else => error.InvalidTransactionData,
         };
     }
@@ -405,6 +436,7 @@ pub const TxData = union(enum) {
                 .access_list = fields.access_list,
             } } },
             .eip7702 => |fields| try eip7702_envelope(fields, nonce, gas, to, chain_id, signature),
+            .pq => |fields| try pq_envelope(fields, nonce, gas, kind, chain_id),
             // Proof: callers rebuild EIP-8130 with `Eip8130.to_signed` (it needs auth proofs).
             .eip8130 => unreachable,
         };
@@ -433,6 +465,45 @@ pub const TxData = union(enum) {
             .access_list = fields.access_list,
             .authorization_list = fields.authorization_list,
         } } };
+    }
+
+    fn pq_envelope(
+        fields: Pq,
+        nonce: u64,
+        gas: u64,
+        kind: consensus.TxKind,
+        chain_id: u64,
+    ) Error!Envelope {
+        const alg_id = consensus.pq_tx.AlgorithmId.from_byte(fields.alg_id) orelse {
+            return error.InvalidTransactionData;
+        };
+        if (!alg_id.is_post_quantum() or alg_id.is_stateful()) {
+            return error.InvalidTransactionData;
+        }
+        if (fields.public_key.len != alg_id.public_key_length()) {
+            return error.InvalidTransactionData;
+        }
+        if (fields.signature.len != alg_id.signature_length()) {
+            return error.InvalidTransactionData;
+        }
+        assert(alg_id.is_post_quantum() and !alg_id.is_stateful());
+        assert(fields.public_key.len == alg_id.public_key_length());
+        return .{ .pq = .{
+            .tx = .{
+                .chain_id = chain_id,
+                .nonce = nonce,
+                .max_priority_fee_per_gas = low_u128(fields.max_priority_fee_per_gas),
+                .max_fee_per_gas = low_u128(fields.max_fee_per_gas),
+                .gas_limit = gas,
+                .to = kind,
+                .value = fields.value,
+                .input = fields.data,
+                .access_list = fields.access_list,
+            },
+            .alg_id = alg_id,
+            .public_key = fields.public_key,
+            .signature = fields.signature,
+        } };
     }
 
     /// Splits the non-column fields out of a signed envelope (base/base `TryFrom`).
@@ -467,7 +538,22 @@ pub const TxData = union(enum) {
             // Base has no blob transactions: its envelope decoder rejects type 0x03.
             .eip4844 => return error.InvalidTransactionData,
             .eip8130 => |signed| .{ .eip8130 = (try Eip8130.from_signed(signed)).data },
-            .pq, .deposit => return error.InvalidTransactionType,
+            .pq => |signed| blk: {
+                if (!signed.alg_id.is_post_quantum() or signed.alg_id.is_stateful()) {
+                    return error.InvalidTransactionData;
+                }
+                break :blk .{ .pq = .{
+                    .value = signed.tx.value,
+                    .max_priority_fee_per_gas = signed.tx.max_priority_fee_per_gas,
+                    .max_fee_per_gas = signed.tx.max_fee_per_gas,
+                    .data = signed.tx.input,
+                    .access_list = signed.tx.access_list,
+                    .alg_id = @backingInt(signed.alg_id),
+                    .public_key = signed.public_key,
+                    .signature = signed.signature,
+                } };
+            },
+            .deposit => return error.InvalidTransactionType,
         };
         assert(tx_data.tx_type() == @backingInt(envelope.tx_type()));
         return tx_data;
@@ -537,4 +623,40 @@ test "span tx data: invalid types and 7702 without to" {
     const signature: Signature = .{ .y_parity = false, .r = 1, .s = 1 };
     const result = tx_data.to_envelope(0, 0, null, 1, signature, true);
     try testing.expectError(error.InvalidTransactionData, result);
+}
+
+test "span tx data: 0x7a PQ transaction roundtrip via envelope and bytes" {
+    const scheme = @import("../../common/crypto/scheme/root.zig");
+    const S = scheme.signature.MlDsa44;
+    const seed: [S.seed_length]u8 = @splat(0x4a);
+    const kp = S.keygen_deterministic(&seed);
+    const wire_buf = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(wire_buf);
+    const span_buf = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(span_buf);
+    const reenc_buf = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(reenc_buf);
+    const to_addr = Address.from_slice(&(@as([17]u8, @splat(0)) ++ [_]u8{ 0xaa, 0xbb, 0xcc }));
+    const raw = try consensus.pq_tx.sign_with(S, .{
+        .chain_id = 8453,
+        .nonce = 7,
+        .max_priority_fee_per_gas = 5,
+        .max_fee_per_gas = 25,
+        .gas_limit = 80_000,
+        .to = .{ .call = to_addr },
+        .value = 1234,
+        .input = &.{ 0xde, 0xad },
+        .access_list = .empty,
+    }, &kp, null, wire_buf);
+    const envelope = try Envelope.decode(raw);
+    const tx_data = try TxData.from_envelope(envelope);
+    try testing.expect(is_known_tx_type(tx_type_pq));
+    try testing.expectEqual(tx_type_pq, tx_data.tx_type());
+    const encoded = tx_data.encode(span_buf);
+    const decoded = try TxData.decode(encoded);
+    const zero_sig: Signature = .{ .y_parity = false, .r = 0, .s = 0 };
+    const rebuilt = try decoded.to_envelope(7, 80_000, to_addr, 8453, zero_sig, true);
+    try testing.expectEqualSlices(u8, raw, rebuilt.encode_to(reenc_buf));
+    try testing.expect(rebuilt.pq.verify_and_sender() != null);
+    try testing.expectError(error.InvalidTransactionData, TxData.decode(&.{ 0x7a, 0xc0 }));
 }
