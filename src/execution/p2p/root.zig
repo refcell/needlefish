@@ -9,6 +9,7 @@ pub const ecies = @import("ecies.zig");
 pub const rlpx = @import("rlpx.zig");
 pub const eth = @import("eth.zig");
 pub const discv4 = @import("discv4.zig");
+pub const pq_rlpx = @import("pq_rlpx.zig");
 
 test {
     std.testing.refAllDecls(@This());

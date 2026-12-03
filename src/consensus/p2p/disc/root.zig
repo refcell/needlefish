@@ -6,6 +6,7 @@ const std = @import("std");
 
 pub const packet = @import("packet.zig");
 pub const crypto = @import("crypto.zig");
+pub const pq_crypto = @import("pq_crypto.zig");
 pub const messages = @import("messages.zig");
 pub const table = @import("table.zig");
 pub const session = @import("session.zig");
