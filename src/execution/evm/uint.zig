@@ -46,6 +46,13 @@ fn div_rem_with(comptime hardware: bool, comptime T: type, a: T, b: u256) DivRem
         const y: u64 = @intCast(b);
         return .{ .quotient = x / y, .remainder = x % y };
     }
+    if (b & (b - 1) == 0) {
+        const shift: std.math.Log2Int(T) = @intCast(@ctz(b));
+        return .{
+            .quotient = a >> shift,
+            .remainder = @intCast(a & @as(T, b - 1)),
+        };
+    }
     if (T != u256 and a <= std.math.maxInt(u256)) {
         // Most ADDMOD and MULMOD dividends fit a word: skip the wide limb loops.
         const word: u256 = @intCast(a);
@@ -125,7 +132,7 @@ inline fn high_product(a: u64, b: u64) u64 {
 /// Möller-Granlund reciprocal of a normalized divisor: floor((2^128 - 1) / d) - 2^64.
 /// Table seed plus Newton steps (algorithm 2 of the paper, as in intx) instead of a
 /// software 128-bit division.
-fn reciprocal(d: u64) u64 {
+inline fn reciprocal(d: u64) u64 {
     assert(d >> 63 == 1);
     const d9 = d >> 55;
     const v0: u64 = reciprocal_table[d9 - 256];
@@ -247,7 +254,7 @@ inline fn to_limbs(comptime T: type, x: T) Limbs(T) {
 
 /// The low `count` limbs of `a` shifted left by `shift`, in `count + 1` limbs so the
 /// shifted-out bits are kept; the limbs above are undefined.
-fn normalized(comptime T: type, a: T, count: u32, shift: u6) Limbs(Wide(T)) {
+inline fn normalized(comptime T: type, a: T, count: u32, shift: u6) Limbs(Wide(T)) {
     assert(count >= 1 and count <= @bitSizeOf(T) / limb_bits);
     const limbs = to_limbs(T, a);
     var out: Limbs(Wide(T)) = undefined;
@@ -352,6 +359,12 @@ fn div_rem_knuth(
 ) DivRem(T) {
     comptime assert(n >= 2 and n <= divisor_limbs_max);
     assert(dividend_limbs >= n and dividend_limbs <= @bitSizeOf(T) / limb_bits);
+    if (comptime T == u256) {
+        return switch (dividend_limbs) {
+            inline n...divisor_limbs_max => |m| div_rem_knuth_u256(hardware, n, m, a, b),
+            else => unreachable,
+        };
+    }
     // Normalize so the divisor's top limb has its high bit set (D1).
     const shift: u6 = @intCast(@clz(b) - (divisor_limbs_max - n) * limb_bits);
     const v: [n]u64 = to_limbs(u256, b << shift)[0..n].*;
@@ -365,6 +378,33 @@ fn div_rem_knuth(
         quotient[j] = knuth_step(hardware, n, u[j..][0 .. n + 1], &v, top_reciprocal);
     }
     // Denormalize the remainder u[0..n] (D8).
+    var remainder: [divisor_limbs_max]u64 = @splat(0);
+    remainder[0..n].* = u[0..n].*;
+    const result = @as(u256, @bitCast(remainder)) >> shift;
+    assert(result < b);
+    return .{ .quotient = @bitCast(quotient), .remainder = result };
+}
+
+inline fn div_rem_knuth_u256(
+    comptime hardware: bool,
+    comptime n: u32,
+    comptime m: u32,
+    a: u256,
+    b: u256,
+) DivRem(u256) {
+    comptime assert(n >= 2 and n <= divisor_limbs_max);
+    comptime assert(m >= n and m <= divisor_limbs_max);
+    const shift: u6 = @intCast(@clz(b) - (divisor_limbs_max - n) * limb_bits);
+    const v: [n]u64 = to_limbs(u256, b << shift)[0..n].*;
+    assert(v[n - 1] >> 63 == 1);
+    const top_reciprocal = if (hardware) 0 else reciprocal(v[n - 1]);
+    var u = to_limbs(Wide(u256), @as(Wide(u256), a) << shift);
+    var quotient: [divisor_limbs_max]u64 = @splat(0);
+    const steps = m + 1 - n;
+    inline for (0..steps) |step_index| {
+        const j = steps - 1 - step_index;
+        quotient[j] = knuth_step(hardware, n, u[j..][0 .. n + 1], &v, top_reciprocal);
+    }
     var remainder: [divisor_limbs_max]u64 = @splat(0);
     remainder[0..n].* = u[0..n].*;
     const result = @as(u256, @bitCast(remainder)) >> shift;

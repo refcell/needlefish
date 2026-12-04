@@ -57,7 +57,18 @@ pub const Memory = struct {
         if (end <= memory.len) return;
         const len_new: u32 = @intCast(gas.words_for(end) * 32);
         assert(len_new <= memory.bytes.len);
-        @memset(memory.bytes[memory.len..len_new], 0);
+        assert(memory.len % 32 == 0 and len_new % 32 == 0);
+        const delta = len_new - memory.len;
+        if (delta <= 256) {
+            const zero: @Vector(4, u64) = @splat(0);
+            var off: usize = memory.len;
+            while (off < len_new) : (off += 32) {
+                const ptr: *align(1) @Vector(4, u64) = @ptrCast(memory.bytes.ptr + off);
+                ptr.* = zero;
+            }
+        } else {
+            @memset(memory.bytes[memory.len..len_new], 0);
+        }
         memory.len = len_new;
     }
 

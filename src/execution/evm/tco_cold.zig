@@ -11,6 +11,7 @@ const gas_mod = @import("gas.zig");
 const primitives = @import("primitives.zig");
 const memory_mod = @import("memory.zig");
 const interpreter = @import("interpreter.zig");
+const uint = @import("uint.zig");
 const stack_module = @import("stack.zig");
 const schedule_mod = @import("schedule.zig");
 const abi = @import("tco_abi.zig");
@@ -26,7 +27,7 @@ const BackSlot = struct { edge: u64, hits: u8 };
 const inline_bitmap_bytes = 3073;
 const inline_jd_cap = 16;
 const back_hits_cap = 8;
-const osr_large_gas: u64 = 50_000;
+const osr_large_gas: u64 = 200_000;
 
 const LocalValidity = enum { valid, invalid, need_scan };
 
@@ -92,6 +93,10 @@ pub const LazyJumpDests = struct {
     back_hits: [back_hits_cap]BackSlot = undefined,
     inline_buf: [inline_bitmap_bytes]u8 = undefined,
 
+    pub inline fn osr_gas_for(code_len: usize) u64 {
+        return if (code_len < 1024) 0 else @min(osr_large_gas, @as(u64, code_len) * 64);
+    }
+
     pub fn note_back_jump(
         jd: *LazyJumpDests,
         pc: usize,
@@ -99,11 +104,7 @@ pub const LazyJumpDests = struct {
         code_len: usize,
         gas_spent: u64,
     ) bool {
-        const osr_gas: u64 = if (code_len < 1024)
-            0
-        else
-            @min(osr_large_gas, @as(u64, code_len) * 16);
-        if (gas_spent < osr_gas) return false;
+        if (gas_spent < osr_gas_for(code_len)) return false;
         const min_hits: u8 = if (code_len < 1024) 2 else if (code_len < 8192) 8 else 16;
         const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
         for (jd.back_hits[0..jd.back_hits_len]) |*slot| {
@@ -134,7 +135,15 @@ pub const LazyJumpDests = struct {
             jd.bits = arena.buffer[arena.used..][0..need];
             arena.used += need;
         }
-        @memset(jd.bits, 0);
+        if (need <= 512) {
+            var z: usize = 0;
+            while (z + 32 <= need) : (z += 32) {
+                @as(*align(1) @Vector(4, u64), @ptrCast(jd.bits.ptr + z)).* = @splat(0);
+            }
+            while (z < need) : (z += 1) jd.bits[z] = 0;
+        } else {
+            @memset(jd.bits, 0);
+        }
         for (jd.inline_jd[0..jd.inline_jd_len]) |prev| {
             jd.bits[prev >> 3] |= @as(u8, 1) << @intCast(prev & 7);
         }
@@ -264,6 +273,9 @@ const ColdCtx = struct {
     stack_limit_ptr: [*]u256,
     code_ptr: [*]const u8,
     code_end: [*]const u8,
+    code_len: usize,
+    jd_bits: ?[*]const u8 = null,
+    osr_gas_limit: u64,
     table: *const [256]ColdHandler,
     frame: *Frame,
     evm: *Evm,
@@ -273,6 +285,7 @@ const ColdCtx = struct {
     delegatecall_fn: ?InlineDelegateFn,
     costs: *const [256]u32,
     initial_gas: u64,
+    slow_dest: u64 = 0,
     osr_target: u32 = 0,
     osr_promoted: bool = false,
     allow_osr: bool,
@@ -539,10 +552,29 @@ fn push_handler(comptime imm_len: u8) ColdHandler {
                 }
             } else {
                 @branchHint(.unlikely);
-                const off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                const v = schedule_mod.read_push_imm(ctx.frame.raw_code, off, imm_len);
-                return dispatch_word(ctx, ctx.code_end, next_sp, sub[0], v);
+                return @call(abi.tail_mod, outlined_cold(push_eof_handler(imm_len)), .{
+                    ctx, pc, next_sp, sub[0], 0, 0, 0, 0,
+                });
             }
+        }
+    }.run;
+}
+
+fn push_eof_handler(comptime imm_len: u8) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            next_sp: [*]u256,
+            gas: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) callconv(abi.handler_cc) Exit {
+            const off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+            const v = schedule_mod.read_push_imm(ctx.frame.raw_code, off, imm_len);
+            return dispatch_word(ctx, ctx.code_end, next_sp, gas, v);
         }
     }.run;
 }
@@ -806,37 +838,36 @@ fn h_xor(
 
 // ------------------------------------------------------------------ jumps
 
-inline fn take_jump(
+fn h_jump_slow(
     ctx: *ColdCtx,
     pc: [*]const u8,
     next_sp: [*]u256,
     gas: u64,
     t0: u64,
     hi_or: u64,
-) Exit {
+    _: u64,
+    _: u64,
+) callconv(abi.handler_cc) Exit {
     if (hi_or != 0) {
-        @branchHint(.unlikely);
         return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
             ctx, pc - 1, next_sp, gas, 0, 0, 0, 0,
         });
     }
     const valid = ctx.jd.is_valid_u64(ctx.frame.raw_code, t0, ctx.evm) orelse {
-        @branchHint(.unlikely);
         flush_state(ctx, pc - 1, next_sp, gas, next_sp[0]);
         return ctx.evm.fail(error.CodeArenaFull);
     };
     if (!valid) {
-        @branchHint(.unlikely);
         return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
             ctx, pc - 1, next_sp, gas, 0, 0, 0, 0,
         });
     }
+    if (ctx.jd.initialized) ctx.jd_bits = ctx.jd.bits.ptr;
     const target: u32 = @intCast(t0);
     const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
     if (ctx.allow_osr and target < cur_pc) {
         const spent = ctx.initial_gas -| gas;
         if (ctx.jd.note_back_jump(cur_pc, target, ctx.frame.raw_code.len, spent)) {
-            @branchHint(.unlikely);
             ctx.osr_target = target;
             ctx.osr_promoted = true;
             flush_state(ctx, ctx.code_ptr + target, next_sp, gas, next_sp[0]);
@@ -845,12 +876,85 @@ inline fn take_jump(
     }
     const jd_sub = @subWithOverflow(gas, 1);
     if (jd_sub[1] != 0) {
-        @branchHint(.unlikely);
         return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
             ctx, ctx.code_ptr + target, next_sp, 0, 0, 0, 0, 0,
         });
     }
     return dispatch_word(ctx, ctx.code_ptr + target + 1, next_sp, jd_sub[0], next_sp[0]);
+}
+
+inline fn take_jump(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    next_sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    hi_or: u64,
+) Exit {
+    if (hi_or == 0 and t0 < ctx.code_len) {
+        if (ctx.jd_bits) |bits| {
+            const target: usize = @intCast(t0);
+            if (((bits[target >> 3] >> @intCast(target & 7)) & 1) != 0) {
+                const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                if (target >= cur_pc or gas > ctx.osr_gas_limit) {
+                    const jd_sub = @subWithOverflow(gas, 1);
+                    if (jd_sub[1] == 0) {
+                        return dispatch_word(
+                            ctx,
+                            ctx.code_ptr + target + 1,
+                            next_sp,
+                            jd_sub[0],
+                            next_sp[0],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    return @call(abi.tail_mod, outlined_cold(h_jump_slow), .{
+        ctx, pc, next_sp, gas, t0, hi_or, 0, 0,
+    });
+}
+
+fn h_jump_fused_slow(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const dest = ctx.slow_dest;
+    const valid = ctx.jd.is_valid_u64(ctx.frame.raw_code, dest, ctx.evm) orelse {
+        flush_state(ctx, pc - 1, sp, gas, abi.from_limbs(t0, t1, t2, t3));
+        return ctx.evm.fail(error.CodeArenaFull);
+    };
+    if (!valid) {
+        return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
+            ctx, pc - 1, sp, gas, t0, t1, t2, t3,
+        });
+    }
+    if (ctx.jd.initialized) ctx.jd_bits = ctx.jd.bits.ptr;
+    const target: u32 = @intCast(dest);
+    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+    if (ctx.allow_osr and target < cur_pc) {
+        const spent = ctx.initial_gas -| gas;
+        if (ctx.jd.note_back_jump(cur_pc, target, ctx.frame.raw_code.len, spent)) {
+            ctx.osr_target = target;
+            ctx.osr_promoted = true;
+            flush_state(ctx, ctx.code_ptr + target, sp, gas, abi.from_limbs(t0, t1, t2, t3));
+            return .stop;
+        }
+    }
+    const jd_sub = @subWithOverflow(gas, 1);
+    if (jd_sub[1] != 0) {
+        return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
+            ctx, ctx.code_ptr + target, sp, 0, t0, t1, t2, t3,
+        });
+    }
+    return dispatch_limbs(ctx, ctx.code_ptr + target + 1, sp, jd_sub[0], t0, t1, t2, t3);
 }
 
 inline fn take_jump_fused(
@@ -864,37 +968,33 @@ inline fn take_jump_fused(
     t2: u64,
     t3: u64,
 ) Exit {
-    const valid = ctx.jd.is_valid_u64(ctx.frame.raw_code, dest, ctx.evm) orelse {
-        @branchHint(.unlikely);
-        flush_state(ctx, pc - 1, sp, gas, abi.from_limbs(t0, t1, t2, t3));
-        return ctx.evm.fail(error.CodeArenaFull);
-    };
-    if (!valid) {
-        @branchHint(.unlikely);
-        return @call(abi.tail_mod, outlined_cold(h_exit_invalid_jump), .{
-            ctx, pc - 1, sp, gas, t0, t1, t2, t3,
-        });
-    }
-    const target: u32 = @intCast(dest);
-    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-    if (ctx.allow_osr and target < cur_pc) {
-        const spent = ctx.initial_gas -| gas;
-        if (ctx.jd.note_back_jump(cur_pc, target, ctx.frame.raw_code.len, spent)) {
-            @branchHint(.unlikely);
-            ctx.osr_target = target;
-            ctx.osr_promoted = true;
-            flush_state(ctx, ctx.code_ptr + target, sp, gas, abi.from_limbs(t0, t1, t2, t3));
-            return .stop;
+    if (dest < ctx.code_len) {
+        if (ctx.jd_bits) |bits| {
+            const target: usize = @intCast(dest);
+            if (((bits[target >> 3] >> @intCast(target & 7)) & 1) != 0) {
+                const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                if (target >= cur_pc or gas > ctx.osr_gas_limit) {
+                    const jd_sub = @subWithOverflow(gas, 1);
+                    if (jd_sub[1] == 0) {
+                        return dispatch_limbs(
+                            ctx,
+                            ctx.code_ptr + target + 1,
+                            sp,
+                            jd_sub[0],
+                            t0,
+                            t1,
+                            t2,
+                            t3,
+                        );
+                    }
+                }
+            }
         }
     }
-    const jd_sub = @subWithOverflow(gas, 1);
-    if (jd_sub[1] != 0) {
-        @branchHint(.unlikely);
-        return @call(abi.tail_mod, outlined_cold(h_exit_oog), .{
-            ctx, ctx.code_ptr + target, sp, 0, t0, t1, t2, t3,
-        });
-    }
-    return dispatch_limbs(ctx, ctx.code_ptr + target + 1, sp, jd_sub[0], t0, t1, t2, t3);
+    ctx.slow_dest = dest;
+    return @call(abi.tail_mod, outlined_cold(h_jump_fused_slow), .{
+        ctx, pc, sp, gas, t0, t1, t2, t3,
+    });
 }
 
 fn h_jump(
@@ -1388,6 +1488,28 @@ fn h_blobhash(
     return dispatch_word(ctx, pc, sp, sub[0], v);
 }
 
+fn h_sload_berlin_miss(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const key = abi.from_limbs(t0, t1, t2, t3);
+    if (gas >= gas_mod.cold_sload_extra) {
+        const access = ctx.evm.state.storage_access_uncached(ctx.frame.account, key) catch |err| {
+            flush_state(ctx, pc - 1, sp, gas, key);
+            return ctx.evm.fail(err);
+        };
+        const g_out = if (access.is_cold) gas - gas_mod.cold_sload_extra else gas;
+        return dispatch_word(ctx, pc, sp, g_out, access.slot.present);
+    }
+    return run_sync(op.SLOAD, ctx, pc, sp, gas, key);
+}
+
 fn h_sload_berlin(
     ctx: *ColdCtx,
     pc: [*]const u8,
@@ -1402,10 +1524,74 @@ fn h_sload_berlin(
     const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
     const key = abi.from_limbs(t0, t1, t2, t3);
-    if (ctx.evm.state.warm_slot_value(ctx.frame.account, key)) |val| {
+    if (ctx.evm.state.hot_slot_value(ctx.frame.account, key)) |val| {
         return dispatch_word(ctx, pc, sp, sub[0], val);
     }
-    return run_sync(op.SLOAD, ctx, pc, sp, sub[0], key);
+    return @call(abi.tail_mod, outlined_cold(h_sload_berlin_miss), .{
+        ctx, pc, sp, sub[0], t0, t1, t2, t3,
+    });
+}
+
+fn cold_wide_binop(comptime func: fn (u256, u256) u256) ColdHandler {
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            const a = abi.from_limbs(t0, t1, t2, t3);
+            return dispatch_word(ctx, pc, sp + 1, gas, func(a, sp[1]));
+        }
+    }.run;
+}
+
+fn cold_divide_handler(
+    comptime func: fn (u256, u256) u256,
+    comptime is_mod: bool,
+) ColdHandler {
+    const wide = cold_wide_binop(func);
+    return &struct {
+        fn run(
+            ctx: *ColdCtx,
+            pc: [*]const u8,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
+            const sub = @subWithOverflow(gas, 5);
+            if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            const b = sp[1];
+            if ((b >> 64) != 0) {
+                if (b & (b - 1) == 0) {
+                    const a = abi.from_limbs(t0, t1, t2, t3);
+                    const shift: u8 = @intCast(@ctz(b));
+                    const res = if (is_mod) a & (b - 1) else a >> shift;
+                    return dispatch_word(ctx, pc, sp + 1, sub[0], res);
+                }
+                return @call(abi.tail_mod, outlined_cold(wide), .{
+                    ctx, pc, sp, sub[0], t0, t1, t2, t3,
+                });
+            }
+            const y: u64 = @truncate(b);
+            if (y == 0) return dispatch_limbs(ctx, pc, sp + 1, sub[0], 0, 0, 0, 0);
+            if ((t1 | t2 | t3) == 0) {
+                const res: u64 = if (is_mod) t0 % y else t0 / y;
+                return dispatch_limbs(ctx, pc, sp + 1, sub[0], res, 0, 0, 0);
+            }
+            const dr = uint.div_rem_u256_by_u64(.{ t0, t1, t2, t3 }, y);
+            const out: [4]u64 = if (is_mod) .{ dr.r, 0, 0, 0 } else dr.q;
+            return dispatch_limbs(ctx, pc, sp + 1, sub[0], out[0], out[1], out[2], out[3]);
+        }
+    }.run;
 }
 
 fn h_sstore_berlin(
@@ -1593,9 +1779,9 @@ fn fill_arith_bitwise(t: *[256]ColdHandler) void {
     t[op.ADD] = binop_handler(3, interpreter.add);
     t[op.MUL] = binop_handler(5, interpreter.mul);
     t[op.SUB] = binop_handler(3, interpreter.sub);
-    t[op.DIV] = binop_handler(5, interpreter.div);
+    t[op.DIV] = cold_divide_handler(interpreter.div, false);
     t[op.SDIV] = binop_handler(5, interpreter.sdiv);
-    t[op.MOD] = binop_handler(5, interpreter.mod);
+    t[op.MOD] = cold_divide_handler(interpreter.mod, true);
     t[op.SMOD] = binop_handler(5, interpreter.smod);
     t[op.ADDMOD] = ternop_handler(8, interpreter.addmod);
     t[op.MULMOD] = ternop_handler(8, interpreter.mulmod);
@@ -1678,6 +1864,8 @@ pub fn run(comptime fork: Fork, evm: *Evm, frame: *Frame, allow_osr: bool) RunRe
         .stack_limit_ptr = frame.fast_base - stack_module.limit,
         .code_ptr = code.ptr,
         .code_end = code.ptr + code.len,
+        .code_len = code.len,
+        .osr_gas_limit = if (!allow_osr) 0 else frame.gas -| LazyJumpDests.osr_gas_for(code.len),
         .table = cold_table_ptr(fork),
         .frame = frame,
         .evm = evm,

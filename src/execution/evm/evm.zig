@@ -480,7 +480,7 @@ pub const Evm = struct {
         if (evm.schedules.get(&hash, fork)) |sched| {
             return evm.run_tier1(fork, frame, sched, sched.items.ptr);
         }
-        if (evm.schedules.mark_seen(&hash)) {
+        if (evm.schedules.mark_seen_code(&hash, frame.raw_code.len)) {
             if (evm.schedules.put(&hash, fork, frame.raw_code)) |sched| {
                 return evm.run_tier1(fork, frame, sched, sched.items.ptr);
             }
@@ -645,14 +645,8 @@ pub const Evm = struct {
     ) ?InlineStaticOutcome {
         if (evm.tracer != null or parent.depth >= evm.config.depth_max) return null;
         const target = primitives.u256_to_address(sp[1]);
-        if (evm.state.static_warm.precompiles == 0 or evm.state.static_warm.contains(target)) {
+        if (evm.state.static_warm.precompiles == 0 or evm.state.static_warm.is_builtin(target)) {
             return null;
-        }
-        if (evm.state.accounts.getPtr(target)) |existing| {
-            if (existing.info.has_code()) return null;
-        } else {
-            const info = evm.state.database.basic(target) catch return null;
-            if (info != null and info.?.has_code()) return null;
         }
         const in_off_w = sp[2];
         const in_size_w = sp[3];
@@ -660,7 +654,7 @@ pub const Evm = struct {
         const out_size_w = sp[5];
         if (in_off_w > std.math.maxInt(u32) or in_size_w > std.math.maxInt(u32) or
             out_off_w > std.math.maxInt(u32) or out_size_w > std.math.maxInt(u32)) return null;
-        const accessed = evm.state.access(target) catch return null;
+        const accessed = (evm.state.access_if_no_code(target) catch return null) orelse return null;
         var g = gas_in;
         if (accessed.is_cold) {
             if (g < gas.cold_account_access_extra) {

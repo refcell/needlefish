@@ -756,6 +756,19 @@ pub const ScheduleCache = struct {
         return false;
     }
 
+    /// Size-aware Tier 0 -> Tier 1 promotion gate: short contracts (<512 B) promote on call #2,
+    /// larger contracts on call #3 so 2-call cold transactions (e.g. token A + token B) avoid
+    /// compiling a multi-KB schedule mid-transaction.
+    pub fn mark_seen_code(c: *ScheduleCache, hash: *const [32]u8, code_len: usize) bool {
+        if (code_len < 512) return c.mark_seen(hash);
+        const base = std.mem.readInt(u64, hash[0..8], .little) & ~@as(u64, 3);
+        const idx: usize = @intCast((base >> 10) & (c.seen.len - 1));
+        const cur = c.seen[idx];
+        if (cur == (base | 2)) return true;
+        c.seen[idx] = if (cur == (base | 1)) (base | 2) else (base | 1);
+        return false;
+    }
+
     fn slot_index(c: *const ScheduleCache, hash: *const [32]u8, fork: Fork) usize {
         const tag = @as(u64, @backingInt(fork)) *% 0x9E37_79B9;
         const raw = std.mem.readInt(u64, hash[0..8], .little) ^ tag;

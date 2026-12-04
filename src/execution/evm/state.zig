@@ -136,11 +136,12 @@ pub const StorageKeyContext = struct {
     const multiplier: u64 = 0x9e37_79b9_7f4a_7c15;
 
     pub inline fn hash(_: StorageKeyContext, key: StorageKey) u64 {
-        var folded = AddressWords.of(&key.address).fold();
-        inline for (0..4) |limb| {
-            folded = (folded ^ @as(u64, @truncate(key.slot >> (limb * 64)))) *% multiplier;
-        }
-        return fmix64(folded);
+        const s: [4]u64 = @bitCast(key.slot);
+        const a = AddressWords.of(&key.address).fold();
+        const h0 = (a ^ s[0]) *% multiplier;
+        const h1 = (s[1] *% 0xbf58_476d_1ce4_e5b9) ^ (s[2] *% 0x94d0_49bb_1331_11eb);
+        const h2 = s[3] *% 0xff51_afd7_ed55_8ccd;
+        return fmix64(h0 ^ h1 ^ h2);
     }
 
     pub inline fn eql(_: StorageKeyContext, a: StorageKey, b: StorageKey) bool {
@@ -321,10 +322,8 @@ pub const StaticWarm = struct {
     /// deposits never reads the fee recipient, so a stateless witness need not hold it.
     coinbase: ?Address = null,
 
-    pub fn contains(warm: *const StaticWarm, address: Address) bool {
-        if (warm.coinbase) |coinbase| {
-            if (std.mem.eql(u8, &coinbase, &address)) return true;
-        }
+    /// Whether `address` is a precompile or native contract (excludes EIP-3651 coinbase).
+    pub fn is_builtin(warm: *const StaticWarm, address: Address) bool {
         if (std.mem.allEqual(u8, address[0..18], 0)) {
             const number = std.mem.readInt(u16, address[18..20], .big);
             if (number < 32) return (warm.precompiles >> @intCast(number)) & 1 == 1;
@@ -335,6 +334,13 @@ pub const StaticWarm = struct {
             if (std.mem.eql(u8, &native, &address)) return true;
         }
         return false;
+    }
+
+    pub fn contains(warm: *const StaticWarm, address: Address) bool {
+        if (warm.coinbase) |coinbase| {
+            if (std.mem.eql(u8, &coinbase, &address)) return true;
+        }
+        return warm.is_builtin(address);
     }
 };
 
@@ -747,6 +753,36 @@ pub const State = struct {
         return result;
     }
 
+    /// Load and warm `address` only if it has no bytecode; returns null when code is present.
+    /// Avoids double `accounts`/`database.basic` probes on inline empty-target calls.
+    pub fn access_if_no_code(state: *State, address: Address) Error!?Access {
+        if (state.accounts.getPtr(address)) |account| {
+            if (account.info.has_code()) return null;
+            const seen = account.seen_tx == state.tx_id;
+            account.seen_tx = state.tx_id;
+            var result = try state.warm(account);
+            result.seen = seen;
+            return result;
+        }
+        if (state.accounts.count() >= state.limits.accounts_max) return error.StateFull;
+        const info = try state.database.basic(address);
+        if (info != null and info.?.has_code()) return null;
+        const index = state.accounts.count();
+        const entry = state.accounts.getOrPutAssumeCapacity(address);
+        assert(!entry.found_existing);
+        assert(state.accounts.count() == index + 1);
+        state.account_list[index] = entry.value_ptr;
+        entry.value_ptr.* = .{
+            .address = address,
+            .info = info orelse .{},
+            .in_database = info != null,
+            .seen_tx = state.tx_id,
+        };
+        var result = try state.warm(entry.value_ptr);
+        result.seen = false;
+        return result;
+    }
+
     /// Takes back the transaction's first read of an account whose instruction then failed
     /// before it ran (out of gas for the access, its memory or the call): geth's and
     /// Nethermind's prestateTracer do not look such an account up. Execution is unaffected.
@@ -965,6 +1001,16 @@ pub const State = struct {
             stamped.* = true;
             return cached;
         }
+        return state.slot_for_uncached(account, slot, stamped);
+    }
+
+    fn slot_for_uncached(
+        state: *State,
+        account: *Account,
+        slot: u256,
+        stamped: *bool,
+    ) Error!*Slot {
+        stamped.* = false;
         const key = StorageKey{ .address = account.address, .slot = slot };
         if (state.slots.count() < state.limits.slots_max) {
             const entry = state.slots.getOrPutAssumeCapacity(key);
@@ -1050,6 +1096,23 @@ pub const State = struct {
     pub fn storage_access(state: *State, account: *Account, slot: u256) Error!SlotAccess {
         var stamped: bool = undefined;
         const cached = try state.slot_for(account, slot, &stamped);
+        return state.finish_storage_access(account, slot, cached, stamped);
+    }
+
+    /// Load and warm a storage slot after the caller already missed `hot_slots`.
+    pub fn storage_access_uncached(state: *State, account: *Account, slot: u256) Error!SlotAccess {
+        var stamped: bool = undefined;
+        const cached = try state.slot_for_uncached(account, slot, &stamped);
+        return state.finish_storage_access(account, slot, cached, stamped);
+    }
+
+    inline fn finish_storage_access(
+        state: *State,
+        account: *Account,
+        slot: u256,
+        cached: *Slot,
+        stamped: bool,
+    ) Error!SlotAccess {
         const is_cold = cached.warm_tx != state.tx_id and
             !state.is_listed(account.address, slot);
         if (is_cold) {
@@ -1062,9 +1125,8 @@ pub const State = struct {
         return .{ .slot = cached, .is_cold = is_cold, .stamped = stamped };
     }
 
-    /// Fast path for Berlin+ SLOAD: returns the cached value when already warm and stamped
-    /// for the current incarnation and transaction (one hash-map lookup, zero journal work).
-    pub inline fn warm_slot_value(state: *State, account: *const Account, slot: u256) ?u256 {
+    /// Direct-mapped hot slot cache lookup only (zero hash-map probe on cold misses).
+    pub inline fn hot_slot_value(state: *const State, account: *const Account, slot: u256) ?u256 {
         const hot = &state.hot_slots[hot_slot_index(account, slot)];
         if (hot.epoch == state.hot_epoch and hot.account == @intFromPtr(account) and
             @as(u256, @bitCast(hot.key)) == slot)
@@ -1075,6 +1137,13 @@ pub const State = struct {
             assert(cached.original_tx == state.tx_id);
             return cached.present;
         }
+        return null;
+    }
+
+    /// Fast path for Berlin+ SLOAD: returns the cached value when already warm and stamped
+    /// for the current incarnation and transaction (one hash-map lookup, zero journal work).
+    pub inline fn warm_slot_value(state: *State, account: *const Account, slot: u256) ?u256 {
+        if (state.hot_slot_value(account, slot)) |val| return val;
         const key = StorageKey{ .address = account.address, .slot = slot };
         const cached = state.slots.getPtr(key) orelse return null;
         if (cached.epoch == account.storage_epoch and

@@ -252,6 +252,12 @@ fn divide_handler(
             }
             const b_hi: u256 = b >> 64;
             if (b_hi != 0) {
+                if (b & (b - 1) == 0) {
+                    const a = abi.from_limbs(t0, t1, t2, t3);
+                    const shift: u8 = @intCast(@ctz(b));
+                    const res = if (is_mod) a & (b - 1) else a >> shift;
+                    return abi.dispatch_word(ctx, cursor + 1, sp + 1, gas, res);
+                }
                 return @call(
                     abi.tail_mod,
                     abi.outlined(wide),
@@ -1712,9 +1718,45 @@ fn bridge_sync(comptime fork: Fork, comptime opcode: u8) HandlerFn {
     }.run;
 }
 
-/// Fast native SLOAD for Berlin+ (skips sync-point overhead on warm hits).
+/// Outlined cold/uncached SLOAD slow path for Berlin+ (single hash-map probe when affordable).
+fn sload_miss_handler(comptime fork: Fork) HandlerFn {
+    return &struct {
+        fn run(
+            ctx: *ExecCtx,
+            cursor: [*]const Item,
+            sp: [*]u256,
+            gas_in: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (gas_in >= gas_mod.cold_sload_extra) {
+                const key = abi.from_limbs(t0, t1, t2, t3);
+                const access = ctx.evm.state.storage_access_uncached(
+                    ctx.frame.account,
+                    key,
+                ) catch |err| {
+                    ctx.frame.fast_sp = sp;
+                    ctx.frame.gas = gas_in;
+                    return ctx.evm.fail(err);
+                };
+                const g_out = if (access.is_cold) gas_in - gas_mod.cold_sload_extra else gas_in;
+                return abi.dispatch_word(ctx, cursor + 1, sp, g_out, access.slot.present);
+            }
+            return @call(
+                abi.tail_mod,
+                abi.outlined(bridge_sync(fork, op.SLOAD)),
+                .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
+            );
+        }
+    }.run;
+}
+
+/// Fast native SLOAD for Berlin+ (leaf hot-slot fast path, single-probe outlined miss).
 fn sload_handler(comptime fork: Fork) HandlerFn {
     if (comptime !fork.at_least(.berlin)) return bridge_sync(fork, op.SLOAD);
+    const miss = sload_miss_handler(fork);
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1727,9 +1769,7 @@ fn sload_handler(comptime fork: Fork) HandlerFn {
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
             const key = abi.from_limbs(t0, t1, t2, t3);
-            const state = ctx.evm.state;
-            const account = ctx.frame.account;
-            if (state.warm_slot_value(account, key)) |val| {
+            if (ctx.evm.state.hot_slot_value(ctx.frame.account, key)) |val| {
                 const limbs = abi.to_limbs(val);
                 return abi.dispatch_limbs(
                     ctx,
@@ -1744,7 +1784,7 @@ fn sload_handler(comptime fork: Fork) HandlerFn {
             }
             return @call(
                 abi.tail_mod,
-                abi.outlined(bridge_sync(fork, op.SLOAD)),
+                abi.outlined(miss),
                 .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
             );
         }

@@ -399,8 +399,16 @@ fn sload_fn(comptime fork: Fork) ctx_mod.CtxFn {
         fn run(ctx: *JitContext) callconv(.c) u32 {
             const hs = host_of(ctx);
             if (comptime fork.at_least(.berlin)) {
-                if (hs.evm.state.warm_slot_value(hs.frame.account, ctx.stack_ptr[0])) |val| {
-                    ctx.stack_ptr[0] = val;
+                if (ctx.gas_remaining >= gas_mod.cold_sload_extra) {
+                    const access = hs.evm.state.storage_access_uncached(
+                        hs.frame.account,
+                        ctx.stack_ptr[0],
+                    ) catch |err| {
+                        _ = hs.evm.fail(err);
+                        return @backingInt(ExitCode.fatal);
+                    };
+                    if (access.is_cold) ctx.gas_remaining -= gas_mod.cold_sload_extra;
+                    ctx.stack_ptr[0] = access.slot.present;
                     return 0;
                 }
             }
