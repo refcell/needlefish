@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="620" viewBox="0 0 960 620" role="img">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="619" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="28" y="30" class="mono" font-size="10.5" font-weight="600" letter-spacing="0.06em" fill="#0040CC">FIG 01 · KINGFISHER EVM · 25 CANONICAL WORKLOADS · 3-ROUND INTERLEAVED MEDIAN · f0fe8a1</text>
+  <text x="28" y="54" class="sans" font-size="19" font-weight="700" fill="#0F172A">Cross-EVM Relative Execution Speed (Higher is Faster)</text>
+  <text x="28" y="74" class="sans" font-size="12" fill="#64748B">Normalized to Kingfisher = 1.00x (geomean over 25 workloads) · Warm &amp; Cold strictly interpreter-only (jit=off) · 0/1575 differential mismatches</text>
+  <line x1="28" y1="88" x2="932" y2="88" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="28" y="114" class="sans" font-size="13" font-weight="700" fill="#0F172A">JIT · Tier 2 Native Compilation</text>
+  <text x="240" y="114" class="mono" font-size="10.5" fill="#64748B">zero-LLVM AArch64 vs Guillotine JIT &amp; revmc (LLVM 22)</text>
+  <line x1="176.0" y1="126" x2="176.0" y2="216" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="248.5" y1="126" x2="248.5" y2="216" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="321.0" y1="126" x2="321.0" y2="216" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="393.5" y1="126" x2="393.5" y2="216" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="466.0" y1="126" x2="466.0" y2="216" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="166" y="146" text-anchor="end" class="sans" font-size="12" font-weight="700" fill="#0F172A">Kingfisher JIT</text>
+  <rect x="176" y="132" width="290.0" height="19" rx="3.5" fill="#0052FF"/>
+  <text x="474.0" y="146" class="mono" font-size="11" font-weight="700" fill="#0040CC">1.00x baseline</text>
+  <text x="166" y="174" text-anchor="end" class="sans" font-size="12" font-weight="500" fill="#475569">Guillotine Beta JIT</text>
+  <rect x="176" y="160" width="251.2" height="19" rx="3.5" fill="#D97706"/>
+  <text x="435.2" y="174" class="mono" font-size="11" font-weight="500" fill="#64748B">KF 1.15x (21/25)</text>
+  <text x="166" y="202" text-anchor="end" class="sans" font-size="12" font-weight="500" fill="#475569">revmc (LLVM 22)</text>
+  <rect x="176" y="188" width="150.2" height="19" rx="3.5" fill="#64748B"/>
+  <text x="334.2" y="202" class="mono" font-size="11" font-weight="500" fill="#64748B">KF 1.93x (24/25)</text>
+  <rect x="612" y="102" width="320" height="118" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="626" y="122" class="mono" font-size="10" font-weight="600" letter-spacing="0.06em" fill="#64748B">KINGFISHER GEOMEAN SPEEDUP</text>
+  <text x="626" y="142" class="sans" font-size="10.5" fill="#64748B">vs Guillotine JIT</text>
+  <text x="626" y="155" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">1.15x</text>
+  <text x="678" y="155" class="mono" font-size="10" fill="#475569">21/25 wins</text>
+  <text x="780" y="142" class="sans" font-size="10.5" fill="#64748B">vs revmc (LLVM)</text>
+  <text x="780" y="155" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">1.93x</text>
+  <text x="832" y="155" class="mono" font-size="10" fill="#475569">24/25 wins</text>
+  <text x="626" y="170" class="sans" font-size="10.5" fill="#64748B">vs Guillotine Warm</text>
+  <text x="626" y="183" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">1.18x</text>
+  <text x="678" y="183" class="mono" font-size="10" fill="#475569">21/25 wins</text>
+  <text x="780" y="170" class="sans" font-size="10.5" fill="#64748B">vs revm Warm</text>
+  <text x="780" y="183" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">3.06x</text>
+  <text x="832" y="183" class="mono" font-size="10" fill="#475569">24/25 wins</text>
+  <text x="626" y="198" class="sans" font-size="10.5" fill="#64748B">vs Guillotine Cold</text>
+  <text x="626" y="211" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">1.11x</text>
+  <text x="678" y="211" class="mono" font-size="10" fill="#475569">17/25 wins</text>
+  <text x="780" y="198" class="sans" font-size="10.5" fill="#64748B">vs geth Cold</text>
+  <text x="780" y="211" class="mono" font-size="12.5" font-weight="700" fill="#0040CC">9.23x</text>
+  <text x="832" y="211" class="mono" font-size="10" fill="#475569">25/25 wins</text>
+  <line x1="28" y1="238" x2="932" y2="238" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="478" y1="252" x2="478" y2="582" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="28" y="262" class="sans" font-size="13" font-weight="700" fill="#0F172A">Warm Interpreter · Tier 1 (jit=off)</text>
+  <text x="28" y="277" class="mono" font-size="10.5" fill="#64748B">cached schedule, reused EVM</text>
+  <line x1="154.0" y1="284" x2="154.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="154.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">0%</text>
+  <line x1="200.5" y1="284" x2="200.5" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="247.0" y1="284" x2="247.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="247.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">50%</text>
+  <line x1="293.5" y1="284" x2="293.5" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="340.0" y1="284" x2="340.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="340.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">100%</text>
+  <text x="146" y="301" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#0F172A">Kingfisher</text>
+  <rect x="154" y="288" width="186.0" height="18" rx="3" fill="#0052FF"/>
+  <text x="347.0" y="301" class="mono" font-size="10.5" font-weight="700" fill="#0040CC">1.00x</text>
+  <text x="146" y="333" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">Guillotine Beta</text>
+  <rect x="154" y="320" width="157.8" height="18" rx="3" fill="#D97706"/>
+  <text x="318.8" y="333" class="mono" font-size="10.5" font-weight="500" fill="#64748B">1.18x (21/25)</text>
+  <text x="146" y="365" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evm2 (stable)</text>
+  <rect x="154" y="352" width="79.8" height="18" rx="3" fill="#94A3B8"/>
+  <text x="240.8" y="365" class="mono" font-size="10.5" font-weight="500" fill="#64748B">2.33x (24/25)</text>
+  <text x="146" y="397" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">revm</text>
+  <rect x="154" y="384" width="60.8" height="18" rx="3" fill="#94A3B8"/>
+  <text x="221.8" y="397" class="mono" font-size="10.5" font-weight="500" fill="#64748B">3.06x (24/25)</text>
+  <text x="146" y="429" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">gevm</text>
+  <rect x="154" y="416" width="59.9" height="18" rx="3" fill="#94A3B8"/>
+  <text x="220.9" y="429" class="mono" font-size="10.5" font-weight="500" fill="#64748B">3.11x (24/25)</text>
+  <text x="146" y="461" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evmone Baseline</text>
+  <rect x="154" y="448" width="52.1" height="18" rx="3" fill="#94A3B8"/>
+  <text x="213.1" y="461" class="mono" font-size="10.5" font-weight="500" fill="#64748B">3.57x (24/25)</text>
+  <text x="146" y="493" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">ethrex-levm</text>
+  <rect x="154" y="480" width="44.9" height="18" rx="3" fill="#94A3B8"/>
+  <text x="205.9" y="493" class="mono" font-size="10.5" font-weight="500" fill="#64748B">4.14x (24/25)</text>
+  <text x="146" y="525" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evmone Advanced</text>
+  <rect x="154" y="512" width="33.9" height="18" rx="3" fill="#94A3B8"/>
+  <text x="194.9" y="525" class="mono" font-size="10.5" font-weight="500" fill="#64748B">5.48x (24/25)</text>
+  <text x="146" y="557" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">geth</text>
+  <rect x="154" y="544" width="19.6" height="18" rx="3" fill="#94A3B8"/>
+  <text x="180.6" y="557" class="mono" font-size="10.5" font-weight="500" fill="#64748B">9.47x (25/25)</text>
+  <text x="496" y="262" class="sans" font-size="13" font-weight="700" fill="#0F172A">Cold First-Run · Tier 0+1 (jit=off)</text>
+  <text x="496" y="277" class="mono" font-size="10.5" fill="#64748B">empty caches, lazy JUMPDEST + OSR</text>
+  <line x1="622.0" y1="284" x2="622.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="622.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">0%</text>
+  <line x1="668.5" y1="284" x2="668.5" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="715.0" y1="284" x2="715.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="715.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">50%</text>
+  <line x1="761.5" y1="284" x2="761.5" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <line x1="808.0" y1="284" x2="808.0" y2="570" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,2"/>
+  <text x="808.0" y="584" text-anchor="middle" class="mono" font-size="9.5" fill="#64748B">100%</text>
+  <text x="614" y="301" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#0F172A">Kingfisher</text>
+  <rect x="622" y="288" width="186.0" height="18" rx="3" fill="#0052FF"/>
+  <text x="815.0" y="301" class="mono" font-size="10.5" font-weight="700" fill="#0040CC">1.00x</text>
+  <text x="614" y="333" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">Guillotine Beta</text>
+  <rect x="622" y="320" width="167.0" height="18" rx="3" fill="#D97706"/>
+  <text x="796.0" y="333" class="mono" font-size="10.5" font-weight="500" fill="#64748B">1.11x (17/25)</text>
+  <text x="614" y="365" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evm2 (stable)</text>
+  <rect x="622" y="352" width="77.2" height="18" rx="3" fill="#94A3B8"/>
+  <text x="706.2" y="365" class="mono" font-size="10.5" font-weight="500" fill="#64748B">2.41x (24/25)</text>
+  <text x="614" y="397" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">gevm</text>
+  <rect x="622" y="384" width="76.2" height="18" rx="3" fill="#94A3B8"/>
+  <text x="705.2" y="397" class="mono" font-size="10.5" font-weight="500" fill="#64748B">2.44x (24/25)</text>
+  <text x="614" y="429" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evmone Baseline</text>
+  <rect x="622" y="416" width="61.2" height="18" rx="3" fill="#94A3B8"/>
+  <text x="690.2" y="429" class="mono" font-size="10.5" font-weight="500" fill="#64748B">3.04x (24/25)</text>
+  <text x="614" y="461" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">revm</text>
+  <rect x="622" y="448" width="57.0" height="18" rx="3" fill="#94A3B8"/>
+  <text x="686.0" y="461" class="mono" font-size="10.5" font-weight="500" fill="#64748B">3.26x (24/25)</text>
+  <text x="614" y="493" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">evmone Advanced</text>
+  <rect x="622" y="480" width="41.7" height="18" rx="3" fill="#94A3B8"/>
+  <text x="670.7" y="493" class="mono" font-size="10.5" font-weight="500" fill="#64748B">4.46x (24/25)</text>
+  <text x="614" y="525" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">ethrex-levm</text>
+  <rect x="622" y="512" width="25.4" height="18" rx="3" fill="#94A3B8"/>
+  <text x="654.4" y="525" class="mono" font-size="10.5" font-weight="500" fill="#64748B">7.32x (25/25)</text>
+  <text x="614" y="557" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#475569">geth</text>
+  <rect x="622" y="544" width="20.1" height="18" rx="3" fill="#94A3B8"/>
+  <text x="649.1" y="557" class="mono" font-size="10.5" font-weight="500" fill="#64748B">9.23x (25/25)</text>
+  <rect x="28" y="597" width="10" height="10" rx="2" fill="#0052FF"/>
+  <text x="43" y="606" class="sans" font-size="10.5" fill="#64748B">Kingfisher</text>
+  <rect x="108" y="597" width="10" height="10" rx="2" fill="#D97706"/>
+  <text x="123" y="606" class="sans" font-size="10.5" fill="#64748B">Guillotine Beta</text>
+  <rect x="216" y="597" width="10" height="10" rx="2" fill="#94A3B8"/>
+  <text x="231" y="606" class="sans" font-size="10.5" fill="#64748B">Other EVMs (speedup &amp; wins/25)</text>
+  <text x="932" y="606" text-anchor="end" class="mono" font-size="10" fill="#64748B">Apple Silicon ARM64 · Zig 0.17.1 ReleaseFast · P-core pinned</text>
+</svg>
