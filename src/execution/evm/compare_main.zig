@@ -1,4 +1,4 @@
-//! Cross-EVM apples-to-apples benchmark runner for needlefish.
+//! Cross-EVM apples-to-apples benchmark runner for Kingfisher (needlefish's 3-tier EVM).
 //!
 //! Reads a canonical JSON workload (`bench/compare/workloads/*.json`) and emits
 //! standardized JSON timing and verification results to stdout.
@@ -266,15 +266,16 @@ fn prepare_workload(
     errdefer state.deinit(gpa);
     const memo_default = (evm.env.Config{}).keccak_memo_entries;
     const is_jit = std.mem.eql(u8, opts.mode, "jit") or
-        std.mem.eql(u8, opts.engine, "needlefish-jit");
-    const is_interp = std.mem.eql(u8, opts.engine, "needlefish-interp") or
-        (std.mem.eql(u8, opts.mode, "cold") and !is_jit);
+        std.mem.eql(u8, opts.engine, "needlefish-jit") or
+        std.mem.eql(u8, opts.engine, "kingfisher-jit");
+    const is_adaptive = std.mem.eql(u8, opts.engine, "needlefish-adaptive") or
+        std.mem.eql(u8, opts.engine, "kingfisher-adaptive");
     const tier_mode: evm.env.TierMode = if (is_jit)
         .jit_eager
-    else if (is_interp)
-        .interpreter
+    else if (is_adaptive)
+        .adaptive
     else
-        .adaptive;
+        .interpreter;
     var machine = try evm.Evm.init(gpa, .{
         .chain_id = chain_id,
         .keccak_memo_entries = if (opts.keccak_memo) memo_default else 0,

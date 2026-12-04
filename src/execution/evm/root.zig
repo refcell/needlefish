@@ -1,4 +1,6 @@
-//! The EVM: interpreter, gas schedule, journaled state, frames, and transactions.
+//! Kingfisher: needlefish's 3-tier zero-dependency EVM (Tier 0 cold lazy-JUMPDEST + OSR,
+//! Tier 1 `preserve_none` TCO direct-threaded interpreter, Tier 2 native AArch64/x86_64 JIT),
+//! gas schedule, journaled state, frames, and transactions.
 //! Mirrors revm / op-revm as used by base/base `crates/common/evm`.
 
 const std = @import("std");
