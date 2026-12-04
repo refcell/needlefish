@@ -82,23 +82,22 @@ pub fn code_to_exit(code: ExitCode) evm_module.Exit {
 
 // ------------------------------------------------------------------ pure math
 
-fn div_u256_by_u64(a: u256, d: u64) struct { q: u256, r: u64 } {
-    if (a <= std.math.maxInt(u64)) {
-        const a64: u64 = @intCast(a);
-        return .{ .q = a64 / d, .r = a64 % d };
-    }
-    const limbs: [4]u64 = @bitCast(a);
-    var q: [4]u64 = .{ 0, 0, 0, 0 };
-    var rem: u128 = 0;
-    var i: usize = 4;
-    while (i > 0) {
-        i -= 1;
-        if (rem == 0 and limbs[i] == 0) continue;
-        const cur: u128 = (rem << 64) | limbs[i];
-        q[i] = @intCast(cur / d);
-        rem = cur % d;
-    }
-    return .{ .q = @bitCast(q), .r = @intCast(rem) };
+noinline fn div_wide_slow(a: u256, b: u256, out: *u256) void {
+    out.* = uint.div(a, b);
+}
+
+noinline fn mod_wide_slow(a: u256, b: u256, out: *u256) void {
+    out.* = uint.rem(a, b);
+}
+
+noinline fn sdiv_wide_slow(abs_a: u256, abs_b: u256, neg: bool, out: *u256) void {
+    const q = uint.div(abs_a, abs_b);
+    out.* = if (neg) 0 -% q else q;
+}
+
+noinline fn smod_wide_slow(abs_a: u256, abs_b: u256, neg_a: bool, out: *u256) void {
+    const r = uint.rem(abs_a, abs_b);
+    out.* = if (neg_a) 0 -% r else r;
 }
 
 fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
@@ -107,63 +106,76 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
         out.* = 0;
         return;
     }
-    if (bv <= std.math.maxInt(u64)) {
-        out.* = div_u256_by_u64(a.*, @intCast(bv)).q;
+    const av = a.*;
+    const al: [4]u64 = @bitCast(av);
+    const bl: [4]u64 = @bitCast(bv);
+    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
+        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+        out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
         return;
     }
-    out.* = uint.div(a.*, bv);
+    return @call(.never_inline, div_wide_slow, .{ av, bv, out });
 }
+
 fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
-    const av = a.*;
     const bv = b.*;
     if (bv == 0) {
         out.* = 0;
         return;
     }
-    const sa: i256 = @bitCast(av);
-    const sb: i256 = @bitCast(bv);
-    const neg_a = sa < 0;
-    const neg_b = sb < 0;
+    const av = a.*;
+    const neg_a = @as(i256, @bitCast(av)) < 0;
+    const neg_b = @as(i256, @bitCast(bv)) < 0;
+    const abs_a: u256 = if (neg_a) 0 -% av else av;
     const abs_b: u256 = if (neg_b) 0 -% bv else bv;
-    if (abs_b <= std.math.maxInt(u64)) {
-        const abs_a: u256 = if (neg_a) 0 -% av else av;
-        const q = div_u256_by_u64(abs_a, @intCast(abs_b)).q;
+    const al: [4]u64 = @bitCast(abs_a);
+    const bl: [4]u64 = @bitCast(abs_b);
+    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
+        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+        const q: u256 = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
         out.* = if (neg_a != neg_b) 0 -% q else q;
         return;
     }
-    out.* = interpreter.sdiv(av, bv);
+    return @call(.never_inline, sdiv_wide_slow, .{ abs_a, abs_b, neg_a != neg_b, out });
 }
+
 fn h_mod(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const bv = b.*;
     if (bv == 0) {
         out.* = 0;
         return;
     }
-    if (bv <= std.math.maxInt(u64)) {
-        out.* = div_u256_by_u64(a.*, @intCast(bv)).r;
+    const av = a.*;
+    const al: [4]u64 = @bitCast(av);
+    const bl: [4]u64 = @bitCast(bv);
+    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
+        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+        out.* = res.r;
         return;
     }
-    out.* = uint.rem(a.*, bv);
+    return @call(.never_inline, mod_wide_slow, .{ av, bv, out });
 }
+
 fn h_smod(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
-    const av = a.*;
     const bv = b.*;
     if (bv == 0) {
         out.* = 0;
         return;
     }
-    const sa: i256 = @bitCast(av);
-    const sb: i256 = @bitCast(bv);
-    const neg_a = sa < 0;
-    const neg_b = sb < 0;
+    const av = a.*;
+    const neg_a = @as(i256, @bitCast(av)) < 0;
+    const neg_b = @as(i256, @bitCast(bv)) < 0;
+    const abs_a: u256 = if (neg_a) 0 -% av else av;
     const abs_b: u256 = if (neg_b) 0 -% bv else bv;
-    if (abs_b <= std.math.maxInt(u64)) {
-        const abs_a: u256 = if (neg_a) 0 -% av else av;
-        const r: u256 = div_u256_by_u64(abs_a, @intCast(abs_b)).r;
+    const al: [4]u64 = @bitCast(abs_a);
+    const bl: [4]u64 = @bitCast(abs_b);
+    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
+        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+        const r: u256 = res.r;
         out.* = if (neg_a) 0 -% r else r;
         return;
     }
-    out.* = interpreter.smod(av, bv);
+    return @call(.never_inline, smod_wide_slow, .{ abs_a, abs_b, neg_a, out });
 }
 fn h_addmod(a: *const u256, b: *const u256, n: *const u256, out: *u256) callconv(.c) void {
     out.* = interpreter.addmod(a.*, b.*, n.*);

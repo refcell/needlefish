@@ -403,10 +403,10 @@ pub const State = struct {
     reset_epoch: u64 = 1,
     /// Monotonic counter bumped whenever any warm/stamped slot in `hot_slots` may be invalidated.
     hot_epoch: u64 = 1,
-    /// 64-entry direct-mapped hot storage slot cache (invalidated O(1) by `hot_epoch`).
+    /// 256-entry direct-mapped hot storage slot cache (invalidated O(1) by `hot_epoch`).
     hot_slots: [hot_slot_entries]HotSlot = @splat(.{}),
 
-    pub const hot_slot_entries: usize = 64;
+    pub const hot_slot_entries: usize = 256;
     pub const slot_present_offset: u32 = @offsetOf(Slot, "present");
     pub const slot_original_offset: u32 = @offsetOf(Slot, "original");
     pub const slot_journal_epoch_offset: u32 = @offsetOf(Slot, "journal_epoch");

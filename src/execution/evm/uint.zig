@@ -162,6 +162,48 @@ inline fn div_2by1(high: u64, low: u64, d: u64, v: u64) QuotientRemainder {
     return .{ .quotient = quotient, .remainder = remainder };
 }
 
+pub const DivRem128 = struct { q1: u64, q0: u64, r: u64 };
+
+/// Fast `u128 / u64` division using Möller-Granlund 2-by-1 without `u320` normalization.
+pub inline fn div_rem_u128_by_u64(hi: u64, lo: u64, d: u64) DivRem128 {
+    assert(d != 0);
+    if (hi == 0) {
+        const q0 = lo / d;
+        return .{ .q1 = 0, .q0 = q0, .r = lo - q0 * d };
+    }
+    var q1: u64 = 0;
+    var rem_hi: u64 = hi;
+    if (rem_hi >= d) {
+        q1 = rem_hi / d;
+        rem_hi -= q1 * d;
+    }
+    const shift: u6 = @intCast(@clz(d));
+    const dn = d << shift;
+    const v = reciprocal_inline(dn);
+    const nh = if (shift == 0)
+        rem_hi
+    else
+        (rem_hi << shift) | (lo >> @intCast(@as(u7, 64) - shift));
+    const nl = lo << shift;
+    const qr = div_2by1(nh, nl, dn, v);
+    return .{ .q1 = q1, .q0 = qr.quotient, .r = qr.remainder >> shift };
+}
+
+inline fn reciprocal_inline(d: u64) u64 {
+    assert(d >> 63 == 1);
+    const d9 = d >> 55;
+    const v0: u64 = reciprocal_table[d9 - 256];
+    const d40 = (d >> 24) + 1;
+    const v1 = (v0 << 11) -% @as(u64, @as(u32, @truncate((v0 *% v0 *% d40) >> 40))) -% 1;
+    const v2 = (v1 << 13) +% ((v1 *% ((1 << 60) -% v1 *% d40)) >> 47);
+    const d0 = d & 1;
+    const d63 = (d >> 1) + d0;
+    const e = ((v2 >> 1) & (0 -% d0)) -% v2 *% d63;
+    const v3 = (high_product(v2, e) >> 1) +% (v2 << 31);
+    const product = @as(u128, v3) * d +% d;
+    return v3 -% @as(u64, @truncate(product >> 64)) -% d;
+}
+
 fn Limbs(comptime T: type) type {
     return [@bitSizeOf(T) / limb_bits]u64;
 }
@@ -467,4 +509,37 @@ fn fuzz_div_rem(_: void, bytes: []const u8) !void {
 
 test "uint: fuzz div_rem" {
     try fuzz.run_bytes({}, fuzz_div_rem, .{ .seed = 0x0d17_0002, .iterations = 512 });
+}
+
+test "uint: div_rem_u128_by_u64 matches builtin u128 division" {
+    const cases = [_]struct { hi: u64, lo: u64, d: u64 }{
+        .{ .hi = 0, .lo = 0, .d = 1 },
+        .{ .hi = 0, .lo = std.math.maxInt(u64), .d = 1 },
+        .{ .hi = 0, .lo = 123_456_789, .d = 1_000_000 },
+        .{ .hi = 1, .lo = 0, .d = 2 },
+        .{ .hi = 1, .lo = 0, .d = 1_000_000 },
+        .{ .hi = 999_999, .lo = std.math.maxInt(u64), .d = 1_000_000 },
+        .{ .hi = 1_000_000, .lo = 0, .d = 1_000_000 },
+        .{ .hi = std.math.maxInt(u64), .lo = std.math.maxInt(u64), .d = 1 },
+        .{ .hi = std.math.maxInt(u64), .lo = std.math.maxInt(u64), .d = std.math.maxInt(u64) },
+        .{ .hi = (1 << 63) - 1, .lo = std.math.maxInt(u64), .d = (1 << 63) | 7 },
+        .{ .hi = (1 << 63) | 5, .lo = 0x1234_5678, .d = (1 << 63) | 3 },
+    };
+    for (cases) |tc| {
+        const res = div_rem_u128_by_u64(tc.hi, tc.lo, tc.d);
+        const wide: u128 = (@as(u128, tc.hi) << 64) | tc.lo;
+        try std.testing.expectEqual(wide / tc.d, (@as(u128, res.q1) << 64) | res.q0);
+        try std.testing.expectEqual(@as(u64, @intCast(wide % tc.d)), res.r);
+    }
+    var prng = Prng.init(0x0d17_0128);
+    var i: u32 = 0;
+    while (i < 5_000) : (i += 1) {
+        const hi = prng.int(u64);
+        const lo = prng.int(u64);
+        const d = @max(@as(u64, 1), @as(u64, @truncate(shaped(u64, &prng))));
+        const res = div_rem_u128_by_u64(hi, lo, d);
+        const wide: u128 = (@as(u128, hi) << 64) | lo;
+        try std.testing.expectEqual(wide / d, (@as(u128, res.q1) << 64) | res.q0);
+        try std.testing.expectEqual(@as(u64, @intCast(wide % d)), res.r);
+    }
 }

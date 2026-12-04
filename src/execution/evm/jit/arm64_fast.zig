@@ -414,23 +414,61 @@ pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
     try vs.push_limbs(dest);
 }
 
-/// Runtime narrow-operand 1x4 fast path for 256-bit MUL when both operands carry upper limbs.
+fn emit_mul_signed64(
+    cg: *Codegen,
+    a: Limbs,
+    b: Limbs,
+    dest: Limbs,
+    full: Label,
+) Error!void {
+    const e = &cg.e;
+    try e.asr_imm(T.a, a[0], 63);
+    try e.cmp(a[1], T.a);
+    try e.ccmp(a[2], T.a, 0, .eq);
+    try e.ccmp(a[3], T.a, 0, .eq);
+    try cg.bcond(.ne, full);
+    try e.asr_imm(T.a, b[0], 63);
+    try e.cmp(b[1], T.a);
+    try e.ccmp(b[2], T.a, 0, .eq);
+    try e.ccmp(b[3], T.a, 0, .eq);
+    try cg.bcond(.ne, full);
+    try e.mul(dest[0], a[0], b[0]);
+    try e.smulh(dest[1], a[0], b[0]);
+    try e.asr_imm(dest[2], dest[1], 63);
+    try e.mov(dest[3], dest[2]);
+}
+
+/// Runtime narrow-operand (u64x64, 1x4, signed i64x64) fast paths for 256-bit MUL.
 pub fn mul_wide(cg: *Codegen, a_val: VVal, b_val: VVal) Error!void {
     const vs = &cg.vs;
+    const e = &cg.e;
     const a = try vs.to_regs(a_val);
     const b = try vs.to_regs(b_val);
     const dest = try vs.alloc4();
+    const try_b = try cg.new_label();
     const try_a = try cg.new_label();
+    const try_signed = try cg.new_label();
     const full = try cg.new_label();
     const done = try cg.new_label();
     const hb = try or_limbs(cg, &.{ b[1], b[2], b[3] });
     if (hb != zr) try cg.cbnz(hb, try_a);
+    const ha_b = try or_limbs(cg, &.{ a[1], a[2], a[3] });
+    if (ha_b != zr) try cg.cbnz(ha_b, try_b);
+    try e.mul(dest[0], a[0], b[0]);
+    try e.umulh(dest[1], a[0], b[0]);
+    try e.movz(dest[2], 0, 0);
+    try e.movz(dest[3], 0, 0);
+    try cg.b(done);
+    cg.bind(try_b);
     try lower.mul_1x4_into(vs, dest, b[0], a);
     try cg.b(done);
     cg.bind(try_a);
     const ha = try or_limbs(cg, &.{ a[1], a[2], a[3] });
-    if (ha != zr) try cg.cbnz(ha, full);
+    if (ha != zr) try cg.cbnz(ha, try_signed);
     try lower.mul_1x4_into(vs, dest, a[0], b);
+    try cg.b(done);
+    cg.bind(try_signed);
+    try emit_mul_signed64(cg, a, b, dest, full);
     try cg.b(done);
     cg.bind(full);
     try lower.mul_into(vs, dest, a, b);
@@ -534,12 +572,14 @@ fn emit_div_u31_limb(
     try e.umulh(T.a, x, m_reg);
     try e.sub(T.b, x, T.a);
     try e.add_lsr(T.a, T.a, T.b, 1);
+    const q_tmp = if (r_out != null and q_dst == x) T.a else q_dst;
     if (shift == 0) {
-        if (q_dst != T.a) try e.mov(q_dst, T.a);
+        if (q_tmp != T.a) try e.mov(q_tmp, T.a);
     } else {
-        try e.lsr_imm(q_dst, T.a, shift);
+        try e.lsr_imm(q_tmp, T.a, shift);
     }
-    if (r_out) |r| try e.msub(r, q_dst, c_reg, x);
+    if (r_out) |r| try e.msub(r, q_tmp, c_reg, x);
+    if (q_tmp != q_dst) try e.mov(q_dst, q_tmp);
 }
 
 fn emit_add_u128_at(e: *a64.Emitter, dest: Limbs, start: usize, lo: Reg, hi: Reg) Error!void {
@@ -709,6 +749,137 @@ fn div_mod_const_u31(cg: *Codegen, dividend: VVal, c: u64, modulo: bool) Error!v
     return vs.push_limbs(dest);
 }
 
+const ConstDivPlan = struct {
+    shr: u8,
+    factors: [3]u64,
+    len: u8,
+};
+
+fn plan_const_div(c: u256) ?ConstDivPlan {
+    if (c < 2) return null;
+    const tz: u8 = @intCast(@ctz(c));
+    var rem: u256 = c >> @intCast(tz);
+    if (rem == 1) return .{ .shr = tz, .factors = .{ 0, 0, 0 }, .len = 0 };
+    var out: ConstDivPlan = .{ .shr = tz, .factors = .{ 0, 0, 0 }, .len = 0 };
+    const five13: u256 = 1_220_703_125;
+    while (rem > std.math.maxInt(u31) and out.len < 2) {
+        if (rem % five13 != 0) return null;
+        out.factors[out.len] = @intCast(five13);
+        out.len += 1;
+        rem /= five13;
+    }
+    if (rem > std.math.maxInt(u31) or rem < 3) return null;
+    out.factors[out.len] = @intCast(rem);
+    out.len += 1;
+    return out;
+}
+
+fn emit_u256_shr_const(e: *a64.Emitter, src: Limbs, dest: Limbs, shift: u8) Error!void {
+    const w: usize = shift / 64;
+    const b: u6 = @intCast(shift % 64);
+    for (0..4) |k| {
+        const lo = if (k + w < 4) src[k + w] else zr;
+        const hi = if (b != 0 and k + w + 1 < 4) src[k + w + 1] else zr;
+        if (lo == zr and hi == zr) {
+            try e.movz(dest[k], 0, 0);
+        } else if (b == 0) {
+            if (dest[k] != lo) try e.mov(dest[k], lo);
+        } else if (hi == zr) {
+            try e.lsr_imm(dest[k], lo, b);
+        } else if (lo == zr) {
+            try e.lsl_imm(dest[k], hi, @intCast(64 - @as(u7, b)));
+        } else {
+            try e.extr(dest[k], hi, lo, b);
+        }
+    }
+}
+
+fn emit_u256_abs_neg(e: *a64.Emitter, src: Limbs, dest: Limbs, sign: Reg, bit: Reg) Error!void {
+    for (0..4) |k| try e.eor(dest[k], src[k], sign);
+    try e.adds(dest[0], dest[0], bit);
+    try e.adcs(dest[1], dest[1], zr);
+    try e.adcs(dest[2], dest[2], zr);
+    try e.adc(dest[3], dest[3], zr);
+}
+
+fn emit_div_u31_inplace(cg: *Codegen, dest: Limbs, factors: []const u64) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const m_reg = try vs.alloc();
+    if (factors.len == 0) return;
+    std.debug.assert(factors.len <= 3);
+    const c_reg = try vs.alloc();
+    errdefer vs.release_reg(c_reg);
+    const r1_reg = try vs.alloc();
+    errdefer vs.release_reg(r1_reg);
+    const r2_reg = try vs.alloc();
+    errdefer vs.release_reg(r2_reg);
+    const r3_reg = try vs.alloc();
+    errdefer vs.release_reg(r3_reg);
+    const u0_reg = try vs.alloc();
+    errdefer vs.release_reg(u0_reg);
+    for (factors) |c| {
+        const p = div_u31_params(c);
+        try e.mov_imm64(m_reg, p.m_lo);
+        try e.mov_imm64(c_reg, c);
+        try emit_div_u31_limb(e, dest[0], m_reg, p.shift, c_reg, dest[0], u0_reg);
+        try emit_div_u31_limb(e, dest[1], m_reg, p.shift, c_reg, dest[1], r1_reg);
+        try emit_div_u31_limb(e, dest[2], m_reg, p.shift, c_reg, dest[2], r2_reg);
+        try emit_div_u31_limb(e, dest[3], m_reg, p.shift, c_reg, dest[3], r3_reg);
+        try e.mov_imm64(T.d, p.r1);
+        try e.madd(u0_reg, r1_reg, T.d, u0_reg);
+        if (p.r2 != 0) {
+            try e.mov_imm64(T.d, p.r2);
+            try e.madd(u0_reg, r2_reg, T.d, u0_reg);
+        }
+        if (p.r3 != 0) {
+            try e.mov_imm64(T.d, p.r3);
+            try e.madd(u0_reg, r3_reg, T.d, u0_reg);
+        }
+        try emit_div_u31_limb(e, u0_reg, m_reg, p.shift, c_reg, u0_reg, null);
+        try emit_div_u31_combine(e, dest, p, r1_reg, r2_reg, r3_reg, u0_reg, c_reg, m_reg);
+    }
+    vs.release_reg(u0_reg);
+    vs.release_reg(r3_reg);
+    vs.release_reg(r2_reg);
+    vs.release_reg(r1_reg);
+    vs.release_reg(c_reg);
+    vs.release_reg(m_reg);
+}
+
+fn div_const_plan(cg: *Codegen, dividend: VVal, plan: ConstDivPlan) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const a = try vs.to_regs(dividend);
+    const dest = try vs.alloc4();
+    if (plan.shr > 0) {
+        try emit_u256_shr_const(e, a, dest, plan.shr);
+    } else {
+        for (0..4) |k| try e.mov(dest[k], a[k]);
+    }
+    vs.release(a);
+    try emit_div_u31_inplace(cg, dest, plan.factors[0..plan.len]);
+    return vs.push_limbs(dest);
+}
+
+fn signed_div_const_plan(cg: *Codegen, dividend: VVal, plan: ConstDivPlan) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const a = try vs.to_regs(dividend);
+    const dest = try vs.alloc4();
+    const sign = try vs.alloc();
+    try e.asr_imm(sign, a[3], 63);
+    try e.lsr_imm(T.a, a[3], 63);
+    try emit_u256_abs_neg(e, a, dest, sign, T.a);
+    vs.release(a);
+    if (plan.shr > 0) try emit_u256_shr_const(e, dest, dest, plan.shr);
+    try emit_div_u31_inplace(cg, dest, plan.factors[0..plan.len]);
+    try e.lsr_imm(T.a, sign, 63);
+    try emit_u256_abs_neg(e, dest, dest, sign, T.a);
+    vs.release_reg(sign);
+    return vs.push_limbs(dest);
+}
+
 fn shifted_div_limb(e: *a64.Emitter, a: Limbs, step: usize, s: u6, ui_reg: Reg) Error!Reg {
     if (s == 0) return a[step];
     const hi = a[step];
@@ -722,6 +893,27 @@ fn shifted_div_limb(e: *a64.Emitter, a: Limbs, step: usize, s: u6, ui_reg: Reg) 
         try e.extr(ui_reg, hi, lo, @intCast(64 - @as(u7, s)));
     }
     return ui_reg;
+}
+
+fn div_mod_narrow_u31(cg: *Codegen, dividend: VVal, c: u64, modulo: bool) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const p = div_u31_params(c);
+    const a = try vs.to_regs(dividend);
+    const out = try vs.alloc();
+    try e.mov_imm64(T.c, p.m_lo);
+    if (modulo) try e.mov_imm64(T.d, c);
+    try emit_div_u31_limb(
+        e,
+        a[0],
+        T.c,
+        p.shift,
+        T.d,
+        if (modulo) null else out,
+        if (modulo) out else null,
+    );
+    vs.release(a);
+    return vs.push(.{ .reg64 = out });
 }
 
 pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
@@ -749,10 +941,16 @@ pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
             vs.release(limbs);
             return vs.push_limbs(out);
         }
-        if (c <= std.math.maxInt(u64) and !dividend.is_narrow()) {
-            if (c >= 3 and c <= std.math.maxInt(u31)) {
+        if (c >= 3 and c <= std.math.maxInt(u31)) {
+            if (!dividend.is_narrow()) {
                 return div_mod_const_u31(cg, dividend, @intCast(c), modulo);
             }
+            return div_mod_narrow_u31(cg, dividend, @intCast(c), modulo);
+        }
+        if (!modulo and !dividend.is_narrow()) {
+            if (plan_const_div(c)) |plan| return div_const_plan(cg, dividend, plan);
+        }
+        if (c <= std.math.maxInt(u64) and !dividend.is_narrow()) {
             return div_mod_const_u64(cg, dividend, @intCast(c), modulo);
         }
     }
@@ -804,12 +1002,169 @@ fn check_signed64(cg: *Codegen, val: VVal, limbs: Limbs, slow: Label) Error!void
     try cg.bcond(.ne, slow);
 }
 
+const SignedDivMagic = struct {
+    m: i64,
+    shift: u6,
+    add_self: bool,
+};
+
+fn signed_div_magic(d: u64) SignedDivMagic {
+    const two63: u128 = @as(u128, 1) << 63;
+    const anc: u128 = two63 - 1 - (two63 % d);
+    var p: u7 = 63;
+    var q1: u128 = two63 / anc;
+    var r1: u128 = two63 - q1 * anc;
+    var q2: u128 = two63 / d;
+    var r2: u128 = two63 - q2 * d;
+    while (true) {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if (r1 >= anc) {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if (r2 >= d) {
+            q2 += 1;
+            r2 -= d;
+        }
+        const delta: u128 = d - r2;
+        if (q1 > delta or (q1 == delta and r1 != 0)) break;
+    }
+    const m_u: u128 = q2 + 1;
+    return .{
+        .m = @bitCast(@as(u64, @truncate(m_u))),
+        .shift = @intCast(p - 64),
+        .add_self = m_u >= two63,
+    };
+}
+
+fn emit_sdiv_const_i64(e: *a64.Emitter, a0: Reg, d: u64, dst: Reg, modulo: bool) Error!void {
+    const q_reg = if (modulo) T.c else dst;
+    if (ops.power_of_two(d)) |shift| {
+        const k: u6 = @intCast(shift);
+        try e.asr_imm(T.a, a0, 63);
+        try e.add_lsr(T.b, a0, T.a, @intCast(64 - @as(u7, k)));
+        try e.asr_imm(q_reg, T.b, k);
+        if (modulo) {
+            try e.lsl_imm(T.a, q_reg, k);
+            try e.sub(dst, a0, T.a);
+        }
+        return;
+    }
+    const magic = signed_div_magic(d);
+    try e.mov_imm64(T.b, @bitCast(magic.m));
+    try e.smulh(T.a, a0, T.b);
+    if (magic.add_self) try e.add(T.a, T.a, a0);
+    if (magic.shift > 0) try e.asr_imm(T.a, T.a, magic.shift);
+    try e.add_lsr(q_reg, T.a, a0, 63);
+    if (modulo) {
+        try e.mov_imm64(T.a, d);
+        try e.msub(dst, q_reg, T.a, a0);
+    }
+}
+
+fn signed_div_mod_const_pos(
+    cg: *Codegen,
+    instr: analysis.Instr,
+    dividend: VVal,
+    d: u64,
+    modulo: bool,
+) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    if (d == 1) {
+        if (modulo) {
+            vs.release_val(dividend);
+            return vs.push_const(0);
+        }
+        return vs.push(dividend);
+    }
+    const a = try vs.to_regs(dividend);
+    const dest = try vs.alloc4();
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    try check_signed64(cg, dividend, a, slow);
+    try emit_sdiv_const_i64(e, a[0], d, dest[0], modulo);
+    try e.asr_imm(dest[1], dest[0], 63);
+    try e.mov(dest[2], dest[1]);
+    try e.mov(dest[3], dest[1]);
+    vs.release(a);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .binary,
+        .helper = instr.shape(cg.shapes).helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ .{ .limbs = a }, .{ .constant = d }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+    try vs.push_limbs(dest);
+}
+
+fn try_signed_div_mod_const(
+    cg: *Codegen,
+    instr: analysis.Instr,
+    dividend: VVal,
+    c: u256,
+    modulo: bool,
+) Error!bool {
+    if (c == 0) {
+        _ = try cg.pop_val();
+        _ = try cg.pop_val();
+        cg.vs.release_val(dividend);
+        try cg.vs.push_const(0);
+        return true;
+    }
+    if (c == 1) {
+        _ = try cg.pop_val();
+        _ = try cg.pop_val();
+        if (modulo) {
+            cg.vs.release_val(dividend);
+            try cg.vs.push_const(0);
+        } else {
+            try cg.vs.push(dividend);
+        }
+        return true;
+    }
+    if (!modulo and c < (@as(u256, 1) << 255)) {
+        if (dividend.is_narrow() and c >= 3 and c <= std.math.maxInt(u31)) {
+            _ = try cg.pop_val();
+            _ = try cg.pop_val();
+            try div_mod_narrow_u31(cg, dividend, @intCast(c), false);
+            return true;
+        }
+        if (!dividend.is_narrow()) {
+            if (plan_const_div(c)) |plan| {
+                _ = try cg.pop_val();
+                _ = try cg.pop_val();
+                try signed_div_const_plan(cg, dividend, plan);
+                return true;
+            }
+        }
+    }
+    if (c <= std.math.maxInt(i64)) {
+        _ = try cg.pop_val();
+        _ = try cg.pop_val();
+        try signed_div_mod_const_pos(cg, instr, dividend, @intCast(c), modulo);
+        return true;
+    }
+    return false;
+}
+
 pub fn signed_div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
     const e = &cg.e;
     const modulo = instr.op_byte == 0x07;
     const dividend = vs.peek(0) orelse return error.UnsupportedOpcode;
     const divisor = vs.peek(1) orelse return error.UnsupportedOpcode;
+    if (dividend != .const_u256 and divisor == .const_u256) {
+        if (try try_signed_div_mod_const(cg, instr, dividend, divisor.const_u256, modulo)) return;
+    }
     const min_i64: u256 = @bitCast(@as(i256, std.math.minInt(i64)));
     const a_ok = dividend != .const_u256 or
         (check_const_i64(dividend.const_u256) and dividend.const_u256 != min_i64);
@@ -929,23 +1284,24 @@ fn emit_cmp_mem256(
 
 /// Probe `state.hot_slots` for `key`. Hit leaves `*State.Slot` in `T.c`; miss jumps to `slow`.
 fn emit_hot_slot_probe(cg: *Codegen, key: Operand, slow: Label) Error!void {
+    comptime std.debug.assert(state_mod.State.hot_slot_entries == 256);
     const e = &cg.e;
     try e.ldr(T.a, R.ctx, ctx_offset("frame_account"));
     switch (key) {
         .limbs => |l| {
             if (l[0] == zr) {
-                try e.ubfx(T.b, T.a, 6, 6);
+                try e.ubfx(T.b, T.a, 6, 8);
             } else {
                 try e.eor_lsr(T.b, l[0], T.a, 6);
-                try e.ubfx(T.b, T.b, 0, 6);
+                try e.ubfx(T.b, T.b, 0, 8);
             }
         },
         .constant => |v| {
-            const lo: u16 = @intCast(@as(u64, @truncate(v)) & 63);
+            const lo: u16 = @intCast(@as(u64, @truncate(v)) & 255);
             if (lo == 0) {
-                try e.ubfx(T.b, T.a, 6, 6);
+                try e.ubfx(T.b, T.a, 6, 8);
             } else {
-                try e.ubfx(T.b, T.a, 6, 6);
+                try e.ubfx(T.b, T.a, 6, 8);
                 try e.movz(T.d, lo, 0);
                 try e.eor(T.b, T.b, T.d);
             }

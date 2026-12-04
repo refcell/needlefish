@@ -216,6 +216,9 @@ pub const Emitter = struct {
     pub fn umulh(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
         try self.rrr(0x9BC07C00, rd, rn, rm);
     }
+    pub fn smulh(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.rrr(0x9B407C00, rd, rn, rm);
+    }
     pub fn udiv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
         try self.rrr(0x9AC00800, rd, rn, rm);
     }
@@ -446,4 +449,8 @@ test "jit arm64_emit: branch patching and key encodings" {
     try std.testing.expectEqual(@as(u32, 0xB5000061), e.words.items[2]);
     try std.testing.expectEqual(@as(u32, 0x90000029), e.words.items[3]);
     try std.testing.expectEqual(@as(u32, 0x9108D129), e.words.items[4]);
+    try e.add_lsr(1, 2, 3, 1);
+    try e.smulh(4, 5, 6);
+    try std.testing.expectEqual(@as(u32, 0x8B430441), e.words.items[5]);
+    try std.testing.expectEqual(@as(u32, 0x9B467CA4), e.words.items[6]);
 }
