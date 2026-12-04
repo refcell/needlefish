@@ -37,6 +37,7 @@ const unbound = std.math.maxInt(u32);
 const Fixup = struct { at: u32, label: Label, kind: a64.FixupKind };
 const Edge = struct { entry: Label, target: Label, start: u32, len: u32, depth: i32, carry: u8 };
 const HeaderEntry = struct { index: u32, body: Label };
+const RotatedHeader = struct { header: u32, body: Label };
 
 const max_continued_window = 64;
 pub const max_edge_window = 8;
@@ -66,6 +67,9 @@ pub const Codegen = struct {
     edges: std.ArrayList(Edge) = .empty,
     saved: std.ArrayList(vstack.Entry) = .empty,
     headers: std.ArrayList(HeaderEntry) = .empty,
+    rotated: std.ArrayList(RotatedHeader) = .empty,
+    pending_align_label: ?Label = null,
+    rotate_body_label: ?Label = null,
     checked_growth: i64 = 0,
     checked_mem_bytes: u64 = 0,
     cur_block: usize = 0,
@@ -117,6 +121,7 @@ pub const Codegen = struct {
         self.edges.deinit(self.allocator);
         self.saved.deinit(self.allocator);
         self.headers.deinit(self.allocator);
+        self.rotated.deinit(self.allocator);
     }
 
     fn block_label(index: usize) Label {
@@ -377,11 +382,72 @@ pub const Codegen = struct {
         return if (self.vs.len() >= carry) carry else 0;
     }
 
+    fn rotated_body(self: *const Codegen, index: usize) ?Label {
+        for (self.rotated.items) |entry| {
+            if (entry.header == index) return entry.body;
+        }
+        return null;
+    }
+
+    fn is_rotatable_header(self: *const Codegen, index: usize) bool {
+        const blocks = self.an.blocks.items;
+        const block = blocks[index];
+        if (block.carry == 0 or !block.falls_through or index + 1 >= blocks.len) return false;
+        if (blocks[index + 1].is_dest or block.min_stack > block.carry) return false;
+        if (block.count == 0 or block.count > 8) return false;
+        var pc: u32 = block.start_pc;
+        var prev_push: ?u256 = null;
+        while (pc < block.end_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            if (ins.kind.ends_segment()) return false;
+            const at_end = ins.next() == block.end_pc;
+            switch (ins.kind) {
+                .jumpdest, .dup, .swap, .pop, .iszero, .eq, .lt, .gt, .slt, .sgt => {
+                    prev_push = null;
+                },
+                .push => prev_push = ins.immediate(self.code),
+                .jumpi => {
+                    if (!at_end) return false;
+                    const dest = prev_push orelse return false;
+                    const dest_idx = self.an.dest_block(dest) orelse return false;
+                    return dest_idx != index and dest_idx != index + 1;
+                },
+                else => return false,
+            }
+            pc = ins.next();
+        }
+        return false;
+    }
+
+    fn emit_rotated_backedge(self: *Codegen, index: usize, carry: u8, body: Label) Error!void {
+        const block = self.an.blocks.items[index];
+        try self.vs.transfer(carry);
+        try self.vs.begin_carried(block.min_stack, carry);
+        self.checked_growth = block.max_growth;
+        self.checked_mem_bytes = 0;
+        try self.charge_gas(self.segment_gas(block.start_pc, block.end_pc));
+        self.rotate_body_label = body;
+        defer self.rotate_body_label = null;
+        var pc: u32 = block.start_pc;
+        while (pc < block.end_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            pc = try self.emit_instr(ins, block.end_pc, index);
+        }
+        try self.vs.begin(0);
+        self.checked_growth = 0;
+        self.checked_mem_bytes = 0;
+    }
+
     fn leave_to(self: *Codegen, index: usize, adjacent: bool) Error!void {
         const carry = self.carry_to(index);
         const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
         const skip_ovf = carry > 0 and !adjacent and
             self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
+        if (skip_ovf and carry == self.an.blocks.items[index].carry) {
+            if (self.rotated_body(index)) |body| {
+                return self.emit_rotated_backedge(index, carry, body);
+            }
+        }
         try self.vs.transfer(carry);
         self.checked_growth = 0;
         self.checked_mem_bytes = 0;
@@ -456,6 +522,15 @@ pub const Codegen = struct {
         const carry = self.carry_to(index);
         const target_label = self.branch_carry_target(index, carry);
         const is_noop = (carry == 0 and vs.is_flushed()) or (carry > 0 and vs.edge_is_noop(carry));
+        if (self.rotate_body_label) |body_lbl| {
+            const dest: Label = if (is_noop)
+                target_label
+            else
+                try self.append_edge_stub(target_label, carry);
+            if (reg == zr) return self.b(if (zero) dest else body_lbl);
+            if (zero) try self.cbnz(reg, body_lbl) else try self.cbz(reg, body_lbl);
+            return self.b(dest);
+        }
         if (reg != zr and !is_noop and self.can_invert_backedge(index, is_tail)) {
             const fall = try self.append_edge_stub(block_label(self.cur_block + 1), 0);
             if (zero) try self.cbnz(reg, fall) else try self.cbz(reg, fall);
@@ -483,7 +558,16 @@ pub const Codegen = struct {
         }
         const carry = self.carry_to(index);
         const target_label = self.branch_carry_target(index, carry);
-        if ((carry == 0 and vs.is_flushed()) or (carry > 0 and vs.edge_is_noop(carry))) {
+        const is_noop = (carry == 0 and vs.is_flushed()) or (carry > 0 and vs.edge_is_noop(carry));
+        if (self.rotate_body_label) |body_lbl| {
+            const dest: Label = if (is_noop)
+                target_label
+            else
+                try self.append_edge_stub(target_label, carry);
+            try self.bcond(cond.invert(), body_lbl);
+            return self.b(dest);
+        }
+        if (is_noop) {
             return self.bcond(cond, target_label);
         }
         if (self.can_invert_backedge(index, is_tail)) {
@@ -602,6 +686,11 @@ pub const Codegen = struct {
     fn emit_block(self: *Codegen, index: usize) Error!void {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
+        if (self.pending_align_label) |lbl| {
+            self.pending_align_label = null;
+            while ((self.e.offset() & 15) != 0) try self.e.nop();
+            self.bind(lbl);
+        }
         try self.enter_block(index);
         var pc: u32 = block.start_pc;
         var segment_ended = false;
@@ -619,7 +708,18 @@ pub const Codegen = struct {
             try self.vs.flush();
             return self.exit_with(.stop);
         }
-        if (blocks[index + 1].is_dest) try self.leave_to(index + 1, true);
+        if (blocks[index + 1].is_dest) {
+            try self.leave_to(index + 1, true);
+        } else if (self.is_rotatable_header(index) and
+            self.vs.len() == block.carry and self.vs.edge_is_noop(block.carry))
+        {
+            const body_lbl = try self.new_label();
+            try self.rotated.append(self.allocator, .{
+                .header = @intCast(index),
+                .body = body_lbl,
+            });
+            self.pending_align_label = body_lbl;
+        }
     }
 
     fn emit_instr(self: *Codegen, instr: Instr, end_pc: u32, block_index: usize) Error!u32 {

@@ -65,6 +65,10 @@ pub const Emitter = struct {
         try self.grow(word);
     }
 
+    pub fn nop(self: *Emitter) Error!void {
+        return self.emit(0xD503_201F);
+    }
+
     fn grow(self: *Emitter, word: u32) Error!void {
         @branchHint(.cold);
         try self.words.append(self.allocator, word);

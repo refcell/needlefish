@@ -776,6 +776,7 @@ pub const ScheduleCache = struct {
     }
 
     pub fn get(c: *const ScheduleCache, hash: *const [32]u8, fork: Fork) ?*const CompiledSchedule {
+        if (c.count == 0) return null;
         var idx = c.slot_index(hash, fork);
         var probes: usize = 0;
         while (probes < c.entries.len) : (probes += 1) {

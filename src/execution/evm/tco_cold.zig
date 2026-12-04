@@ -24,7 +24,6 @@ const Evm = evm_module.Evm;
 const Exit = evm_module.Exit;
 
 const BackSlot = struct { edge: u64, hits: u8 };
-const inline_bitmap_bytes = 3073;
 const inline_jd_cap = 16;
 const back_hits_cap = 8;
 const osr_large_gas: u64 = 200_000;
@@ -91,7 +90,6 @@ pub const LazyJumpDests = struct {
     back_hits_len: u8 = 0,
     inline_jd: [inline_jd_cap]u32 = undefined,
     back_hits: [back_hits_cap]BackSlot = undefined,
-    inline_buf: [inline_bitmap_bytes]u8 = undefined,
 
     pub inline fn osr_gas_for(code_len: usize) u64 {
         return if (code_len < 1024) 0 else @min(osr_large_gas, @as(u64, code_len) * 64);
@@ -127,14 +125,10 @@ pub const LazyJumpDests = struct {
 
     fn init_bitmap(jd: *LazyJumpDests, code_len: usize, evm: *Evm) bool {
         const need = (code_len + 7) / 8;
-        if (need <= inline_bitmap_bytes) {
-            jd.bits = jd.inline_buf[0..need];
-        } else {
-            const arena = &evm.arena;
-            if (arena.buffer.len - arena.used < need) return false;
-            jd.bits = arena.buffer[arena.used..][0..need];
-            arena.used += need;
-        }
+        const arena = &evm.arena;
+        if (arena.buffer.len - arena.used < need) return false;
+        jd.bits = arena.buffer[arena.used..][0..need];
+        arena.used += need;
         if (need <= 512) {
             var z: usize = 0;
             while (z + 32 <= need) : (z += 32) {
@@ -261,12 +255,11 @@ const InlineStaticFn = *const fn (
     gas_in: u64,
     gas_req: u256,
 ) ?evm_module.InlineStaticOutcome;
-const InlineDelegateFn = *const fn (
-    evm: *Evm,
-    frame: *Frame,
-    sp: [*]u256,
-    gas_in: u64,
-) ?evm_module.InlineStaticOutcome;
+const ColdForkOps = struct {
+    sync_fn: SyncBridgeFn,
+    staticcall_fn: ?InlineStaticFn,
+    costs: *const [256]u32,
+};
 
 const ColdCtx = struct {
     stack_base: [*]u256,
@@ -277,13 +270,10 @@ const ColdCtx = struct {
     jd_bits: ?[*]const u8 = null,
     osr_gas_limit: u64,
     table: *const [256]ColdHandler,
+    fork_ops: *const ColdForkOps,
     frame: *Frame,
     evm: *Evm,
     jd: *LazyJumpDests,
-    sync_fn: SyncBridgeFn,
-    staticcall_fn: ?InlineStaticFn,
-    delegatecall_fn: ?InlineDelegateFn,
-    costs: *const [256]u32,
     initial_gas: u64,
     slow_dest: u64 = 0,
     osr_target: u32 = 0,
@@ -1637,7 +1627,7 @@ fn h_staticcall_berlin(
     const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
     const gas_req = abi.from_limbs(t0, t1, t2, t3);
-    if (ctx.staticcall_fn) |sc_fn| {
+    if (ctx.fork_ops.staticcall_fn) |sc_fn| {
         if (sc_fn(ctx.evm, ctx.frame, sp, sub[0], gas_req)) |res| {
             if (res.exit) |ex| {
                 flush_state(ctx, pc - 1, sp, res.gas_out, gas_req);
@@ -1662,14 +1652,12 @@ fn h_delegatecall_berlin(
     if (need_inputs(ctx, sp, 6)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, gas_mod.warm_storage_read);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-    if (ctx.delegatecall_fn) |dc_fn| {
-        if (dc_fn(ctx.evm, ctx.frame, sp, sub[0])) |res| {
-            if (res.exit) |ex| {
-                flush_state(ctx, pc - 1, sp, res.gas_out, abi.from_limbs(t0, t1, t2, t3));
-                return ex;
-            }
-            return dispatch_limbs(ctx, pc, sp + 5, res.gas_out, res.success, 0, 0, 0);
+    if (ctx.evm.try_inline_empty_delegatecall(ctx.frame, sp, sub[0])) |res| {
+        if (res.exit) |ex| {
+            flush_state(ctx, pc - 1, sp, res.gas_out, abi.from_limbs(t0, t1, t2, t3));
+            return ex;
         }
+        return dispatch_limbs(ctx, pc, sp + 5, res.gas_out, res.success, 0, 0, 0);
     }
     return run_sync(op.DELEGATECALL, ctx, pc, sp, sub[0], abi.from_limbs(t0, t1, t2, t3));
 }
@@ -1683,7 +1671,7 @@ inline fn run_sync(
     tos: u256,
 ) Exit {
     flush_state(ctx, pc, sp, gas, tos);
-    if (ctx.sync_fn(byte, ctx.frame, ctx.evm)) |halt| return halt;
+    if (ctx.fork_ops.sync_fn(byte, ctx.frame, ctx.evm)) |halt| return halt;
     const next_sp = ctx.frame.fast_sp;
     return dispatch_word(ctx, pc, next_sp, ctx.frame.gas, next_sp[0]);
 }
@@ -1705,7 +1693,7 @@ fn h_sync_op(
     if (len - info.inputs + info.outputs > stack_module.limit) {
         return fail_overflow(ctx, pc, sp, gas);
     }
-    const cost = ctx.costs[byte];
+    const cost = ctx.fork_ops.costs[byte];
     const sub = @subWithOverflow(gas, cost);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
     return run_sync(byte, ctx, pc, sp, sub[0], abi.from_limbs(t0, t1, t2, t3));
@@ -1734,18 +1722,14 @@ fn staticcall_bridge_for(comptime fork: Fork) ?InlineStaticFn {
     }.call;
 }
 
-fn inline_empty_delegatecall_bridge(
-    evm: *Evm,
-    frame: *Frame,
-    sp: [*]u256,
-    gas_in: u64,
-) ?evm_module.InlineStaticOutcome {
-    return evm.try_inline_empty_delegatecall(frame, sp, gas_in);
-}
-
-fn delegatecall_bridge_for(comptime fork: Fork) ?InlineDelegateFn {
-    if (comptime !fork.at_least(.berlin)) return null;
-    return &inline_empty_delegatecall_bridge;
+fn cold_fork_ops_ptr(comptime fork: Fork) *const ColdForkOps {
+    return &struct {
+        const ops: ColdForkOps = .{
+            .sync_fn = sync_bridge_for(fork),
+            .staticcall_fn = staticcall_bridge_for(fork),
+            .costs = &schedule_mod.all_fork_tables[@backingInt(fork)].costs,
+        };
+    }.ops;
 }
 
 // ------------------------------------------------------------------ comptime dispatch tables
@@ -1857,8 +1841,8 @@ pub fn run(comptime fork: Fork, evm: *Evm, frame: *Frame, allow_osr: bool) RunRe
     const code = frame.raw_code;
     if (frame.pc >= code.len) return .{ .exit = .stop };
     const arena_mark = evm.arena.mark();
-    defer evm.arena.release(arena_mark);
     var jd = LazyJumpDests{};
+    defer if (jd.initialized) evm.arena.release(arena_mark);
     var ctx = ColdCtx{
         .stack_base = frame.fast_base,
         .stack_limit_ptr = frame.fast_base - stack_module.limit,
@@ -1867,13 +1851,10 @@ pub fn run(comptime fork: Fork, evm: *Evm, frame: *Frame, allow_osr: bool) RunRe
         .code_len = code.len,
         .osr_gas_limit = if (!allow_osr) 0 else frame.gas -| LazyJumpDests.osr_gas_for(code.len),
         .table = cold_table_ptr(fork),
+        .fork_ops = cold_fork_ops_ptr(fork),
         .frame = frame,
         .evm = evm,
         .jd = &jd,
-        .sync_fn = sync_bridge_for(fork),
-        .staticcall_fn = staticcall_bridge_for(fork),
-        .delegatecall_fn = delegatecall_bridge_for(fork),
-        .costs = &schedule_mod.all_fork_tables[@backingInt(fork)].costs,
         .initial_gas = frame.gas,
         .allow_osr = allow_osr,
     };

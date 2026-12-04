@@ -34,7 +34,7 @@ pub fn decompress(x: Fe, y_odd: bool) ?Affine {
     const xn = x.normalize();
     const right = xn.sqr_fast().mul_fast(xn).add_fast(curve_b);
     var y = right.sqrt() orelse return null;
-    if ((y.limbs[0] & 1 == 1) != y_odd) y = y.neg_fast();
+    if ((y.limbs[0] & 1 == 1) != y_odd) y = y.neg_fast().normalize();
     const point: Affine = .{ .x = xn, .y = y };
     assert(on_curve(point));
     assert(point.y.is_odd() == y_odd);
@@ -66,8 +66,8 @@ pub const Jacobian = struct {
         const z_inverse = Fe.from_int(FieldInverse.invert(point.z.to_int()));
         const z_inverse_squared = z_inverse.sqr_fast();
         return .{
-            .x = point.x.normalize().mul_fast(z_inverse_squared),
-            .y = point.y.normalize().mul_fast(z_inverse_squared.mul_fast(z_inverse)),
+            .x = point.x.mul_fast(z_inverse_squared).normalize(),
+            .y = point.y.mul_fast(z_inverse_squared.mul_fast(z_inverse)).normalize(),
         };
     }
 
@@ -90,18 +90,32 @@ pub const Jacobian = struct {
     }
 
     fn dbl_in_place(point: *Jacobian) void {
+        point.dbl_n(1);
+    }
+
+    /// Runs `count` consecutive doublings keeping `(X, Y, Z)` local to one frame.
+    fn dbl_n(point: *Jacobian, count: u32) void {
+        assert(count > 0);
         if (point.infinity) return;
-        const z3 = point.y.mul_fast(point.z);
-        const s = point.y.sqr_fast();
-        const xx = point.x.sqr_fast();
-        const l = xx.add_fast(xx.half());
-        const xs = point.x.mul_fast(s);
-        const x3 = l.sqr_fast().sub_fast(xs.dbl_fast());
-        const y3 = l.mul_fast(xs.sub_fast(x3)).sub_fast(s.sqr_fast());
-        assert(!z3.is_zero_fast());
-        point.x = x3;
-        point.y = y3;
-        point.z = z3;
+        var x = point.x;
+        var y = point.y;
+        var z = point.z;
+        for (0..count) |_| {
+            const z3 = y.mul_fast(z);
+            const s = y.sqr_fast();
+            const xx = x.sqr_fast();
+            const l = xx.add_fast(xx.half());
+            const xs = x.mul_fast(s);
+            const x3 = l.sqr_fast().sub_fast(xs.dbl_fast());
+            const y3 = l.mul_fast(xs.sub_fast(x3)).sub_fast(s.sqr_fast());
+            assert(!z3.is_zero_fast());
+            x = x3;
+            y = y3;
+            z = z3;
+        }
+        point.x = x;
+        point.y = y;
+        point.z = z;
     }
 
     /// Variable-time mixed addition (madd-2004-hmv) with all special cases.
@@ -286,14 +300,25 @@ pub fn mul_double_var(g_factor: Scalar, r_factor: Scalar, r_point: Affine) Jacob
     const length = @max(@max(g1.length, g2.length), @max(r1.length, r2.length));
     var acc = Jacobian.identity;
     var index = length;
+    var pending_dbl: u32 = 0;
     while (index > 0) {
         index -= 1;
-        if (!acc.infinity) acc.dbl_in_place();
-        if (index < r1.length) add_r_digit(&acc, &r_table.entries, r1.digits[index]);
-        if (index < r2.length) add_r_digit(&acc, &r_lambda_multiples, r2.digits[index]);
-        if (index < g1.length) add_g_digit(&acc, g1.digits[index], r_table.global_z, false);
-        if (index < g2.length) add_g_digit(&acc, g2.digits[index], r_table.global_z, true);
+        if (!acc.infinity) pending_dbl += 1;
+        const d_r1: i16 = if (index < r1.length) r1.digits[index] else 0;
+        const d_r2: i16 = if (index < r2.length) r2.digits[index] else 0;
+        const d_g1: i16 = if (index < g1.length) g1.digits[index] else 0;
+        const d_g2: i16 = if (index < g2.length) g2.digits[index] else 0;
+        if ((d_r1 | d_r2 | d_g1 | d_g2) == 0) continue;
+        if (pending_dbl > 0) {
+            acc.dbl_n(pending_dbl);
+            pending_dbl = 0;
+        }
+        if (d_r1 != 0) add_r_digit(&acc, &r_table.entries, d_r1);
+        if (d_r2 != 0) add_r_digit(&acc, &r_lambda_multiples, d_r2);
+        if (d_g1 != 0) add_g_digit(&acc, d_g1, r_table.global_z, false);
+        if (d_g2 != 0) add_g_digit(&acc, d_g2, r_table.global_z, true);
     }
+    if (pending_dbl > 0) acc.dbl_n(pending_dbl);
     assert(index == 0);
     // Back from the frame to real Jacobian coordinates.
     if (!acc.infinity) acc.z = acc.z.mul_fast(r_table.global_z);

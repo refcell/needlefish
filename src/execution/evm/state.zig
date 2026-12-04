@@ -765,30 +765,41 @@ pub const State = struct {
     /// Load and warm `address` only if it has no bytecode; returns null when code is present.
     /// Avoids double `accounts`/`database.basic` probes on inline empty-target calls.
     pub fn access_if_no_code(state: *State, address: Address) Error!?Access {
-        if (state.accounts.getPtr(address)) |account| {
-            if (account.info.has_code()) return null;
-            const seen = account.seen_tx == state.tx_id;
-            account.seen_tx = state.tx_id;
-            var result = try state.warm(account);
-            result.seen = seen;
+        if (state.accounts.count() < state.limits.accounts_max) {
+            const entry = state.accounts.getOrPutAssumeCapacity(address);
+            if (entry.found_existing) {
+                const account = entry.value_ptr;
+                if (account.info.has_code()) return null;
+                const seen = account.seen_tx == state.tx_id;
+                account.seen_tx = state.tx_id;
+                var result = try state.warm(account);
+                result.seen = seen;
+                return result;
+            }
+            const info = state.database.basic(address) catch |err| {
+                _ = state.accounts.remove(address);
+                return err;
+            };
+            const index = state.accounts.count() - 1;
+            state.account_list[index] = entry.value_ptr;
+            const has_code = info != null and info.?.has_code();
+            entry.value_ptr.* = .{
+                .address = address,
+                .info = info orelse .{},
+                .in_database = info != null,
+                .seen_tx = if (has_code) 0 else state.tx_id,
+            };
+            if (has_code) return null;
+            var result = try state.warm(entry.value_ptr);
+            result.seen = false;
             return result;
         }
-        if (state.accounts.count() >= state.limits.accounts_max) return error.StateFull;
-        const info = try state.database.basic(address);
-        if (info != null and info.?.has_code()) return null;
-        const index = state.accounts.count();
-        const entry = state.accounts.getOrPutAssumeCapacity(address);
-        assert(!entry.found_existing);
-        assert(state.accounts.count() == index + 1);
-        state.account_list[index] = entry.value_ptr;
-        entry.value_ptr.* = .{
-            .address = address,
-            .info = info orelse .{},
-            .in_database = info != null,
-            .seen_tx = state.tx_id,
-        };
-        var result = try state.warm(entry.value_ptr);
-        result.seen = false;
+        const account = state.accounts.getPtr(address) orelse return error.StateFull;
+        if (account.info.has_code()) return null;
+        const seen = account.seen_tx == state.tx_id;
+        account.seen_tx = state.tx_id;
+        var result = try state.warm(account);
+        result.seen = seen;
         return result;
     }
 

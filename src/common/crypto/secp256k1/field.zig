@@ -163,32 +163,6 @@ pub const Fe = struct {
         return fold_top(@truncate(sum), top);
     }
 
-    inline fn reduce_canonical_edge(low: u256, carry: u1) Fe {
-        @branchHint(.cold);
-        const folded = low +% @as(u256, carry) * fold;
-        return from_word(folded).normalize();
-    }
-
-    /// Variable-time canonical reduction of a 512-bit product (< p^2 < 2^512).
-    /// Returns a canonical representative `< p` without a second 256-bit carry chain.
-    inline fn reduce_wide_canonical(wide: u512) Fe {
-        const low_word: u256 = @truncate(wide);
-        const high_word: u256 = @truncate(wide >> 256);
-        const sum: u320 = if (comptime builtin.cpu.arch == .aarch64)
-            @as(u320, low_word) + (@as(u320, high_word) << 32) + @as(u320, high_word) * 977
-        else
-            @as(u320, low_word) + @as(u320, high_word) * fold;
-        const top: u64 = @intCast(sum >> 256);
-        assert(top <= fold);
-        const folded = @addWithOverflow(@as(u256, @truncate(sum)), @as(u256, top) * fold);
-        if (folded[1] == 0 and @as(u64, @truncate(folded[0] >> 192)) != std.math.maxInt(u64)) {
-            return from_word(folded[0]);
-        } else {
-            @branchHint(.unlikely);
-            return reduce_canonical_edge(folded[0], folded[1]);
-        }
-    }
-
     inline fn sqr_wide(a: Fe) u512 {
         const x = a.limbs;
         const w01 = @as(u128, x[0]) * x[1];
@@ -219,22 +193,17 @@ pub const Fe = struct {
         return reduce_wide_u512(a.sqr_wide());
     }
 
-    /// Variable-time canonical operations (inputs and outputs `< p`), for public curve math.
+    /// Variable-time weak operations (inputs and outputs `< 2^256`), for public curve math.
     pub inline fn is_zero_fast(a: Fe) bool {
-        assert(a.word() < p_int);
-        return a.word() == 0;
+        const w = a.word();
+        return w == 0 or w == p_int;
     }
 
     pub inline fn add_fast(a: Fe, b: Fe) Fe {
-        assert(a.word() < p_int and b.word() < p_int);
         if (comptime arm64_u256.supported) {
-            return .{ .limbs = arm64_u256.secp256k1_add_canonical(a.limbs, b.limbs) };
+            return .{ .limbs = arm64_u256.secp256k1_add_weak(a.limbs, b.limbs) };
         }
-        const sum = @addWithOverflow(a.word(), b.word());
-        const shifted = @addWithOverflow(sum[0], fold);
-        const res: u256 = if ((sum[1] | shifted[1]) != 0) shifted[0] else sum[0];
-        assert(res < p_int);
-        return from_word(res);
+        return a.add(b);
     }
 
     pub inline fn dbl_fast(a: Fe) Fe {
@@ -242,36 +211,28 @@ pub const Fe = struct {
     }
 
     pub inline fn sub_fast(a: Fe, b: Fe) Fe {
-        assert(a.word() < p_int and b.word() < p_int);
         if (comptime arm64_u256.supported) {
-            return .{ .limbs = arm64_u256.secp256k1_sub_canonical(a.limbs, b.limbs) };
+            return .{ .limbs = arm64_u256.secp256k1_sub_weak(a.limbs, b.limbs) };
         }
-        const diff = @subWithOverflow(a.word(), b.word());
-        const res = if (diff[1] != 0) diff[0] -% fold else diff[0];
-        assert(res < p_int);
-        return from_word(res);
+        return a.sub(b);
     }
 
     pub inline fn neg_fast(a: Fe) Fe {
-        assert(a.word() < p_int);
-        const w = a.word();
-        return if (w == 0) zero else from_word(p_int - w);
+        return zero.sub_fast(a);
     }
 
     pub inline fn mul_fast(a: Fe, b: Fe) Fe {
-        assert(a.word() < p_int and b.word() < p_int);
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_mul_fast(a.limbs, b.limbs) };
         }
-        return reduce_wide_canonical(@as(u512, a.word()) * b.word());
+        return reduce_wide_u512(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr_fast(a: Fe) Fe {
-        assert(a.word() < p_int);
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_sqr_fast(a.limbs) };
         }
-        return reduce_wide_canonical(a.sqr_wide());
+        return reduce_wide_u512(a.sqr_wide());
     }
 
     fn sqr_n(a: Fe, count: u32) Fe {
@@ -345,9 +306,10 @@ pub const Fe = struct {
         var t = powers.x223.sqr_n_fast(23).mul_fast(powers.x22);
         t = t.sqr_n_fast(6).mul_fast(powers.x2);
         t = t.sqr_n_fast(2);
-        if (t.sqr_fast().word() != n.word()) return null;
-        assert(t.sqr_fast().word() == n.word());
-        return t;
+        const root = t.normalize();
+        if (root.sqr_fast().normalize().word() != n.word()) return null;
+        assert(root.sqr_fast().normalize().word() == n.word());
+        return root;
     }
 
     /// Constant-time select: `b` when `flag` is 1, else `a`.
