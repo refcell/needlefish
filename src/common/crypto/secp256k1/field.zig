@@ -130,6 +130,9 @@ pub const Fe = struct {
 
     /// a / 2: adds p when a is odd (a 257-bit sum), then shifts right. Branch-free.
     pub inline fn half(a: Fe) Fe {
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_half(a.limbs) };
+        }
         const mask = 0 -% @as(u256, a.limbs[0] & 1);
         const sum = @addWithOverflow(a.word(), p_int & mask);
         assert((sum[0] & 1) == 0);
@@ -224,6 +227,9 @@ pub const Fe = struct {
 
     pub inline fn add_fast(a: Fe, b: Fe) Fe {
         assert(a.word() < p_int and b.word() < p_int);
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_add_canonical(a.limbs, b.limbs) };
+        }
         const sum = @addWithOverflow(a.word(), b.word());
         const shifted = @addWithOverflow(sum[0], fold);
         const res: u256 = if ((sum[1] | shifted[1]) != 0) shifted[0] else sum[0];
@@ -237,6 +243,9 @@ pub const Fe = struct {
 
     pub inline fn sub_fast(a: Fe, b: Fe) Fe {
         assert(a.word() < p_int and b.word() < p_int);
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_sub_canonical(a.limbs, b.limbs) };
+        }
         const diff = @subWithOverflow(a.word(), b.word());
         const res = if (diff[1] != 0) diff[0] -% fold else diff[0];
         assert(res < p_int);
@@ -252,19 +261,24 @@ pub const Fe = struct {
     pub inline fn mul_fast(a: Fe, b: Fe) Fe {
         assert(a.word() < p_int and b.word() < p_int);
         if (comptime arm64_u256.supported) {
-            return .{ .limbs = arm64_u256.secp256k1_mul(a.limbs, b.limbs) };
+            return .{ .limbs = arm64_u256.secp256k1_mul_fast(a.limbs, b.limbs) };
         }
         return reduce_wide_canonical(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr_fast(a: Fe) Fe {
         assert(a.word() < p_int);
-        if (comptime arm64_u256.supported) return .{ .limbs = arm64_u256.secp256k1_sqr(a.limbs) };
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_sqr_fast(a.limbs) };
+        }
         return reduce_wide_canonical(a.sqr_wide());
     }
 
     fn sqr_n(a: Fe, count: u32) Fe {
         assert(count > 0);
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_sqr_n(a.limbs, count) };
+        }
         var result = a;
         for (0..count) |_| result = result.sqr();
         return result;
@@ -272,6 +286,9 @@ pub const Fe = struct {
 
     fn sqr_n_fast(a: Fe, count: u32) Fe {
         assert(count > 0);
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_sqr_n_fast(a.limbs, count) };
+        }
         var result = a;
         for (0..count) |_| result = result.sqr_fast();
         return result;

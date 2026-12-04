@@ -109,9 +109,14 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const av = a.*;
     const al: [4]u64 = @bitCast(av);
     const bl: [4]u64 = @bitCast(bv);
-    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
-        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
-        out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        if ((al[2] | al[3]) == 0) {
+            const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+            out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+        } else {
+            const res = uint.div_rem_u256_by_u64(al, bl[0]);
+            out.* = @bitCast(res.q);
+        }
         return;
     }
     return @call(.never_inline, div_wide_slow, .{ av, bv, out });
@@ -130,9 +135,11 @@ fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const abs_b: u256 = if (neg_b) 0 -% bv else bv;
     const al: [4]u64 = @bitCast(abs_a);
     const bl: [4]u64 = @bitCast(abs_b);
-    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
-        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
-        const q: u256 = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        const q: u256 = if ((al[2] | al[3]) == 0) blk: {
+            const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+            break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+        } else @bitCast(uint.div_rem_u256_by_u64(al, bl[0]).q);
         out.* = if (neg_a != neg_b) 0 -% q else q;
         return;
     }
@@ -148,9 +155,11 @@ fn h_mod(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const av = a.*;
     const al: [4]u64 = @bitCast(av);
     const bl: [4]u64 = @bitCast(bv);
-    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
-        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
-        out.* = res.r;
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        out.* = if ((al[2] | al[3]) == 0)
+            uint.div_rem_u128_by_u64(al[1], al[0], bl[0]).r
+        else
+            uint.div_rem_u256_by_u64(al, bl[0]).r;
         return;
     }
     return @call(.never_inline, mod_wide_slow, .{ av, bv, out });
@@ -169,9 +178,11 @@ fn h_smod(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const abs_b: u256 = if (neg_b) 0 -% bv else bv;
     const al: [4]u64 = @bitCast(abs_a);
     const bl: [4]u64 = @bitCast(abs_b);
-    if ((al[2] | al[3] | bl[1] | bl[2] | bl[3]) == 0) {
-        const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
-        const r: u256 = res.r;
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        const r: u256 = if ((al[2] | al[3]) == 0)
+            uint.div_rem_u128_by_u64(al[1], al[0], bl[0]).r
+        else
+            uint.div_rem_u256_by_u64(al, bl[0]).r;
         out.* = if (neg_a) 0 -% r else r;
         return;
     }

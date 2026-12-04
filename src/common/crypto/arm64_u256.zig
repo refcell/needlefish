@@ -161,12 +161,117 @@ const secp256k1_reduce_reg_asm =
     "adcs  x1,  x9,  xzr\n" ++
     "adcs  x2,  x10, xzr\n" ++
     "adcs  x3,  x11, xzr\n" ++
-    "adc   x16, x5,  xzr\n" ++
-    "cmp   x16, #0\n" ++
+    "adcs  xzr, x5,  xzr\n" ++
     "csel  x0,  x0,  x8,  ne\n" ++
     "csel  x1,  x1,  x9,  ne\n" ++
     "csel  x2,  x2,  x10, ne\n" ++
     "csel  x3,  x3,  x11, ne\n";
+
+/// Weak secp256k1 fold (`x8..x15 < 2^512 -> x0..x3 < 2^256`) reusing `x4 = 0x1000003D1`.
+const secp256k1_reduce_weak_asm =
+    "mul   x16, x12, x4\n" ++
+    "mul   x17, x13, x4\n" ++
+    "adds  x8,  x8,  x16\n" ++
+    "mul   x16, x14, x4\n" ++
+    "adcs  x9,  x9,  x17\n" ++
+    "mul   x17, x15, x4\n" ++
+    "adcs  x10, x10, x16\n" ++
+    "adcs  x11, x11, x17\n" ++
+    "adc   x5,  xzr, xzr\n" ++
+    "umulh x16, x12, x4\n" ++
+    "umulh x17, x13, x4\n" ++
+    "adds  x9,  x9,  x16\n" ++
+    "umulh x16, x14, x4\n" ++
+    "adcs  x10, x10, x17\n" ++
+    "umulh x17, x15, x4\n" ++
+    "adcs  x11, x11, x16\n" ++
+    "adc   x5,  x5,  x17\n" ++
+    "mul   x16, x5,  x4\n" ++
+    "umulh x17, x5,  x4\n" ++
+    "adds  x8,  x8,  x16\n" ++
+    "adcs  x9,  x9,  x17\n" ++
+    "adcs  x10, x10, xzr\n" ++
+    "adcs  x11, x11, xzr\n" ++
+    "csel  x16, x4,  xzr, hs\n" ++
+    "adds  x0,  x8,  x16\n" ++
+    "adc   x1,  x9,  xzr\n" ++
+    "mov   x2,  x10\n" ++
+    "mov   x3,  x11\n";
+
+/// Variable-time canonical secp256k1 fold (`x8..x15 < p^2 -> x0..x3 < p`).
+/// Skips the second carry chain and 4x csel on the >1 - 2^-64 fast path.
+const secp256k1_reduce_fast_asm =
+    "mov   x4, #0x3d1\n" ++
+    "movk  x4, #0x1, lsl #32\n" ++
+    "mul   x16, x12, x4\n" ++
+    "mul   x17, x13, x4\n" ++
+    "adds  x8,  x8,  x16\n" ++
+    "mul   x16, x14, x4\n" ++
+    "adcs  x9,  x9,  x17\n" ++
+    "mul   x17, x15, x4\n" ++
+    "adcs  x10, x10, x16\n" ++
+    "adcs  x11, x11, x17\n" ++
+    "adc   x5,  xzr, xzr\n" ++
+    "umulh x16, x12, x4\n" ++
+    "umulh x17, x13, x4\n" ++
+    "adds  x9,  x9,  x16\n" ++
+    "umulh x16, x14, x4\n" ++
+    "adcs  x10, x10, x17\n" ++
+    "umulh x17, x15, x4\n" ++
+    "adcs  x11, x11, x16\n" ++
+    "adc   x5,  x5,  x17\n" ++
+    "mul   x16, x5,  x4\n" ++
+    "umulh x17, x5,  x4\n" ++
+    "adds  x0,  x8,  x16\n" ++
+    "adcs  x1,  x9,  x17\n" ++
+    "adcs  x2,  x10, xzr\n" ++
+    "adcs  x3,  x11, xzr\n" ++
+    "b.hs  1f\n" ++
+    "cmn   x3,  #1\n" ++
+    "b.ne  2f\n" ++
+    "adds  x8,  x0,  x4\n" ++
+    "adcs  x9,  x1,  xzr\n" ++
+    "adcs  x10, x2,  xzr\n" ++
+    "adcs  x11, x3,  xzr\n" ++
+    "csel  x0,  x8,  x0,  hs\n" ++
+    "csel  x1,  x9,  x1,  hs\n" ++
+    "csel  x2,  x10, x2,  hs\n" ++
+    "csel  x3,  x11, x3,  hs\n" ++
+    "b     2f\n" ++
+    "1:\n" ++
+    "adds  x0,  x0,  x4\n" ++
+    "adc   x1,  x1,  xzr\n" ++
+    "2:\n";
+
+/// Variable-time weak fold (`x8..x15 < 2^512 -> x0..x3 < 2^256`) reusing `x4 = 0x1000003D1`.
+const secp256k1_reduce_weak_fast_asm =
+    "mul   x16, x12, x4\n" ++
+    "mul   x17, x13, x4\n" ++
+    "adds  x8,  x8,  x16\n" ++
+    "mul   x16, x14, x4\n" ++
+    "adcs  x9,  x9,  x17\n" ++
+    "mul   x17, x15, x4\n" ++
+    "adcs  x10, x10, x16\n" ++
+    "adcs  x11, x11, x17\n" ++
+    "adc   x5,  xzr, xzr\n" ++
+    "umulh x16, x12, x4\n" ++
+    "umulh x17, x13, x4\n" ++
+    "adds  x9,  x9,  x16\n" ++
+    "umulh x16, x14, x4\n" ++
+    "adcs  x10, x10, x17\n" ++
+    "umulh x17, x15, x4\n" ++
+    "adcs  x11, x11, x16\n" ++
+    "adc   x5,  x5,  x17\n" ++
+    "mul   x16, x5,  x4\n" ++
+    "umulh x17, x5,  x4\n" ++
+    "adds  x0,  x8,  x16\n" ++
+    "adcs  x1,  x9,  x17\n" ++
+    "adcs  x2,  x10, xzr\n" ++
+    "adcs  x3,  x11, xzr\n" ++
+    "b.lo  2f\n" ++
+    "adds  x0,  x0,  x4\n" ++
+    "adc   x1,  x1,  xzr\n" ++
+    "2:\n";
 
 /// Montgomery REDC body: reduces `x8..x15` (< p * 2^256) with `p0..p3 = x0..x3`, `inv = x4`,
 /// outputs canonical `[4]u64` in `x0..x3`. Clobbers `x0..x17, nzcv`.
@@ -370,6 +475,306 @@ pub inline fn secp256k1_sqr(a: [4]u64) [4]u64 {
     return .{ r0, r1, r2, r3 };
 }
 
+/// Pure register-to-register `a^(2^count) mod p_secp256k1` in a 0-spill ARM64 loop.
+/// Constant time for public `count`; handles any weak input `< 2^256`, returns canonical `< p`.
+pub inline fn secp256k1_sqr_n(a: [4]u64, count: u32) [4]u64 {
+    comptime assert(supported);
+    assert(count > 0);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var rem: u32 = undefined;
+    asm ("mov   x4, #0x3d1\n" ++
+            "movk  x4, #0x1, lsl #32\n" ++
+            ".p2align 6\n" ++
+            "1:\n" ++
+            sqr_4x4_reg_asm ++
+            secp256k1_reduce_weak_asm ++
+            "subs  w6, w6, #1\n" ++
+            "b.ne  1b\n" ++
+            "adds  x8,  x0, x4\n" ++
+            "adcs  x9,  x1, xzr\n" ++
+            "adcs  x10, x2, xzr\n" ++
+            "adcs  x11, x3, xzr\n" ++
+            "csel  x0,  x8,  x0, hs\n" ++
+            "csel  x1,  x9,  x1, hs\n" ++
+            "csel  x2,  x10, x2, hs\n" ++
+            "csel  x3,  x11, x3, hs\n"
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+          [rem] "={w6}" (rem),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+          [cnt] "{w6}" (count),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    assert(rem == 0);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Variable-time register-to-register `a * b mod p_secp256k1` (fast canonical exit).
+pub inline fn secp256k1_mul_fast(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    asm (mul_4x4_reg_asm ++ secp256k1_reduce_fast_asm
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+          [b0] "{x4}" (b[0]),
+          [b1] "{x5}" (b[1]),
+          [b2] "{x6}" (b[2]),
+          [b3] "{x7}" (b[3]),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Variable-time register-to-register `a^2 mod p_secp256k1` (fast canonical exit).
+pub inline fn secp256k1_sqr_fast(a: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    asm (sqr_4x4_reg_asm ++ secp256k1_reduce_fast_asm
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Variable-time 0-spill ARM64 `a^(2^count) mod p_secp256k1` (public data, e.g. ecrecover sqrt).
+pub inline fn secp256k1_sqr_n_fast(a: [4]u64, count: u32) [4]u64 {
+    comptime assert(supported);
+    assert(count > 0);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var rem: u32 = undefined;
+    asm ("mov   x4, #0x3d1\n" ++
+            "movk  x4, #0x1, lsl #32\n" ++
+            ".p2align 6\n" ++
+            "1:\n" ++
+            sqr_4x4_reg_asm ++
+            secp256k1_reduce_weak_fast_asm ++
+            "subs  w6, w6, #1\n" ++
+            "b.ne  1b\n" ++
+            "adds  x8,  x0, x4\n" ++
+            "adcs  x9,  x1, xzr\n" ++
+            "adcs  x10, x2, xzr\n" ++
+            "adcs  x11, x3, xzr\n" ++
+            "csel  x0,  x8,  x0, hs\n" ++
+            "csel  x1,  x9,  x1, hs\n" ++
+            "csel  x2,  x10, x2, hs\n" ++
+            "csel  x3,  x11, x3, hs\n"
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+          [rem] "={w6}" (rem),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+          [cnt] "{w6}" (count),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    assert(rem == 0);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `a - b mod p_secp256k1` (9 insns, 0 mrs/msr NZCV stalls).
+pub inline fn secp256k1_sub_canonical(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    const fold_val: u64 = 0x1000003D1;
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var k: u64 = undefined;
+    asm (
+        \\subs  %[r0], %[a0], %[b0]
+        \\sbcs  %[r1], %[a1], %[b1]
+        \\sbcs  %[r2], %[a2], %[b2]
+        \\sbcs  %[r3], %[a3], %[b3]
+        \\csel  %[k],  %[fold], xzr, lo
+        \\subs  %[r0], %[r0], %[k]
+        \\sbcs  %[r1], %[r1], xzr
+        \\sbcs  %[r2], %[r2], xzr
+        \\sbc   %[r3], %[r3], xzr
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [k] "=&r" (k),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [b0] "r" (b[0]),
+          [b1] "r" (b[1]),
+          [b2] "r" (b[2]),
+          [b3] "r" (b[3]),
+          [fold] "r" (fold_val),
+        : .{ .nzcv = true });
+    assert(k == 0 or k == fold_val);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `a + b mod p_secp256k1` (15 insns, 1 scratch reg, 0 mrs/msr stalls).
+pub inline fn secp256k1_add_canonical(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    const fold_val: u64 = 0x1000003D1;
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var c: u64 = undefined;
+    asm (
+        \\adds  %[r0], %[a0], %[b0]
+        \\adcs  %[r1], %[a1], %[b1]
+        \\adcs  %[r2], %[a2], %[b2]
+        \\adcs  %[r3], %[a3], %[b3]
+        \\adc   %[c],  xzr,   xzr
+        \\adds  xzr,   %[r0], %[fold]
+        \\adcs  xzr,   %[r1], xzr
+        \\adcs  xzr,   %[r2], xzr
+        \\adcs  xzr,   %[r3], xzr
+        \\adcs  xzr,   %[c],  xzr
+        \\csel  %[c],  %[fold], xzr, ne
+        \\adds  %[r0], %[r0], %[c]
+        \\adcs  %[r1], %[r1], xzr
+        \\adcs  %[r2], %[r2], xzr
+        \\adc   %[r3], %[r3], xzr
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [c] "=&r" (c),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [b0] "r" (b[0]),
+          [b1] "r" (b[1]),
+          [b2] "r" (b[2]),
+          [b3] "r" (b[3]),
+          [fold] "r" (fold_val),
+        : .{ .nzcv = true });
+    assert(c == 0 or c == fold_val);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `a / 2 mod p_secp256k1` (12 insns, 0 mrs/msr stalls).
+pub inline fn secp256k1_half(a: [4]u64) [4]u64 {
+    comptime assert(supported);
+    const fold_val: u64 = 0x1000003D1;
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var c: u64 = undefined;
+    asm (
+        \\tst   %[a0], #1
+        \\csel  %[c],  %[fold], xzr, ne
+        \\subs  %[r0], %[a0], %[c]
+        \\sbcs  %[r1], %[a1], xzr
+        \\sbcs  %[r2], %[a2], xzr
+        \\sbcs  %[r3], %[a3], xzr
+        \\cset  %[c],  hs
+        \\and   %[c],  %[c],  %[a0]
+        \\extr  %[r0], %[r1], %[r0], #1
+        \\extr  %[r1], %[r2], %[r1], #1
+        \\extr  %[r2], %[r3], %[r2], #1
+        \\extr  %[r3], %[c],  %[r3], #1
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [c] "=&r" (c),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [fold] "r" (fold_val),
+        : .{ .nzcv = true });
+    assert(c <= 1);
+    return .{ r0, r1, r2, r3 };
+}
+
 /// Pure register-to-register 4-limb Montgomery REDC for any `4p < 2^256` modulus.
 /// Takes `wide < p * 2^256` in registers `x8..x15` and `params = {p0, p1, p2, p3, inv}`.
 pub inline fn mont_reduce_4(wide: u512, comptime params: [5]u64) [4]u64 {
@@ -461,6 +866,37 @@ test "arm64_u256: mul_u512, secp256k1_mul/sqr, mont_reduce_4, mont_mul_4 match r
         try std.testing.expectEqual(
             @as(u256, @intCast((@as(u512, a) * a) % secp_p)),
             @as(u256, @bitCast(secp256k1_sqr(@bitCast(a)))),
+        );
+        var sq_ref = a;
+        for (0..5) |_| sq_ref = @intCast((@as(u512, sq_ref) * sq_ref) % secp_p);
+        try std.testing.expectEqual(
+            sq_ref,
+            @as(u256, @bitCast(secp256k1_sqr_n(@bitCast(a), 5))),
+        );
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) * b) % secp_p)),
+            @as(u256, @bitCast(secp256k1_mul_fast(@bitCast(a), @bitCast(b)))),
+        );
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) * a) % secp_p)),
+            @as(u256, @bitCast(secp256k1_sqr_fast(@bitCast(a)))),
+        );
+        try std.testing.expectEqual(
+            sq_ref,
+            @as(u256, @bitCast(secp256k1_sqr_n_fast(@bitCast(a), 5))),
+        );
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) + b) % secp_p)),
+            @as(u256, @bitCast(secp256k1_add_canonical(@bitCast(a), @bitCast(b)))),
+        );
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) + secp_p - b) % secp_p)),
+            @as(u256, @bitCast(secp256k1_sub_canonical(@bitCast(a), @bitCast(b)))),
+        );
+        const half_ref: u256 = @intCast((if ((a & 1) != 0) @as(u512, a) + secp_p else a) >> 1);
+        try std.testing.expectEqual(
+            half_ref,
+            @as(u256, @bitCast(secp256k1_half(@bitCast(a)))),
         );
 
         const ba = a % bn_p;

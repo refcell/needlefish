@@ -53,6 +53,7 @@ pub const Slow = struct {
     dest: Limbs,
     top_home: i32,
     rejoin_store: ?Label = null,
+    live_mask: ?u32 = null,
 };
 
 const max_const_offset: u256 = std.math.maxInt(u32);
@@ -935,6 +936,28 @@ fn div_mod_narrow_u31(cg: *Codegen, dividend: VVal, c: u64, modulo: bool) Error!
     return vs.push(.{ .reg64 = out });
 }
 
+fn append_binary_slow(
+    cg: *Codegen,
+    instr: analysis.Instr,
+    slow: Label,
+    done: Label,
+    lhs: Operand,
+    rhs: Operand,
+    dest: Limbs,
+) Error!void {
+    try cg.slows.append(cg.allocator, .{
+        .kind = .binary,
+        .helper = instr.shape(cg.shapes).helper,
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ lhs, rhs, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = cg.vs.home(cg.vs.len() + 1),
+        .live_mask = keccak_live_mask(&cg.vs, dest),
+    });
+}
+
 pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
     const modulo = instr.op_byte == 0x06;
@@ -992,16 +1015,7 @@ pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     for (dest[1..]) |reg| try cg.e.movz(reg, 0, 0);
     vs.release(a);
     vs.release(d);
-    try cg.slows.append(cg.allocator, .{
-        .kind = .binary,
-        .helper = instr.shape(cg.shapes).helper,
-        .entry = slow,
-        .done = done,
-        .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
-        .dest = dest,
-        .top_home = vs.home(vs.len() + 1),
-    });
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1111,16 +1125,7 @@ fn signed_div_mod_const_pos(
     try e.mov(dest[2], dest[1]);
     try e.mov(dest[3], dest[1]);
     vs.release(a);
-    try cg.slows.append(cg.allocator, .{
-        .kind = .binary,
-        .helper = instr.shape(cg.shapes).helper,
-        .entry = slow,
-        .done = done,
-        .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .constant = d }, .{ .constant = 0 } },
-        .dest = dest,
-        .top_home = vs.home(vs.len() + 1),
-    });
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .constant = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1220,16 +1225,7 @@ pub fn signed_div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     try e.mov(dest[3], dest[1]);
     vs.release(a);
     vs.release(d);
-    try cg.slows.append(cg.allocator, .{
-        .kind = .binary,
-        .helper = instr.shape(cg.shapes).helper,
-        .entry = slow,
-        .done = done,
-        .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
-        .dest = dest,
-        .top_home = vs.home(vs.len() + 1),
-    });
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1303,24 +1299,24 @@ fn emit_cmp_mem256(
 
 /// Probe `state.hot_slots` for `key`. Hit leaves `*State.Slot` in `T.c`; miss jumps to `slow`.
 fn emit_hot_slot_probe(cg: *Codegen, key: Operand, slow: Label) Error!void {
-    comptime std.debug.assert(state_mod.State.hot_slot_entries == 256);
+    comptime std.debug.assert(state_mod.State.hot_slot_entries == 512);
     const e = &cg.e;
     try e.ldr(T.a, R.ctx, ctx_offset("frame_account"));
     switch (key) {
         .limbs => |l| {
             if (l[0] == zr) {
-                try e.ubfx(T.b, T.a, 6, 8);
+                try e.ubfx(T.b, T.a, 6, 9);
             } else {
                 try e.eor_lsr(T.b, l[0], T.a, 6);
-                try e.ubfx(T.b, T.b, 0, 8);
+                try e.ubfx(T.b, T.b, 0, 9);
             }
         },
         .constant => |v| {
-            const lo: u16 = @intCast(@as(u64, @truncate(v)) & 255);
+            const lo: u16 = @intCast(@as(u64, @truncate(v)) & 511);
             if (lo == 0) {
-                try e.ubfx(T.b, T.a, 6, 8);
+                try e.ubfx(T.b, T.a, 6, 9);
             } else {
-                try e.ubfx(T.b, T.a, 6, 8);
+                try e.ubfx(T.b, T.a, 6, 9);
                 try e.movz(T.d, lo, 0);
                 try e.eor(T.b, T.b, T.d);
             }
@@ -1716,10 +1712,19 @@ pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
         const at = slow.top_home + 32 * @as(i32, @intCast(index));
         try store_operand(vs, operand, at);
     }
-    const routine = routine_of(slow.kind);
     try vs.add_offset(T.b, R.sp, slow.top_home);
     try cg.e.ldr(R.call, R.helpers, slow.helper);
-    try cg.bl(routine);
+    if (slow.kind == .binary and slow.live_mask != null) {
+        const mask = slow.live_mask.?;
+        try park_masked(cg, mask, false);
+        try cg.e.mov(0, T.b);
+        try cg.e.add_imm(1, T.b, 32);
+        try cg.e.mov(2, 1);
+        try cg.e.blr(R.call);
+        try park_masked(cg, mask, true);
+    } else {
+        try cg.bl(routine_of(slow.kind));
+    }
     switch (slow.kind) {
         .mload, .calldataload, .sload => try vs.load_into(slow.dest, slow.top_home),
         .binary, .keccak => try vs.load_into(slow.dest, slow.top_home + 32),

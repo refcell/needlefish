@@ -178,9 +178,25 @@ pub inline fn div_rem_u128_by_u64(hi: u64, lo: u64, d: u64) DivRem128 {
         const q0 = lo / d;
         return .{ .q1 = 0, .q0 = q0, .r = lo - q0 * d };
     }
+    if (d <= std.math.maxInt(u32)) {
+        var q1: u64 = 0;
+        var r_hi: u64 = hi;
+        if (r_hi >= d) {
+            @branchHint(.unlikely);
+            q1 = r_hi / d;
+            r_hi -= q1 * d;
+        }
+        const t1 = (r_hi << 32) | (lo >> 32);
+        const q_hi = t1 / d;
+        const r1 = t1 - q_hi * d;
+        const t0 = (r1 << 32) | (lo & 0xFFFF_FFFF);
+        const q_lo = t0 / d;
+        return .{ .q1 = q1, .q0 = (q_hi << 32) | q_lo, .r = t0 - q_lo * d };
+    }
     var q1: u64 = 0;
     var rem_hi: u64 = hi;
     if (rem_hi >= d) {
+        @branchHint(.unlikely);
         q1 = rem_hi / d;
         rem_hi -= q1 * d;
     }
