@@ -43,11 +43,13 @@ is older and compares against the proof executor only.
 
 ### Environment and methodology
 
-Measured December 4, 2026 (`f0fe8a1`) on Apple Silicon (`ARM64_T6041`, macOS 27.2, Zig 0.17.1
+Measured December 4, 2026 (`132b288`) on Apple Silicon (`ARM64_T6041`, macOS 27.2, Zig 0.17.1
 `ReleaseFast`, P-core pinned via `taskpolicy -t 0 -l 0`) using `./zig-out/bin/evm-compare`
-against Guillotine Beta (`9c591b5`), `revmc` (`6860b6f7`, LLVM 22), `evm2` (`e80df9c4`, stable
-Rust), `revm` (`61eb0f23`), `gevm` (`42d4e2f3`), `evmone` (`v0.25.0`, Baseline and Advanced),
-`ethrex-levm` (`fc7d6925`), and `geth` (`bbafd66b`).
+against max-perf builds of Guillotine Beta (`9c591b5`), `revmc` (`6860b6f7`, LLVM 22 + GMP/foldhash,
+native), `evm2` (`e80df9c4`, Rust nightly TCO + fat LTO + native), `revm` (`61eb0f23`, GMP +
+foldhash + p256-aws-lc-rs, native), `gevm` (`42d4e2f3`, `GOARM64=v8.2`), `evmone` (`v0.25.0`,
+`-O3 -mcpu=native` + LTO, Baseline and Advanced), `ethrex-levm` (`fc7d6925`, native + LTO), and
+`geth` (`bbafd66b`, `GOARM64=v8.2`).
 
 - **Suite**: all 25 canonical workloads (21 public `alloy-rs/evm2` fixtures + 4 loop
   microbenchmarks: `loop_arithmetic`, `loop_memory`, `loop_storage`, `loop_staticcall`).
@@ -65,117 +67,117 @@ Rust), `revm` (`61eb0f23`), `gevm` (`42d4e2f3`), `evmone` (`v0.25.0`, Baseline a
 
 | Mode | Kingfisher vs | Geomean speedup | Wins |
 | --- | --- | ---: | ---: |
-| **JIT** (Tier 2) | **Guillotine Beta JIT** (`9c591b5`) | **1.15x** | 21 / 25 |
-| **JIT** (Tier 2) | **revmc** (`LLVM 22, 6860b6f7`) | **1.93x** | 24 / 25 |
-| **Warm** (interp) | **Guillotine Beta** (`9c591b5`) | **1.18x** | 21 / 25 |
-| **Warm** (interp) | evm2 (`e80df9c4, stable`) | **2.33x** | 24 / 25 |
-| **Warm** (interp) | revm (`61eb0f23`) | **3.06x** | 24 / 25 |
-| **Warm** (interp) | gevm (`42d4e2f3`) | **3.11x** | 24 / 25 |
-| **Warm** (interp) | evmone Baseline (`v0.25.0`) | **3.57x** | 24 / 25 |
-| **Warm** (interp) | ethrex-levm (`fc7d6925`) | **4.14x** | 24 / 25 |
-| **Warm** (interp) | evmone Advanced (`v0.25.0`) | **5.48x** | 24 / 25 |
-| **Warm** (interp) | geth (`bbafd66b`) | **9.47x** | 25 / 25 |
-| **Cold** (interp) | **Guillotine Beta** (`9c591b5`) | **1.11x** | 17 / 25 |
-| **Cold** (interp) | evm2 (`e80df9c4, stable`) | **2.41x** | 24 / 25 |
-| **Cold** (interp) | gevm (`42d4e2f3`) | **2.44x** | 24 / 25 |
-| **Cold** (interp) | evmone Baseline (`v0.25.0`) | **3.04x** | 24 / 25 |
-| **Cold** (interp) | revm (`61eb0f23`) | **3.26x** | 24 / 25 |
-| **Cold** (interp) | evmone Advanced (`v0.25.0`) | **4.46x** | 24 / 25 |
-| **Cold** (interp) | ethrex-levm (`fc7d6925`) | **7.32x** | 25 / 25 |
-| **Cold** (interp) | geth (`bbafd66b`) | **9.23x** | 25 / 25 |
+| **JIT** (Tier 2) | **Guillotine Beta JIT** (`9c591b5`) | **1.17x** | 20 / 25 |
+| **JIT** (Tier 2) | **revmc** (`LLVM 22 + GMP/foldhash, 6860b6f7`) | **1.90x** | 24 / 25 |
+| **Warm** (interp) | **Guillotine Beta** (`9c591b5`) | **1.15x** | 22 / 25 |
+| **Warm** (interp) | evm2 (`e80df9c4, nightly TCO`) | **2.13x** | 24 / 25 |
+| **Warm** (interp) | revm (`61eb0f23, GMP/foldhash`) | **3.08x** | 24 / 25 |
+| **Warm** (interp) | evmone Baseline (`v0.25.0, native+LTO`) | **3.17x** | 24 / 25 |
+| **Warm** (interp) | gevm (`42d4e2f3, GOARM64=v8.2`) | **3.18x** | 24 / 25 |
+| **Warm** (interp) | ethrex-levm (`fc7d6925, native+LTO`) | **4.32x** | 24 / 25 |
+| **Warm** (interp) | evmone Advanced (`v0.25.0, native+LTO`) | **5.67x** | 24 / 25 |
+| **Warm** (interp) | geth (`bbafd66b, GOARM64=v8.2`) | **9.62x** | 25 / 25 |
+| **Cold** (interp) | **Guillotine Beta** (`9c591b5`) | **1.17x** | 21 / 25 |
+| **Cold** (interp) | evm2 (`e80df9c4, nightly TCO`) | **2.25x** | 24 / 25 |
+| **Cold** (interp) | gevm (`42d4e2f3, GOARM64=v8.2`) | **2.59x** | 24 / 25 |
+| **Cold** (interp) | evmone Baseline (`v0.25.0, native+LTO`) | **2.86x** | 24 / 25 |
+| **Cold** (interp) | revm (`61eb0f23, GMP/foldhash`) | **3.35x** | 24 / 25 |
+| **Cold** (interp) | evmone Advanced (`v0.25.0, native+LTO`) | **4.74x** | 24 / 25 |
+| **Cold** (interp) | ethrex-levm (`fc7d6925, native+LTO`) | **7.79x** | 25 / 25 |
+| **Cold** (interp) | geth (`bbafd66b, GOARM64=v8.2`) | **9.46x** | 25 / 25 |
 
 ### JIT per-workload results (Tier 2)
 
 | Workload | Gas | Kingfisher JIT (compile) | Guillotine JIT (compile) | revmc (compile) | vs Guillotine JIT | vs revmc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | 205,087,902 | **7.13 ms** (465.1 µs) | 7.26 ms (271.7 µs) | 12.83 ms (3.69 s) | **1.02x** | **1.80x** |
-| `erc20_transfer` | 13,529,850 | **1.81 ms** (173.9 µs) | 2.11 ms (71.33 µs) | 2.30 ms (148.76 ms) | **1.17x** | **1.27x** |
-| `hash_10k` | 2,572,907 | 1.25 ms (55.00 µs) | **1.18 ms** (7.88 µs) | 1.30 ms (9.95 ms) | 0.95x | **1.04x** |
-| `fibonacci` | 84,203 | **958 ns** (42.62 µs) | 1.00 µs (5.12 µs) | 1.21 µs (5.74 ms) | **1.04x** | **1.26x** |
-| `factorial` | 87,203 | **1.17 µs** (51.12 µs) | 1.38 µs (5.33 µs) | 2.25 µs (6.22 ms) | **1.18x** | **1.93x** |
-| `bswap64` | 21,986 | **291 ns** (68.75 µs) | 417 ns (12.92 µs) | 542 ns (11.34 ms) | **1.43x** | **1.86x** |
-| `counter` | 43,363 | **250 ns** (54.42 µs) | 292 ns (7.42 µs) | 625 ns (8.45 ms) | **1.17x** | **2.50x** |
-| `weth` | 51,318 | **709 ns** (155.5 µs) | 834 ns (56.88 µs) | 1.12 µs (96.04 ms) | **1.18x** | **1.59x** |
-| `usdc_proxy` | 25,644 | **334 ns** (107.0 µs) | **333 ns** (33.29 µs) | 625 ns (57.70 ms) | 1.00x | **1.87x** |
-| `fiat_token` | 23,445 | **250 ns** (645.2 µs) | 292 ns (447.2 µs) | 541 ns (562.60 ms) | **1.17x** | **2.16x** |
-| `uniswap_v2_pair` | 23,568 | **250 ns** (373.5 µs) | 292 ns (225.8 µs) | 542 ns (319.46 ms) | **1.17x** | **2.17x** |
-| `uniswap_v3_pool` | 79,765 | 1.42 µs (910.2 µs) | **1.29 µs** (584.4 µs) | 3.21 µs (833.92 ms) | 0.91x | **2.26x** |
-| `seaport` | 24,051 | **375 ns** (1.06 ms) | 458 ns (769.9 µs) | 708 ns (1.43 s) | **1.22x** | **1.89x** |
-| `curve_stableswap` | 157,780 | **10.33 µs** (168.3 µs) | 11.08 µs (73.92 µs) | 14.00 µs (194.39 ms) | **1.07x** | **1.35x** |
-| `burntpix` | 92,399,448 | **3.23 ms** (900.1 µs) | 4.00 ms (583.8 µs) | 5.41 ms (2.14 s) | **1.24x** | **1.68x** |
-| `push0_proxy` | 23,652 | **250 ns** (36.96 µs) | **250 ns** (4.75 µs) | 708 ns (5.06 ms) | **1.00x** | **2.83x** |
-| `precompile_ecrecover` | 25,676 | 17.21 µs (—) | **14.21 µs** (—) | 15.96 µs (—) | 0.83x | 0.93x |
-| `precompile_sha256` | 61,900 | **541 ns** (—) | 583 ns (—) | 1.12 µs (—) | **1.08x** | **2.08x** |
-| `precompile_modexp` | 3,699,628 | **490.3 µs** (—) | 551.5 µs (—) | 1.46 ms (—) | **1.12x** | **2.99x** |
-| `precompile_bn254_pairing` | 140,120 | **237.1 µs** (—) | 250.0 µs (—) | 502.1 µs (—) | **1.05x** | **2.12x** |
-| `precompile_bls12_381` | 29,320 | **2.21 µs** (—) | 2.25 µs (—) | 3.00 µs (—) | **1.02x** | **1.36x** |
-| `loop_arithmetic` | 154,141 | **19.62 µs** (40.50 µs) | 32.29 µs (5.33 µs) | 58.29 µs (6.52 ms) | **1.65x** | **2.97x** |
-| `loop_memory` | 143,910 | **7.50 µs** (39.58 µs) | 7.67 µs (4.71 µs) | 11.96 µs (5.82 ms) | **1.02x** | **1.59x** |
-| `loop_storage` | 427,409 | **6.75 µs** (40.92 µs) | 15.54 µs (4.96 µs) | 30.62 µs (7.05 ms) | **2.30x** | **4.54x** |
-| `loop_staticcall` | 68,576 | **11.04 µs** (38.38 µs) | 17.50 µs (5.25 µs) | 41.58 µs (8.07 ms) | **1.59x** | **3.77x** |
-| **Geometric mean** | | **median compile 87.90 µs** | median compile 23.10 µs | median compile 34.52 ms | **1.15x** | **1.93x** |
+| `snailtracer` | 205,087,902 | **7.29 ms** (514.5 µs) | **7.33 ms** (291.3 µs) | 12.61 ms (3.67 s) | **1.00x** | **1.73x** |
+| `erc20_transfer` | 13,529,850 | **1.82 ms** (184.2 µs) | 2.10 ms (66.62 µs) | 2.31 ms (150.82 ms) | **1.15x** | **1.27x** |
+| `hash_10k` | 2,572,907 | 1.22 ms (56.46 µs) | **1.20 ms** (6.92 µs) | 1.34 ms (10.35 ms) | 0.99x | **1.10x** |
+| `fibonacci` | 84,203 | 1.00 µs (44.62 µs) | **917 ns** (4.54 µs) | 1.17 µs (5.86 ms) | 0.92x | **1.17x** |
+| `factorial` | 87,203 | **1.17 µs** (48.12 µs) | 1.50 µs (5.29 µs) | 2.33 µs (6.16 ms) | **1.29x** | **2.00x** |
+| `bswap64` | 21,986 | **250 ns** (71.67 µs) | 333 ns (12.88 µs) | 583 ns (12.27 ms) | **1.33x** | **2.33x** |
+| `counter` | 43,363 | **250 ns** (56.92 µs) | 333 ns (6.58 µs) | 500 ns (8.14 ms) | **1.33x** | **2.00x** |
+| `weth` | 51,318 | **708 ns** (151.9 µs) | 833 ns (57.67 µs) | 1.25 µs (90.45 ms) | **1.18x** | **1.77x** |
+| `usdc_proxy` | 25,644 | **292 ns** (108.0 µs) | 334 ns (31.79 µs) | 666 ns (58.11 ms) | **1.14x** | **2.28x** |
+| `fiat_token` | 23,445 | **250 ns** (689.5 µs) | 291 ns (464.0 µs) | 625 ns (603.36 ms) | **1.16x** | **2.50x** |
+| `uniswap_v2_pair` | 23,568 | **250 ns** (400.2 µs) | 292 ns (222.1 µs) | 541 ns (329.69 ms) | **1.17x** | **2.16x** |
+| `uniswap_v3_pool` | 79,765 | **1.25 µs** (948.5 µs) | 1.33 µs (604.8 µs) | 3.17 µs (870.35 ms) | **1.07x** | **2.53x** |
+| `seaport` | 24,051 | **375 ns** (1.10 ms) | 417 ns (711.6 µs) | 667 ns (1.40 s) | **1.11x** | **1.78x** |
+| `curve_stableswap` | 157,780 | 11.17 µs (180.5 µs) | **11.08 µs** (70.96 µs) | 15.29 µs (199.51 ms) | 0.99x | **1.37x** |
+| `burntpix` | 92,399,448 | **3.18 ms** (966.4 µs) | 4.00 ms (605.7 µs) | 5.43 ms (2.28 s) | **1.26x** | **1.71x** |
+| `push0_proxy` | 23,652 | 292 ns (35.83 µs) | **250 ns** (4.29 µs) | 667 ns (5.33 ms) | 0.86x | **2.28x** |
+| `precompile_ecrecover` | 25,676 | 17.42 µs (—) | **14.21 µs** (—) | 16.42 µs (—) | 0.82x | 0.94x |
+| `precompile_sha256` | 61,900 | **542 ns** (—) | 625 ns (—) | 1.12 µs (—) | **1.15x** | **2.08x** |
+| `precompile_modexp` | 3,699,628 | **498.6 µs** (—) | 558.7 µs (—) | 673.1 µs (—) | **1.12x** | **1.35x** |
+| `precompile_bn254_pairing` | 140,120 | **256.1 µs** (—) | 257.8 µs (—) | 507.0 µs (—) | **1.01x** | **1.98x** |
+| `precompile_bls12_381` | 29,320 | **2.17 µs** (—) | 2.33 µs (—) | 3.08 µs (—) | **1.08x** | **1.42x** |
+| `loop_arithmetic` | 154,141 | **20.58 µs** (44.21 µs) | 32.33 µs (4.79 µs) | 55.88 µs (6.40 ms) | **1.57x** | **2.71x** |
+| `loop_memory` | 143,910 | **8.33 µs** (46.50 µs) | 8.58 µs (4.96 µs) | 12.12 µs (5.74 ms) | **1.03x** | **1.45x** |
+| `loop_storage` | 427,409 | **5.21 µs** (42.33 µs) | 15.25 µs (4.83 µs) | 28.71 µs (7.07 ms) | **2.93x** | **5.51x** |
+| `loop_staticcall` | 68,576 | **10.33 µs** (37.12 µs) | 17.04 µs (4.92 µs) | 43.58 µs (8.15 ms) | **1.65x** | **4.22x** |
+| **Geometric mean** | | **median compile 89.83 µs** | median compile 22.33 µs | median compile 35.19 ms | **1.17x** | **1.90x** |
 
 ### Warm interpreter per-workload results (Tier 1, `jit_compiled = false`)
 
 | Workload | Kingfisher | Guillotine | evm2 | revm | gevm | evmone-base | evmone-adv | ethrex | geth |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | **12.33 ms** | 14.62 ms | 30.37 ms | 52.98 ms | 55.17 ms | 30.38 ms | 61.22 ms | 56.26 ms | 80.79 ms |
-| `erc20_transfer` | **2.10 ms** | 2.36 ms | 2.85 ms | 3.78 ms | 4.39 ms | 5.52 ms | 6.15 ms | 4.81 ms | 9.53 ms |
-| `hash_10k` | 1.32 ms | **1.29 ms** | 1.62 ms | 2.05 ms | 2.38 ms | 1.84 ms | 1.93 ms | 2.46 ms | 4.52 ms |
-| `fibonacci` | **6.75 µs** | 8.33 µs | 16.50 µs | 37.71 µs | 36.29 µs | 20.42 µs | 19.42 µs | 40.71 µs | 51.92 µs |
-| `factorial` | **5.38 µs** | 7.58 µs | 17.62 µs | 40.46 µs | 39.83 µs | 21.12 µs | 21.96 µs | 44.08 µs | 56.88 µs |
-| `bswap64` | **333 ns** | 416 ns | 1.00 µs | 1.21 µs | 1.21 µs | 1.12 µs | 2.00 µs | 1.75 µs | 6.00 µs |
-| `counter` | **250 ns** | 334 ns | 958 ns | 792 ns | 708 ns | 875 ns | 1.58 µs | 1.62 µs | 5.88 µs |
-| `weth` | **708 ns** | 833 ns | 1.75 µs | 2.04 µs | 2.04 µs | 3.58 µs | 6.54 µs | 3.12 µs | 10.54 µs |
-| `usdc_proxy` | **333 ns** | **333 ns** | 1.12 µs | 959 ns | 958 ns | 1.50 µs | 3.58 µs | 1.96 µs | 8.96 µs |
-| `fiat_token` | **250 ns** | **250 ns** | 1.00 µs | 875 ns | 750 ns | 8.96 µs | 25.42 µs | 1.50 µs | 15.21 µs |
-| `uniswap_v2_pair` | **292 ns** | 334 ns | 1.04 µs | 958 ns | 834 ns | 4.96 µs | 13.88 µs | 1.58 µs | 10.42 µs |
-| `uniswap_v3_pool` | 4.83 µs | **4.33 µs** | 9.42 µs | 13.29 µs | 14.67 µs | 21.83 µs | 56.79 µs | 17.00 µs | 47.67 µs |
-| `seaport` | **417 ns** | 458 ns | 1.00 µs | 1.04 µs | 1.04 µs | 12.71 µs | 45.00 µs | 1.67 µs | 18.33 µs |
-| `curve_stableswap` | **16.33 µs** | 17.38 µs | 41.92 µs | 63.83 µs | 65.17 µs | 43.83 µs | 77.12 µs | 75.29 µs | 111.0 µs |
-| `burntpix` | **7.34 ms** | 8.61 ms | 22.81 ms | 42.15 ms | 45.75 ms | 29.63 ms | 49.01 ms | 49.57 ms | 70.46 ms |
-| `push0_proxy` | **250 ns** | **250 ns** | 792 ns | 750 ns | 709 ns | 583 ns | 1.04 µs | 1.67 µs | 7.46 µs |
-| `precompile_ecrecover` | 18.38 µs | **13.92 µs** | 16.00 µs | 16.75 µs | 16.67 µs | 16.54 µs | 16.54 µs | 17.79 µs | 21.33 µs |
-| `precompile_sha256` | **625 ns** | **625 ns** | 917 ns | 1.17 µs | 1.12 µs | 1.00 µs | 1.00 µs | 3.38 µs | 4.50 µs |
-| `precompile_modexp` | **507.1 µs** | 552.2 µs | 675.9 µs | 1.48 ms | 942.2 µs | 939.8 µs | 937.1 µs | 962.7 µs | 953.4 µs |
-| `precompile_bn254_pairing` | 265.7 µs | **255.0 µs** | 379.1 µs | 514.0 µs | 518.1 µs | 583.5 µs | 576.0 µs | 398.4 µs | 470.3 µs |
-| `precompile_bls12_381` | **1.96 µs** | 2.33 µs | 3.04 µs | 3.17 µs | 2.92 µs | 2.96 µs | 2.67 µs | 3.79 µs | 6.50 µs |
-| `loop_arithmetic` | **44.88 µs** | 68.08 µs | 86.21 µs | 114.1 µs | 117.3 µs | 76.75 µs | 82.17 µs | 132.8 µs | 172.2 µs |
-| `loop_memory` | **15.04 µs** | 40.12 µs | 41.17 µs | 77.71 µs | 100.7 µs | 61.17 µs | 56.50 µs | 88.92 µs | 149.5 µs |
-| `loop_storage` | **7.96 µs** | 16.12 µs | 35.12 µs | 51.08 µs | 48.17 µs | 39.33 µs | 44.29 µs | 63.58 µs | 239.0 µs |
-| `loop_staticcall` | **10.25 µs** | 13.04 µs | 34.08 µs | 42.33 µs | 85.00 µs | 35.38 µs | 132.5 µs | 84.62 µs | 97.21 µs |
-| **Kingfisher speedup (geomean)** | **1.00x** | **1.18x** | **2.33x** | **3.06x** | **3.11x** | **3.57x** | **5.48x** | **4.14x** | **9.47x** |
+| `snailtracer` | **12.03 ms** | 14.49 ms | 22.79 ms | 52.13 ms | 53.76 ms | 24.73 ms | 59.68 ms | 56.69 ms | 79.91 ms |
+| `erc20_transfer` | **2.01 ms** | 2.32 ms | 2.60 ms | 3.77 ms | 4.34 ms | 5.38 ms | 6.13 ms | 4.60 ms | 9.09 ms |
+| `hash_10k` | **1.26 ms** | 1.30 ms | 1.50 ms | 2.11 ms | 2.43 ms | 1.77 ms | 1.83 ms | 2.43 ms | 4.44 ms |
+| `fibonacci` | **6.50 µs** | 7.62 µs | 14.79 µs | 38.00 µs | 37.75 µs | 15.62 µs | 19.92 µs | 42.33 µs | 53.92 µs |
+| `factorial` | **5.33 µs** | 7.67 µs | 14.62 µs | 40.67 µs | 40.62 µs | 21.33 µs | 21.79 µs | 44.08 µs | 56.79 µs |
+| `bswap64` | **333 ns** | 375 ns | 834 ns | 1.25 µs | 1.29 µs | 958 ns | 2.17 µs | 1.96 µs | 6.62 µs |
+| `counter` | **250 ns** | 292 ns | 958 ns | 833 ns | 708 ns | 792 ns | 1.62 µs | 1.62 µs | 6.21 µs |
+| `weth` | **791 ns** | **792 ns** | 1.75 µs | 2.21 µs | 2.08 µs | 3.33 µs | 6.75 µs | 3.08 µs | 10.50 µs |
+| `usdc_proxy` | **292 ns** | **292 ns** | 1.00 µs | 1.00 µs | 959 ns | 1.42 µs | 3.79 µs | 2.42 µs | 9.50 µs |
+| `fiat_token` | **250 ns** | **250 ns** | 958 ns | 917 ns | 792 ns | 8.92 µs | 27.42 µs | 1.79 µs | 15.29 µs |
+| `uniswap_v2_pair` | **292 ns** | **292 ns** | 1.00 µs | 1.04 µs | 875 ns | 4.50 µs | 14.42 µs | 1.67 µs | 11.67 µs |
+| `uniswap_v3_pool` | **3.71 µs** | 3.92 µs | 7.00 µs | 14.46 µs | 15.17 µs | 18.83 µs | 60.04 µs | 16.58 µs | 47.79 µs |
+| `seaport` | 500 ns | **417 ns** | 1.08 µs | 1.17 µs | 1.04 µs | 10.75 µs | 46.75 µs | 2.00 µs | 18.50 µs |
+| `curve_stableswap` | **16.12 µs** | 17.21 µs | 27.25 µs | 64.71 µs | 65.67 µs | 30.96 µs | 83.29 µs | 75.62 µs | 109.5 µs |
+| `burntpix` | **7.28 ms** | 8.31 ms | 13.60 ms | 40.46 ms | 44.99 ms | 14.55 ms | 46.24 ms | 47.36 ms | 67.93 ms |
+| `push0_proxy` | **250 ns** | **250 ns** | 875 ns | 792 ns | 708 ns | 583 ns | 1.04 µs | 1.96 µs | 6.96 µs |
+| `precompile_ecrecover` | 17.71 µs | **13.88 µs** | 16.67 µs | 16.92 µs | 17.00 µs | 16.50 µs | 16.96 µs | 17.42 µs | 19.96 µs |
+| `precompile_sha256` | **583 ns** | 625 ns | 916 ns | 1.17 µs | 1.08 µs | 1.04 µs | 1.04 µs | 3.38 µs | 4.38 µs |
+| `precompile_modexp` | **500.0 µs** | 543.8 µs | 676.4 µs | 654.2 µs | 935.6 µs | 933.2 µs | 930.9 µs | 947.2 µs | 932.4 µs |
+| `precompile_bn254_pairing` | **247.0 µs** | 257.9 µs | 377.4 µs | 545.1 µs | 514.8 µs | 554.3 µs | 570.6 µs | 409.0 µs | 529.9 µs |
+| `precompile_bls12_381` | 2.17 µs | **2.12 µs** | 3.04 µs | 3.17 µs | 2.96 µs | 3.00 µs | 3.00 µs | 3.71 µs | 6.08 µs |
+| `loop_arithmetic` | **49.54 µs** | 67.88 µs | 89.25 µs | 109.8 µs | 124.1 µs | 82.67 µs | 87.04 µs | 135.5 µs | 173.4 µs |
+| `loop_memory` | **15.54 µs** | 39.83 µs | 29.71 µs | 75.25 µs | 99.92 µs | 31.88 µs | 57.38 µs | 88.67 µs | 146.7 µs |
+| `loop_storage` | **6.75 µs** | 16.25 µs | 33.04 µs | 52.04 µs | 48.04 µs | 36.00 µs | 43.04 µs | 63.54 µs | 240.7 µs |
+| `loop_staticcall` | **11.42 µs** | 14.50 µs | 31.75 µs | 44.46 µs | 86.62 µs | 28.42 µs | 130.5 µs | 81.50 µs | 94.83 µs |
+| **Kingfisher speedup (geomean)** | **1.00x** | **1.15x** | **2.13x** | **3.08x** | **3.18x** | **3.17x** | **5.67x** | **4.32x** | **9.62x** |
 
 ### Cold first-run per-workload results (Tier 0 + OSR, `jit_compiled = false`)
 
 | Workload | Kingfisher | Guillotine | evm2 | revm | gevm | evmone-base | evmone-adv | ethrex | geth |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | **12.40 ms** | 15.85 ms | 31.37 ms | 53.02 ms | 54.02 ms | 31.33 ms | 61.33 ms | 56.74 ms | 83.92 ms |
-| `erc20_transfer` | **2.04 ms** | 2.41 ms | 2.84 ms | 3.84 ms | 4.42 ms | 5.59 ms | 6.14 ms | 4.73 ms | 9.26 ms |
-| `hash_10k` | **1.33 ms** | **1.33 ms** | 1.60 ms | 2.03 ms | 2.41 ms | 1.74 ms | 1.85 ms | 2.44 ms | 4.39 ms |
-| `fibonacci` | **6.88 µs** | 8.62 µs | 18.46 µs | 41.75 µs | 37.21 µs | 20.12 µs | 22.88 µs | 43.46 µs | 58.83 µs |
-| `factorial` | **5.62 µs** | 8.00 µs | 17.88 µs | 41.33 µs | 39.75 µs | 21.79 µs | 21.62 µs | 46.42 µs | 60.83 µs |
-| `bswap64` | **542 ns** | 625 ns | 1.54 µs | 1.83 µs | 1.21 µs | 1.58 µs | 2.29 µs | 5.50 µs | 9.71 µs |
-| `counter` | 459 ns | **417 ns** | 1.42 µs | 1.46 µs | 708 ns | 1.33 µs | 1.79 µs | 4.46 µs | 12.08 µs |
-| `weth` | **1.17 µs** | 1.21 µs | 2.67 µs | 3.12 µs | 2.00 µs | 3.96 µs | 6.79 µs | 16.83 µs | 17.75 µs |
-| `usdc_proxy` | 833 ns | **625 ns** | 1.96 µs | 1.96 µs | 1.00 µs | 2.04 µs | 4.08 µs | 11.83 µs | 14.71 µs |
-| `fiat_token` | **500 ns** | 541 ns | 4.17 µs | 4.12 µs | 833 ns | 9.79 µs | 26.38 µs | 90.33 µs | 18.33 µs |
-| `uniswap_v2_pair` | 584 ns | **542 ns** | 2.83 µs | 2.96 µs | 916 ns | 5.33 µs | 14.12 µs | 44.88 µs | 14.62 µs |
-| `uniswap_v3_pool` | **7.83 µs** | **7.83 µs** | 12.71 µs | 16.96 µs | 15.29 µs | 23.46 µs | 61.21 µs | 106.4 µs | 56.88 µs |
-| `seaport` | 667 ns | **625 ns** | 4.71 µs | 4.79 µs | 1.12 µs | 13.33 µs | 45.17 µs | 94.38 µs | 23.50 µs |
-| `curve_stableswap` | 34.88 µs | **23.12 µs** | 43.58 µs | 66.46 µs | 66.67 µs | 46.21 µs | 85.25 µs | 102.2 µs | 123.9 µs |
-| `burntpix` | **7.67 ms** | 8.89 ms | 22.49 ms | 42.42 ms | 45.25 ms | 28.39 ms | 47.27 ms | 50.44 ms | 70.85 ms |
-| `push0_proxy` | 416 ns | **333 ns** | 1.29 µs | 1.42 µs | 750 ns | 1.12 µs | 1.25 µs | 3.04 µs | 10.62 µs |
-| `precompile_ecrecover` | 17.79 µs | **14.04 µs** | 16.79 µs | 17.21 µs | 16.38 µs | 17.04 µs | 16.67 µs | 17.96 µs | 24.50 µs |
-| `precompile_sha256` | **625 ns** | 709 ns | 1.21 µs | 1.71 µs | 1.08 µs | 1.21 µs | 1.12 µs | 3.96 µs | 7.58 µs |
-| `precompile_modexp` | **498.2 µs** | 562.7 µs | 686.7 µs | 1.54 ms | 984.3 µs | 963.3 µs | 979.5 µs | 940.4 µs | 974.2 µs |
-| `precompile_bn254_pairing` | 261.8 µs | **257.8 µs** | 386.1 µs | 526.9 µs | 544.7 µs | 588.8 µs | 595.3 µs | 422.5 µs | 615.4 µs |
-| `precompile_bls12_381` | **2.12 µs** | 2.21 µs | 3.42 µs | 3.71 µs | 2.92 µs | 3.21 µs | 3.25 µs | 4.38 µs | 9.42 µs |
-| `loop_arithmetic` | **45.12 µs** | 77.42 µs | 86.75 µs | 115.3 µs | 122.2 µs | 76.29 µs | 85.54 µs | 140.0 µs | 179.7 µs |
-| `loop_memory` | **16.08 µs** | 35.08 µs | 40.96 µs | 81.92 µs | 101.9 µs | 60.04 µs | 56.92 µs | 90.00 µs | 151.5 µs |
-| `loop_storage` | **8.92 µs** | 20.38 µs | 37.62 µs | 49.67 µs | 47.38 µs | 39.33 µs | 44.88 µs | 92.79 µs | 445.5 µs |
-| `loop_staticcall` | **11.71 µs** | 15.46 µs | 37.50 µs | 44.58 µs | 86.79 µs | 39.00 µs | 138.2 µs | 86.46 µs | 106.3 µs |
-| **Kingfisher speedup (geomean)** | **1.00x** | **1.11x** | **2.41x** | **3.26x** | **2.44x** | **3.04x** | **4.46x** | **7.32x** | **9.23x** |
+| `snailtracer` | **12.29 ms** | 15.16 ms | 23.02 ms | 51.69 ms | 53.91 ms | 25.27 ms | 60.77 ms | 56.34 ms | 80.06 ms |
+| `erc20_transfer` | **2.02 ms** | 2.40 ms | 2.66 ms | 3.86 ms | 4.44 ms | 5.57 ms | 6.55 ms | 4.82 ms | 9.23 ms |
+| `hash_10k` | **1.25 ms** | 1.33 ms | 1.50 ms | 2.05 ms | 2.42 ms | 1.92 ms | 1.87 ms | 2.42 ms | 4.36 ms |
+| `fibonacci` | **7.04 µs** | 8.58 µs | 14.62 µs | 40.46 µs | 37.12 µs | 16.50 µs | 20.12 µs | 43.62 µs | 57.71 µs |
+| `factorial` | **5.71 µs** | 7.96 µs | 14.79 µs | 45.29 µs | 40.12 µs | 22.33 µs | 21.46 µs | 46.46 µs | 61.42 µs |
+| `bswap64` | **542 ns** | 666 ns | 1.29 µs | 1.96 µs | 1.21 µs | 1.38 µs | 2.29 µs | 5.29 µs | 9.46 µs |
+| `counter` | **417 ns** | **417 ns** | 1.38 µs | 1.38 µs | 750 ns | 1.46 µs | 1.79 µs | 4.67 µs | 11.12 µs |
+| `weth` | **1.12 µs** | 1.17 µs | 2.38 µs | 3.08 µs | 2.04 µs | 3.88 µs | 6.75 µs | 17.29 µs | 15.54 µs |
+| `usdc_proxy` | 666 ns | **625 ns** | 1.75 µs | 1.79 µs | 959 ns | 2.00 µs | 4.00 µs | 12.00 µs | 13.54 µs |
+| `fiat_token` | **459 ns** | **459 ns** | 3.92 µs | 4.33 µs | 833 ns | 9.04 µs | 26.75 µs | 90.29 µs | 18.83 µs |
+| `uniswap_v2_pair` | **542 ns** | 625 ns | 2.75 µs | 2.96 µs | 916 ns | 5.08 µs | 15.04 µs | 44.08 µs | 15.62 µs |
+| `uniswap_v3_pool` | **5.54 µs** | 7.12 µs | 10.17 µs | 17.08 µs | 15.25 µs | 19.29 µs | 58.83 µs | 106.1 µs | 60.96 µs |
+| `seaport` | **583 ns** | **584 ns** | 4.54 µs | 4.79 µs | 1.12 µs | 10.79 µs | 46.62 µs | 97.50 µs | 26.04 µs |
+| `curve_stableswap` | 24.17 µs | **23.04 µs** | 28.92 µs | 65.25 µs | 66.29 µs | 33.12 µs | 85.38 µs | 100.5 µs | 120.4 µs |
+| `burntpix` | **7.52 ms** | 8.83 ms | 13.56 ms | 40.67 ms | 45.15 ms | 14.81 ms | 46.52 ms | 47.91 ms | 67.95 ms |
+| `push0_proxy` | 417 ns | **334 ns** | 1.21 µs | 1.50 µs | 750 ns | 1.04 µs | 1.38 µs | 3.67 µs | 10.83 µs |
+| `precompile_ecrecover` | 17.46 µs | 15.83 µs | **14.92 µs** | 17.33 µs | 16.33 µs | 16.54 µs | 16.62 µs | 17.71 µs | 24.42 µs |
+| `precompile_sha256` | **625 ns** | 667 ns | 1.08 µs | 1.71 µs | 1.08 µs | 1.17 µs | 1.17 µs | 3.96 µs | 7.71 µs |
+| `precompile_modexp` | **486.5 µs** | 552.2 µs | 696.9 µs | 664.7 µs | 938.6 µs | 930.5 µs | 944.9 µs | 931.9 µs | 933.0 µs |
+| `precompile_bn254_pairing` | **242.0 µs** | 256.9 µs | 382.8 µs | 499.8 µs | 523.4 µs | 573.2 µs | 581.7 µs | 394.6 µs | 502.7 µs |
+| `precompile_bls12_381` | **2.17 µs** | 2.25 µs | 3.25 µs | 3.71 µs | 2.88 µs | 3.21 µs | 3.21 µs | 4.33 µs | 9.29 µs |
+| `loop_arithmetic` | **50.67 µs** | 68.25 µs | 91.96 µs | 118.4 µs | 120.2 µs | 81.83 µs | 84.46 µs | 138.4 µs | 172.6 µs |
+| `loop_memory` | **16.33 µs** | 35.29 µs | 32.25 µs | 81.71 µs | 103.3 µs | 34.71 µs | 60.17 µs | 91.38 µs | 150.4 µs |
+| `loop_storage` | **7.62 µs** | 20.00 µs | 33.67 µs | 49.42 µs | 47.88 µs | 37.92 µs | 44.42 µs | 92.54 µs | 297.8 µs |
+| `loop_staticcall` | **11.83 µs** | 15.42 µs | 34.08 µs | 44.25 µs | 85.62 µs | 26.50 µs | 126.5 µs | 80.04 µs | 99.92 µs |
+| **Kingfisher speedup (geomean)** | **1.00x** | **1.17x** | **2.25x** | **3.35x** | **2.59x** | **2.86x** | **4.74x** | **7.79x** | **9.46x** |
 
 ### Reproducing Kingfisher cross-EVM benchmarks
 
