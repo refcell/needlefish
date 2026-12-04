@@ -8,6 +8,7 @@
 //! final conditional subtraction, which is done with a mask.
 
 const std = @import("std");
+const arm64_u256 = @import("arm64_u256.zig");
 const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
 const safegcd = @import("safegcd.zig");
@@ -245,6 +246,17 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// Montgomery product a * b * R^-1 mod p (CIOS, row-wise carry chains).
         pub fn mul(a: Self, b: Self) Self {
             if (comptime limbs == 4 and lazy_supported) {
+                if (comptime arm64_u256.supported) {
+                    const params = [5]u64{
+                        modulus_limbs[0], modulus_limbs[1], modulus_limbs[2], modulus_limbs[3],
+                        inverse_word,
+                    };
+                    const result: Self = .{
+                        .limbs_value = arm64_u256.mont_mul_4(a.limbs_value, b.limbs_value, params),
+                    };
+                    assert(result.is_canonical());
+                    return result;
+                }
                 // 4-limb no-extra-carry CIOS (4p < R => high + carry < 2^64).
                 var t: [4]u64 = @splat(0);
                 inline for (0..4) |i| {
@@ -508,6 +520,17 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// 4-limb no-extra-carry CIOS Montgomery product (inlined for BN254).
         pub inline fn mul_fast4(a: Self, b: Self) Self {
             comptime assert(limbs == 4 and lazy_supported);
+            if (comptime arm64_u256.supported) {
+                const params = [5]u64{
+                    modulus_limbs[0], modulus_limbs[1], modulus_limbs[2], modulus_limbs[3],
+                    inverse_word,
+                };
+                const result: Self = .{
+                    .limbs_value = arm64_u256.mont_mul_4(a.limbs_value, b.limbs_value, params),
+                };
+                assert(result.is_canonical());
+                return result;
+            }
             var t: [4]u64 = @splat(0);
             inline for (0..4) |i| {
                 var product: u128 = @as(u128, a.limbs_value[0]) * b.limbs_value[i] + t[0];
@@ -541,9 +564,37 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// `lhs - rhs` in u512, adding `p * 2^256` on borrow (both inputs < p * 2^256).
         pub inline fn sub_wide_u512(lhs: u512, rhs: u512) u512 {
             comptime assert(limbs == 4 and lazy_supported);
+            assert(lhs < modulus_wide and rhs < modulus_wide);
             const diff = @subWithOverflow(lhs, rhs);
-            const mask: u512 = @bitCast(-@as(i512, diff[1]));
-            return diff[0] +% (modulus_wide & mask);
+            const lo: u256 = @truncate(diff[0]);
+            const hi: u256 = @truncate(diff[0] >> bits);
+            const hi_out = if (diff[1] != 0) hi +% modulus else hi;
+            return (@as(u512, hi_out) << bits) | lo;
+        }
+
+        /// `a + b` in u512 mod `p * 2^256` (both inputs `< p * 2^256`).
+        pub inline fn add_wide_u512(a: u512, b: u512) u512 {
+            comptime assert(limbs == 4 and lazy_supported);
+            assert(a < modulus_wide and b < modulus_wide);
+            const sum = a + b;
+            const lo: u256 = @truncate(sum);
+            const hi: u256 = @truncate(sum >> bits);
+            const reduced = @subWithOverflow(hi, modulus);
+            const hi_out = if (reduced[1] == 0) reduced[0] else hi;
+            return (@as(u512, hi_out) << bits) | lo;
+        }
+
+        /// `9 * x` mod `p * 2^256` for `x < p * 2^256` (BN254 non-residue lazy helper).
+        pub inline fn mul9_wide_u512(x: u512) u512 {
+            comptime assert(limbs == 4 and lazy_supported);
+            assert(x < modulus_wide);
+            const lo: u256 = @truncate(x);
+            const hi: u256 = @truncate(x >> bits);
+            const lo9: u320 = @as(u320, lo) * 9;
+            const res_lo: u256 = @truncate(lo9);
+            const carry: u320 = lo9 >> bits;
+            const hi_red: u256 = reduce_small_multiple(@as(u320, hi) * 9 + carry).raw_u256();
+            return (@as(u512, hi_red) << bits) | res_lo;
         }
 
         /// 4-limb CIOS Montgomery reduction of `wide < p * 2^256`. Out-of-line so u512
@@ -551,6 +602,15 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         pub fn reduce_wide_u512(wide: u512) Self {
             comptime assert(limbs == 4 and lazy_supported);
             assert(wide < modulus_wide);
+            if (comptime arm64_u256.supported) {
+                const params = [5]u64{
+                    modulus_limbs[0], modulus_limbs[1], modulus_limbs[2], modulus_limbs[3],
+                    inverse_word,
+                };
+                const result: Self = .{ .limbs_value = arm64_u256.mont_reduce_4(wide, params) };
+                assert(result.is_canonical());
+                return result;
+            }
             var t: [8]u64 = @bitCast(wide);
             var carry_top: u64 = 0;
             inline for (0..4) |i| {

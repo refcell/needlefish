@@ -374,18 +374,30 @@ pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
     const e = &cg.e;
     const helper = instr.shape(cg.shapes).helper;
-    const size = vs.peek(1) orelse return error.UnsupportedOpcode;
+    const size_peek = vs.peek(1) orelse return error.UnsupportedOpcode;
     const fixed = comptime keccak_arm64.supported;
-    if (!fixed or size != .const_u256 or (size.const_u256 != 32 and size.const_u256 != 64)) {
+    if (!fixed) return cg.ctx_call(helper, null, 2, 1);
+    const const_bytes: ?u32 = if (size_peek == .const_u256) blk: {
+        if (size_peek.const_u256 == 32 or size_peek.const_u256 == 64) {
+            break :blk @intCast(size_peek.const_u256);
+        }
         return cg.ctx_call(helper, null, 2, 1);
-    }
-    const bytes: u32 = @intCast(size.const_u256);
+    } else null;
     const offset = try offset_of(cg, try cg.pop_val());
-    _ = try cg.pop_val();
+    const size_val = try cg.pop_val();
+    const size_limbs: ?Limbs = if (const_bytes == null) try vs.to_regs(size_val) else null;
     const dest = try vs.alloc4();
-    const skip_check = mem_in_bounds(cg, offset, bytes, ctx_offset("memory_len"));
+    const bytes: u32 = const_bytes orelse 32;
+    const skip_check = const_bytes != null and
+        mem_in_bounds(cg, offset, bytes, ctx_offset("memory_len"));
     const slow: Label = if (skip_check) 0 else try cg.new_label();
     const done: Label = if (skip_check) 0 else try cg.new_label();
+    if (size_limbs) |sl| {
+        const hi = try or_limbs(cg, &.{ sl[1], sl[2], sl[3] });
+        if (hi != zr) try cg.cbnz(hi, slow);
+        try e.cmp_imm(sl[0], 32);
+        try cg.bcond(.ne, slow);
+    }
     if (!skip_check) try bounds_check(cg, offset, bytes, ctx_offset("memory_len"), slow);
     try cg.charge_gas(6 * (bytes / 32));
     try address(cg, offset, ctx_offset("memory_ptr"));
@@ -394,18 +406,25 @@ pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
     else
         helper_offset("keccak_word_64");
     try e.ldr(R.call, R.helpers, fixed_off);
-    try cg.bl(.keccak);
+    const live_mask = keccak_live_mask(vs, dest);
+    try park_masked(cg, live_mask, false);
+    try e.mov(0, T.b);
+    try e.add_imm(1, a64.sp, codegen.keccak_buf);
+    try e.blr(R.call);
+    try park_masked(cg, live_mask, true);
     try e.ldp(dest[0], dest[1], a64.sp, codegen.keccak_buf, .offset);
     try e.ldp(dest[2], dest[3], a64.sp, codegen.keccak_buf + 16, .offset);
     release_operand(cg, offset);
+    if (size_limbs) |sl| vs.release(sl);
     if (!skip_check) {
+        const size_op: Operand = if (size_limbs) |sl| .{ .limbs = sl } else .{ .constant = bytes };
         try cg.slows.append(cg.allocator, .{
             .kind = .keccak,
             .helper = helper,
             .entry = slow,
             .done = done,
             .count = 2,
-            .operands = .{ offset, .{ .constant = bytes }, .{ .constant = 0 } },
+            .operands = .{ offset, size_op, .{ .constant = 0 } },
             .dest = dest,
             .top_home = vs.home(vs.len() + 1),
         });
@@ -1631,6 +1650,27 @@ fn park(cg: *Codegen, restore: bool) Error!void {
     }
 }
 
+fn keccak_live_mask(vs: *const vstack.VStack, dest: Limbs) u32 {
+    const parked_mask: u32 = (1 << vstack.parked_count) - 1;
+    var skip: u32 = 0;
+    for (dest) |r| {
+        if (r < vstack.parked_count) skip |= @as(u32, 1) << @intCast(r);
+    }
+    return (~vs.free) & parked_mask & ~skip;
+}
+
+fn park_masked(cg: *Codegen, mask: u32, restore: bool) Error!void {
+    var reg: Reg = 0;
+    while (reg < vstack.parked_count) : (reg += 2) {
+        if (((mask >> @intCast(reg)) & 0b11) == 0) continue;
+        const at: i32 = @intCast(codegen.save_base + 8 * @as(u32, reg));
+        if (restore) {
+            try cg.e.ldp(reg, reg + 1, a64.sp, at, .offset);
+        } else {
+            try cg.e.stp(reg, reg + 1, a64.sp, at, .offset);
+        }
+    }
+}
 pub fn emit_routine(cg: *Codegen, routine: Routine) Error!void {
     const e = &cg.e;
     cg.bind(routine.label());

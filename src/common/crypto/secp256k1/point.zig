@@ -144,7 +144,7 @@ pub const Jacobian = struct {
         if (h.is_zero_fast()) {
             @branchHint(.unlikely);
             if (r.is_zero_fast()) {
-                a.dbl_in_place();
+                @call(.never_inline, Jacobian.dbl_in_place, .{a});
             } else {
                 a.* = identity;
             }

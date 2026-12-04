@@ -6,6 +6,7 @@
 //! multiply. Only `normalize` (and what calls it) produces the canonical value < p.
 //! All operations are branch-free so they also serve the constant-time signing path.
 
+const arm64_u256 = @import("../arm64_u256.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -159,7 +160,7 @@ pub const Fe = struct {
         return fold_top(@truncate(sum), top);
     }
 
-    fn reduce_canonical_edge(low: u256, carry: u1) Fe {
+    inline fn reduce_canonical_edge(low: u256, carry: u1) Fe {
         @branchHint(.cold);
         const folded = low +% @as(u256, carry) * fold;
         return from_word(folded).normalize();
@@ -204,10 +205,14 @@ pub const Fe = struct {
     }
 
     pub inline fn mul(a: Fe, b: Fe) Fe {
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_mul(a.limbs, b.limbs) };
+        }
         return reduce_wide_u512(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr(a: Fe) Fe {
+        if (comptime arm64_u256.supported) return .{ .limbs = arm64_u256.secp256k1_sqr(a.limbs) };
         return reduce_wide_u512(a.sqr_wide());
     }
 
@@ -219,11 +224,9 @@ pub const Fe = struct {
 
     pub inline fn add_fast(a: Fe, b: Fe) Fe {
         assert(a.word() < p_int and b.word() < p_int);
-        const a_w = a.word();
-        const b_w = b.word();
-        const sum: u256 = a_w +% b_w;
-        const shifted: u320 = @as(u320, a_w) + @as(u320, b_w) + fold;
-        const res: u256 = if ((shifted >> 256) != 0) @truncate(shifted) else sum;
+        const sum = @addWithOverflow(a.word(), b.word());
+        const shifted = @addWithOverflow(sum[0], fold);
+        const res: u256 = if ((sum[1] | shifted[1]) != 0) shifted[0] else sum[0];
         assert(res < p_int);
         return from_word(res);
     }
@@ -248,11 +251,15 @@ pub const Fe = struct {
 
     pub inline fn mul_fast(a: Fe, b: Fe) Fe {
         assert(a.word() < p_int and b.word() < p_int);
+        if (comptime arm64_u256.supported) {
+            return .{ .limbs = arm64_u256.secp256k1_mul(a.limbs, b.limbs) };
+        }
         return reduce_wide_canonical(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr_fast(a: Fe) Fe {
         assert(a.word() < p_int);
+        if (comptime arm64_u256.supported) return .{ .limbs = arm64_u256.secp256k1_sqr(a.limbs) };
         return reduce_wide_canonical(a.sqr_wide());
     }
 

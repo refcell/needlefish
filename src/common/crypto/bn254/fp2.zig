@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Fp = @import("fp.zig").Fp;
 
+const arm64_u256 = @import("../arm64_u256.zig");
 pub const Fp2 = struct {
     c0: Fp,
     c1: Fp,
@@ -52,44 +53,61 @@ pub const Fp2 = struct {
         return .{ .c0 = a.c0, .c1 = Fp.sub_fast4(.zero, a.c1) };
     }
 
-    /// Double-width unreduced Fp2 product components: `c0` holds `v0 - v1` (mod p*2^256),
-    /// `c1` holds `a0*b1 + a1*b0` (< 2*p^2). Used for lazy Fp6/Fp12 accumulation.
+    /// Double-width unreduced Fp2 product with `c0, c1 < p * 2^256`.
     pub const Wide = struct {
-        v0: u512,
-        v1: u512,
+        c0: u512,
         c1: u512,
 
-        pub inline fn add(a: Wide, b: Wide) Wide {
-            return .{ .v0 = a.v0 + b.v0, .v1 = a.v1 + b.v1, .c1 = a.c1 + b.c1 };
-        }
-
-        pub inline fn sub2(cross: Wide, u: Wide, v: Wide) Wide {
+        pub inline fn reduce(w: Wide) Fp2 {
+            assert(w.c0 < Fp.modulus_wide and w.c1 < Fp.modulus_wide);
             return .{
-                .v0 = cross.v0 + u.v1 + v.v1,
-                .v1 = cross.v1 + u.v0 + v.v0,
-                .c1 = Fp.sub_wide_u512(cross.c1, u.c1 + v.c1),
+                .c0 = Fp.reduce_wide_u512(w.c0),
+                .c1 = Fp.reduce_wide_u512(w.c1),
             };
         }
 
-        pub inline fn reduce(w: Wide) Fp2 {
-            assert(w.v0 < Fp.modulus_wide and w.v1 < Fp.modulus_wide and w.c1 < Fp.modulus_wide);
+        pub inline fn add(a: Wide, b: Wide) Wide {
             return .{
-                .c0 = Fp.reduce_wide_u512(Fp.sub_wide_u512(w.v0, w.v1)),
-                .c1 = Fp.reduce_wide_u512(w.c1),
+                .c0 = Fp.add_wide_u512(a.c0, b.c0),
+                .c1 = Fp.add_wide_u512(a.c1, b.c1),
+            };
+        }
+
+        pub inline fn sub(a: Wide, b: Wide) Wide {
+            return .{
+                .c0 = Fp.sub_wide_u512(a.c0, b.c0),
+                .c1 = Fp.sub_wide_u512(a.c1, b.c1),
+            };
+        }
+
+        /// Multiplies `(c0 + c1*u)` by `xi = 9 + u` modulo `p * 2^256` without reduction.
+        pub inline fn mul_by_nonresidue(w: Wide) Wide {
+            return .{
+                .c0 = Fp.sub_wide_u512(Fp.mul9_wide_u512(w.c0), w.c1),
+                .c1 = Fp.add_wide_u512(Fp.mul9_wide_u512(w.c1), w.c0),
             };
         }
     };
 
     /// Unreduced Karatsuba product: three u512 products, zero Montgomery reductions.
-    pub inline fn mul_wide(a: Fp2, b: Fp2) Wide {
-        const a0: u512 = a.c0.raw_u256();
-        const a1: u512 = a.c1.raw_u256();
-        const b0: u512 = b.c0.raw_u256();
-        const b1: u512 = b.c1.raw_u256();
-        const v0 = a0 * b0;
-        const v1 = a1 * b1;
-        const cross = (a0 + a1) * (b0 + b1);
-        return .{ .v0 = v0, .v1 = v1, .c1 = cross - v0 - v1 };
+    pub noinline fn mul_wide(a: Fp2, b: Fp2) Wide {
+        const a0: u256 = a.c0.raw_u256();
+        const a1: u256 = a.c1.raw_u256();
+        const b0: u256 = b.c0.raw_u256();
+        const b1: u256 = b.c1.raw_u256();
+        const v0 = if (comptime arm64_u256.supported)
+            arm64_u256.mul_u512(a0, b0)
+        else
+            @as(u512, a0) * b0;
+        const v1 = if (comptime arm64_u256.supported)
+            arm64_u256.mul_u512(a1, b1)
+        else
+            @as(u512, a1) * b1;
+        const cross = if (comptime arm64_u256.supported)
+            arm64_u256.mul_u512(a0 + a1, b0 + b1)
+        else
+            @as(u512, a0 + a1) * (b0 + b1);
+        return .{ .c0 = Fp.sub_wide_u512(v0, v1), .c1 = cross - v0 - v1 };
     }
 
     /// Karatsuba with lazy reduction: three u512 products, two Montgomery reductions.

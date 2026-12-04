@@ -71,28 +71,26 @@ pub const Fp6 = struct {
         return .{ .c0 = a.c0.mul(b), .c1 = a.c1.mul(b), .c2 = a.c2.mul(b) };
     }
 
-    /// Karatsuba over three coefficients: six lazy Fp2 products, ten Fp reductions (no t1 reduce).
+    /// Karatsuba over three coefficients: six lazy Fp2 products, six Fp Montgomery reductions.
     pub fn mul(a: Fp6, b: Fp6) Fp6 {
-        const t0_w = Fp2.mul_wide(a.c0, b.c0);
-        const t1_w = Fp2.mul_wide(a.c1, b.c1);
-        const t2_w = Fp2.mul_wide(a.c2, b.c2);
-        const cross12 = Fp2.mul_wide(a.c1.add(a.c2), b.c1.add(b.c2));
-        const cross01 = Fp2.mul_wide(a.c0.add(a.c1), b.c0.add(b.c1));
-        const cross02 = Fp2.mul_wide(a.c0.add(a.c2), b.c0.add(b.c2));
-        const t0 = t0_w.reduce();
-        const t2 = t2_w.reduce();
-        const s12 = Fp2.Wide.sub2(cross12, t1_w, t2_w).reduce();
-        const s01 = Fp2.Wide.sub2(cross01, t0_w, t1_w).reduce();
-        const c2_w: Fp2.Wide = .{
-            .v0 = cross02.v0 + t1_w.v0 + t0_w.v1 + t2_w.v1,
-            .v1 = cross02.v1 + t1_w.v1 + t0_w.v0 + t2_w.v0,
-            .c1 = Fp.sub_wide_u512(cross02.c1 + t1_w.c1, t0_w.c1 + t2_w.c1),
+        const t0 = Fp2.mul_wide(a.c0, b.c0);
+        const t1 = Fp2.mul_wide(a.c1, b.c1);
+        const t2 = Fp2.mul_wide(a.c2, b.c2);
+        const c0 = blk: {
+            const cross = Fp2.mul_wide(a.c1.add(a.c2), b.c1.add(b.c2));
+            const s12 = cross.sub(t1).sub(t2).mul_by_nonresidue();
+            break :blk t0.add(s12).reduce();
         };
-        return .{
-            .c0 = t0.add(s12.mul_by_nonresidue()),
-            .c1 = s01.add(t2.mul_by_nonresidue()),
-            .c2 = c2_w.reduce(),
+        const c1 = blk: {
+            const cross = Fp2.mul_wide(a.c0.add(a.c1), b.c0.add(b.c1));
+            const s01 = cross.sub(t0).sub(t1);
+            break :blk s01.add(t2.mul_by_nonresidue()).reduce();
         };
+        const c2 = blk: {
+            const cross = Fp2.mul_wide(a.c0.add(a.c2), b.c0.add(b.c2));
+            break :blk cross.sub(t0).sub(t2).add(t1).reduce();
+        };
+        return .{ .c0 = c0, .c1 = c1, .c2 = c2 };
     }
 
     /// Chung-Hasan SQR2.
@@ -112,22 +110,12 @@ pub const Fp6 = struct {
     /// Product with the sparse element b0 + b1 v using lazy Fp2 accumulation
     /// (five Fp2 Karatsuba products, only six base-field Montgomery reductions).
     pub fn mul_by_01(a: Fp6, b0: Fp2, b1: Fp2) Fp6 {
-        const b1_xi = b1.mul_by_nonresidue();
         const t0 = Fp2.mul_wide(a.c0, b0);
         const t1 = Fp2.mul_wide(a.c1, b1);
-        const t2 = Fp2.mul_wide(a.c2, b1_xi);
-        const t3 = Fp2.mul_wide(a.c2, b0);
-        const cross = Fp2.mul_wide(a.c0.add(a.c1), b0.add(b1));
-        const c1_w: Fp2.Wide = .{
-            .v0 = cross.v0 + t0.v1 + t1.v1,
-            .v1 = cross.v1 + t0.v0 + t1.v0,
-            .c1 = Fp.sub_wide_u512(cross.c1, t0.c1 + t1.c1),
-        };
-        return .{
-            .c0 = t0.add(t2).reduce(),
-            .c1 = c1_w.reduce(),
-            .c2 = t1.add(t3).reduce(),
-        };
+        const c0 = t0.add(Fp2.mul_wide(a.c2, b1.mul_by_nonresidue())).reduce();
+        const c1 = Fp2.mul_wide(a.c0.add(a.c1), b0.add(b1)).sub(t0).sub(t1).reduce();
+        const c2 = t1.add(Fp2.mul_wide(a.c2, b0)).reduce();
+        return .{ .c0 = c0, .c1 = c1, .c2 = c2 };
     }
 
     pub fn inverse(a: Fp6) Fp6 {
