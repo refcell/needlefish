@@ -201,6 +201,11 @@ pub const Slot = struct {
     dirty: bool = false,
     /// Checkpoint epoch in which `.slot_value` was last journaled (avoids duplicate undo writes).
     journal_epoch: u64 = 0,
+    comptime {
+        assert(@sizeOf(u256) == 32);
+        assert(@alignOf(u256) >= 8);
+        assert(@import("builtin").cpu.arch.endian() == .little);
+    }
 };
 
 pub const Log = struct {
@@ -394,17 +399,31 @@ pub const State = struct {
     unborn_overflow: bool = false,
     /// Monotonic epoch bumped on every checkpoint/revert/tx boundary for journal dedup.
     checkpoint_epoch: u64 = 1,
-    /// Monotonic counter bumped on `reset` so external caches never dereference cleared entries.
+    /// Monotonic counter bumped on `reset`/`begin_transaction` so external caches stay valid.
     reset_epoch: u64 = 1,
-    /// 16-entry direct-mapped hot storage slot cache (invalidated O(1) by `reset_epoch`).
+    /// Monotonic counter bumped whenever any warm/stamped slot in `hot_slots` may be invalidated.
+    hot_epoch: u64 = 1,
+    /// 64-entry direct-mapped hot storage slot cache (invalidated O(1) by `hot_epoch`).
     hot_slots: [hot_slot_entries]HotSlot = @splat(.{}),
 
-    const hot_slot_entries = 16;
-    const HotSlot = struct {
+    pub const hot_slot_entries: usize = 64;
+    pub const slot_present_offset: u32 = @offsetOf(Slot, "present");
+    pub const slot_original_offset: u32 = @offsetOf(Slot, "original");
+    pub const slot_journal_epoch_offset: u32 = @offsetOf(Slot, "journal_epoch");
+    pub const HotSlot = extern struct {
         epoch: u64 = 0,
-        account: ?*const Account = null,
-        key: u256 = 0,
+        account: usize = 0,
         slot: ?*Slot = null,
+        _pad: u64 = 0,
+        key: [4]u64 = @splat(0),
+
+        comptime {
+            assert(@sizeOf(HotSlot) == 64);
+            assert(@offsetOf(HotSlot, "epoch") == 0);
+            assert(@offsetOf(HotSlot, "account") == 8);
+            assert(@offsetOf(HotSlot, "slot") == 16);
+            assert(@offsetOf(HotSlot, "key") == 32);
+        }
     };
 
     inline fn hot_slot_index(account: *const Account, slot: u256) usize {
@@ -412,12 +431,15 @@ pub const State = struct {
         return (lo ^ (@intFromPtr(account) >> 6)) & (hot_slot_entries - 1);
     }
 
-    inline fn cache_hot_slot(state: *State, account: *const Account, key: u256, ptr: *Slot) void {
+    fn cache_hot_slot(state: *State, account: *const Account, key: u256, ptr: *Slot) void {
+        assert(ptr.epoch == account.storage_epoch);
+        assert(ptr.warm_tx == state.tx_id);
+        assert(ptr.original_tx == state.tx_id);
         state.hot_slots[hot_slot_index(account, key)] = .{
-            .epoch = state.reset_epoch,
-            .account = account,
-            .key = key,
+            .epoch = state.hot_epoch,
+            .account = @intFromPtr(account),
             .slot = ptr,
+            .key = @bitCast(key),
         };
     }
 
@@ -508,12 +530,21 @@ pub const State = struct {
         assert(state.accounts.count() == 0);
     }
 
+    fn clear_hot_slots(state: *State) void {
+        @branchHint(.cold);
+        state.hot_epoch = 1;
+        state.hot_slots = @splat(.{});
+    }
+
+    fn bump_hot_epoch(state: *State) void {
+        state.hot_epoch +%= 1;
+        if (state.hot_epoch == 0) state.clear_hot_slots();
+    }
+
     inline fn bump_reset_epoch(state: *State) void {
         state.reset_epoch +%= 1;
-        if (state.reset_epoch == 0) {
-            state.reset_epoch = 1;
-            state.hot_slots = @splat(.{});
-        }
+        if (state.reset_epoch == 0) state.reset_epoch = 1;
+        state.bump_hot_epoch();
     }
 
     // ---------------------------------------------------------------- transactions
@@ -588,6 +619,7 @@ pub const State = struct {
         state.logs_len = point.logs_len;
         state.log_data_len = point.log_data_len;
         state.checkpoint_epoch +%= 1;
+        state.bump_hot_epoch();
     }
 
     fn undo(state: *State, entry: Entry) void {
@@ -818,6 +850,7 @@ pub const State = struct {
         try state.record(.account_created, @intFromPtr(account), 0, extra);
         account.created_tx = state.tx_id;
         account.storage_epoch = state.next_epoch(account);
+        state.bump_hot_epoch();
         account.dirty = true;
         try state.touch(account);
         if (fork.at_least(.spurious_dragon)) try state.set_nonce(account, 1);
@@ -923,15 +956,13 @@ pub const State = struct {
     fn slot_for(state: *State, account: *Account, slot: u256, stamped: *bool) Error!*Slot {
         stamped.* = false;
         const hot = &state.hot_slots[hot_slot_index(account, slot)];
-        if (hot.epoch == state.reset_epoch and hot.account == account and hot.key == slot) {
+        if (hot.epoch == state.hot_epoch and hot.account == @intFromPtr(account) and
+            @as(u256, @bitCast(hot.key)) == slot)
+        {
             const cached = hot.slot.?;
-            stamped.* = cached.original_tx == state.tx_id;
-            if (cached.epoch != account.storage_epoch) {
-                try state.reincarnate(account, cached, slot);
-            } else if (cached.original_tx != state.tx_id) {
-                cached.original = cached.present;
-                cached.original_tx = state.tx_id;
-            }
+            assert(cached.epoch == account.storage_epoch);
+            assert(cached.original_tx == state.tx_id);
+            stamped.* = true;
             return cached;
         }
         const key = StorageKey{ .address = account.address, .slot = slot };
@@ -946,7 +977,6 @@ pub const State = struct {
                     cached.original = cached.present;
                     cached.original_tx = state.tx_id;
                 }
-                state.cache_hot_slot(account, slot, cached);
                 return cached;
             }
             errdefer _ = state.slots.remove(key);
@@ -962,7 +992,6 @@ pub const State = struct {
                 .original_tx = state.tx_id,
                 .epoch = account.storage_epoch,
             };
-            state.cache_hot_slot(account, slot, entry.value_ptr);
             return entry.value_ptr;
         }
         const cached = state.slots.getPtr(key) orelse return error.StateFull;
@@ -973,7 +1002,6 @@ pub const State = struct {
             cached.original = cached.present;
             cached.original_tx = state.tx_id;
         }
-        state.cache_hot_slot(account, slot, cached);
         return cached;
     }
 
@@ -1027,7 +1055,10 @@ pub const State = struct {
         if (is_cold) {
             try state.record(.slot_warmed, @intFromPtr(cached), 0, 0);
             cached.warm_tx = state.tx_id;
+        } else if (cached.warm_tx != state.tx_id) {
+            cached.warm_tx = state.tx_id;
         }
+        state.cache_hot_slot(account, slot, cached);
         return .{ .slot = cached, .is_cold = is_cold, .stamped = stamped };
     }
 
@@ -1035,14 +1066,14 @@ pub const State = struct {
     /// for the current incarnation and transaction (one hash-map lookup, zero journal work).
     pub inline fn warm_slot_value(state: *State, account: *const Account, slot: u256) ?u256 {
         const hot = &state.hot_slots[hot_slot_index(account, slot)];
-        if (hot.epoch == state.reset_epoch and hot.account == account and hot.key == slot) {
+        if (hot.epoch == state.hot_epoch and hot.account == @intFromPtr(account) and
+            @as(u256, @bitCast(hot.key)) == slot)
+        {
             const cached = hot.slot.?;
-            if (cached.epoch == account.storage_epoch and
-                cached.warm_tx == state.tx_id and
-                cached.original_tx == state.tx_id)
-            {
-                return cached.present;
-            }
+            assert(cached.epoch == account.storage_epoch);
+            assert(cached.warm_tx == state.tx_id);
+            assert(cached.original_tx == state.tx_id);
+            return cached.present;
         }
         const key = StorageKey{ .address = account.address, .slot = slot };
         const cached = state.slots.getPtr(key) orelse return null;
@@ -1065,16 +1096,15 @@ pub const State = struct {
         value: u256,
     ) Error!bool {
         const hot = &state.hot_slots[hot_slot_index(account, slot_key)];
-        if (hot.epoch != state.reset_epoch or hot.account != account or hot.key != slot_key) {
-            return false;
-        }
-        const cached = hot.slot orelse return false;
-        if (cached.epoch != account.storage_epoch or
-            cached.warm_tx != state.tx_id or
-            cached.original_tx != state.tx_id)
+        if (hot.epoch != state.hot_epoch or hot.account != @intFromPtr(account) or
+            @as(u256, @bitCast(hot.key)) != slot_key)
         {
             return false;
         }
+        const cached = hot.slot.?;
+        assert(cached.epoch == account.storage_epoch);
+        assert(cached.warm_tx == state.tx_id);
+        assert(cached.original_tx == state.tx_id);
         if (cached.present == value) return true;
         if (cached.present == cached.original or cached.present == 0 or
             value == 0 or value == cached.original)
@@ -1100,6 +1130,7 @@ pub const State = struct {
         assert(slot_access.slot.original == slot_access.slot.present);
         // No transaction has id 0, as in `storage_value`.
         slot_access.slot.original_tx = 0;
+        state.bump_hot_epoch();
     }
 
     pub fn storage_write(state: *State, account: *Account, slot: *Slot, value: u256) Error!void {

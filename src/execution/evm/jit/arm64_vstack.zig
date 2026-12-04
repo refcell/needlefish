@@ -420,6 +420,26 @@ pub const VStack = struct {
         for (self.items.items) |entry| self.release_val(entry.val);
         self.rebase();
     }
+    pub fn edge_is_noop(self: *const VStack, carry: usize) bool {
+        const items = self.items.items;
+        if (self.depth != @as(i32, @intCast(items.len))) return false;
+        const stored = items.len - carry;
+        for (items[0..stored]) |entry| {
+            if (!entry.synced) return false;
+        }
+        for (0..carry) |pos| {
+            const dest = carry_regs(pos);
+            switch (items[items.len - 1 - pos].val) {
+                .reg256 => |limbs| {
+                    for (dest, limbs) |d, s| {
+                        if (d != s) return false;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
 
     pub fn emit_edge(self: *VStack, items: []const Entry, depth: i32, carry: usize) Error!void {
         const stored = items.len - carry;

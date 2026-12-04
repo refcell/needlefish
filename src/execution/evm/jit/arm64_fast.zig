@@ -13,6 +13,7 @@ const codegen = @import("arm64_codegen.zig");
 const ops = @import("arm64_ops.zig");
 const ctx_mod = @import("context.zig");
 const keccak_arm64 = @import("../../../common/crypto/keccak_arm64.zig");
+const state_mod = @import("../state.zig");
 
 const Codegen = codegen.Codegen;
 const Error = codegen.Error;
@@ -30,7 +31,17 @@ pub const Operand = union(enum) {
     constant: u256,
 };
 
-pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, keccak, binary };
+pub const SlowKind = enum {
+    mload,
+    calldataload,
+    mstore,
+    mstore8,
+    mcopy,
+    keccak,
+    sload,
+    sstore,
+    binary,
+};
 
 pub const Slow = struct {
     kind: SlowKind,
@@ -610,34 +621,231 @@ fn store_operand(vs: *vstack.VStack, op_val: Operand, at: i32) Error!void {
     }
 }
 
-/// Non-flushing SLOAD via `routine_ctx`: preserves live virtual stack registers and constants.
+fn emit_cmp_mem256(
+    cg: *Codegen,
+    base: Reg,
+    off: i32,
+    op_val: Operand,
+    branch_if_eq: bool,
+    target: Label,
+) Error!void {
+    const e = &cg.e;
+    switch (op_val) {
+        .limbs => |l| {
+            try e.ldp(T.a, T.b, base, off, .offset);
+            if (l[0] != zr) try e.eor(T.a, T.a, l[0]);
+            if (l[1] != zr) try e.eor(T.b, T.b, l[1]);
+            try e.orr(T.d, T.a, T.b);
+            try e.ldp(T.a, T.b, base, off + 16, .offset);
+            if (l[2] != zr) try e.eor(T.a, T.a, l[2]);
+            if (l[3] != zr) try e.eor(T.b, T.b, l[3]);
+            try e.orr(T.a, T.a, T.b);
+            try e.orr(T.d, T.d, T.a);
+        },
+        .constant => |v| {
+            const c0: u64 = @truncate(v);
+            const c1: u64 = @truncate(v >> 64);
+            const c2: u64 = @truncate(v >> 128);
+            const c3: u64 = @truncate(v >> 192);
+            if (c2 == 0 and c3 == 0) {
+                try e.ldp(T.a, T.b, base, off + 16, .offset);
+                try e.orr(T.d, T.a, T.b);
+            } else {
+                try e.ldr(T.a, base, @intCast(off + 16));
+                if (c2 != 0) {
+                    try e.mov_imm64(T.b, c2);
+                    try e.eor(T.a, T.a, T.b);
+                }
+                try e.mov(T.d, T.a);
+                try e.ldr(T.a, base, @intCast(off + 24));
+                if (c3 != 0) {
+                    try e.mov_imm64(T.b, c3);
+                    try e.eor(T.a, T.a, T.b);
+                }
+                try e.orr(T.d, T.d, T.a);
+            }
+            try e.ldr(T.a, base, @intCast(off));
+            if (c0 != 0) {
+                try e.mov_imm64(T.b, c0);
+                try e.eor(T.a, T.a, T.b);
+            }
+            try e.orr(T.d, T.d, T.a);
+            try e.ldr(T.a, base, @intCast(off + 8));
+            if (c1 != 0) {
+                try e.mov_imm64(T.b, c1);
+                try e.eor(T.a, T.a, T.b);
+            }
+            try e.orr(T.d, T.d, T.a);
+        },
+    }
+    if (branch_if_eq) try cg.cbz(T.d, target) else try cg.cbnz(T.d, target);
+}
+
+/// Probe `state.hot_slots` for `key`. Hit leaves `*State.Slot` in `T.c`; miss jumps to `slow`.
+fn emit_hot_slot_probe(cg: *Codegen, key: Operand, slow: Label) Error!void {
+    const e = &cg.e;
+    try e.ldr(T.a, R.ctx, ctx_offset("frame_account"));
+    switch (key) {
+        .limbs => |l| {
+            if (l[0] == zr) {
+                try e.ubfx(T.b, T.a, 6, 6);
+            } else {
+                try e.eor_lsr(T.b, l[0], T.a, 6);
+                try e.ubfx(T.b, T.b, 0, 6);
+            }
+        },
+        .constant => |v| {
+            const lo: u16 = @intCast(@as(u64, @truncate(v)) & 63);
+            if (lo == 0) {
+                try e.ubfx(T.b, T.a, 6, 6);
+            } else {
+                try e.ubfx(T.b, T.a, 6, 6);
+                try e.movz(T.d, lo, 0);
+                try e.eor(T.b, T.b, T.d);
+            }
+        },
+    }
+    try e.ldr(T.c, R.ctx, ctx_offset("hot_slots_ptr"));
+    try e.add_lsl(T.c, T.c, T.b, 6);
+    try e.ldp(T.d, T.b, T.c, 0, .offset);
+    try e.cmp(T.b, T.a);
+    try cg.bcond(.ne, slow);
+    try e.ldr(T.a, R.ctx, ctx_offset("hot_epoch_ptr"));
+    try e.ldr(T.a, T.a, 0);
+    try e.cmp(T.d, T.a);
+    try cg.bcond(.ne, slow);
+    try emit_cmp_mem256(cg, T.c, 32, key, false, slow);
+    try e.ldr(T.c, T.c, 16);
+}
+
+fn emit_sstore_dirty_checks(cg: *Codegen, val: Operand, slow: Label) Error!void {
+    const e = &cg.e;
+    const p_off: i32 = @intCast(state_mod.State.slot_present_offset);
+    const o_off: i32 = @intCast(state_mod.State.slot_original_offset);
+    switch (val) {
+        .constant => |v| if (v == 0) return cg.b(slow),
+        .limbs => |l| {
+            const any = try or_limbs(cg, &l);
+            if (any == zr) return cg.b(slow);
+            try cg.cbz(any, slow);
+        },
+    }
+    try e.ldr(T.a, R.ctx, ctx_offset("checkpoint_epoch_ptr"));
+    try e.ldr(T.a, T.a, 0);
+    try e.ldr(T.b, T.c, state_mod.State.slot_journal_epoch_offset);
+    try e.cmp(T.a, T.b);
+    try cg.bcond(.ne, slow);
+    try e.ldp(T.a, T.b, T.c, p_off, .offset);
+    try e.orr(T.d, T.a, T.b);
+    try e.ldp(T.a, T.b, T.c, p_off + 16, .offset);
+    try e.orr(T.a, T.a, T.b);
+    try e.orr(T.d, T.d, T.a);
+    try cg.cbz(T.d, slow);
+    try e.movz(T.d, 0, 0);
+    for (0..4) |k| {
+        const off_k: u32 = @intCast(k * 8);
+        try e.ldr(T.a, T.c, state_mod.State.slot_present_offset + off_k);
+        try e.ldr(T.b, T.c, state_mod.State.slot_original_offset + off_k);
+        try e.eor(T.a, T.a, T.b);
+        try e.orr(T.d, T.d, T.a);
+    }
+    try cg.cbz(T.d, slow);
+    try emit_cmp_mem256(cg, T.c, o_off, val, true, slow);
+    switch (val) {
+        .limbs => |l| {
+            try e.stp(l[0], l[1], T.c, p_off, .offset);
+            try e.stp(l[2], l[3], T.c, p_off + 16, .offset);
+        },
+        .constant => |v| {
+            try e.mov_imm64(T.a, @truncate(v));
+            try e.mov_imm64(T.b, @truncate(v >> 64));
+            try e.stp(T.a, T.b, T.c, p_off, .offset);
+            try e.mov_imm64(T.a, @truncate(v >> 128));
+            try e.mov_imm64(T.b, @truncate(v >> 192));
+            try e.stp(T.a, T.b, T.c, p_off + 16, .offset);
+        },
+    }
+}
+
+/// Inline Berlin+ warm SLOAD via `state.hot_slots`, with non-flushing `routine_ctx` slow fallback.
 pub fn sload(cg: *Codegen) Error!void {
     const vs = &cg.vs;
     const key = try operand_of(cg, try cg.pop_val());
-    const top_home = vs.home(vs.len());
-    try store_operand(vs, key, top_home);
-    release_operand(cg, key);
-    try vs.add_offset(T.b, R.sp, top_home);
-    try cg.e.ldr(R.call, R.helpers, helper_offset("sload"));
-    try cg.bl(.ctx);
+    if (!cg.is_berlin) {
+        const top_home = vs.home(vs.len());
+        try store_operand(vs, key, top_home);
+        release_operand(cg, key);
+        try vs.add_offset(T.b, R.sp, top_home);
+        try cg.e.ldr(R.call, R.helpers, helper_offset("sload"));
+        try cg.bl(.ctx);
+        const dest = try vs.alloc4();
+        try vs.load_into(dest, top_home);
+        return vs.push_limbs(dest);
+    }
     const dest = try vs.alloc4();
-    try vs.load_into(dest, top_home);
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    try emit_hot_slot_probe(cg, key, slow);
+    const p_off: i32 = @intCast(state_mod.State.slot_present_offset);
+    try cg.e.ldp(dest[0], dest[1], T.c, p_off, .offset);
+    try cg.e.ldp(dest[2], dest[3], T.c, p_off + 16, .offset);
+    release_operand(cg, key);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .sload,
+        .helper = helper_offset("sload"),
+        .entry = slow,
+        .done = done,
+        .count = 1,
+        .operands = .{ key, .{ .constant = 0 }, .{ .constant = 0 } },
+        .dest = dest,
+        .top_home = vs.home(vs.len()),
+    });
+    cg.bind(done);
     try vs.push_limbs(dest);
 }
 
-/// Non-flushing SSTORE via `routine_ctx`: preserves live virtual stack registers and constants.
+/// Inline Berlin+ warm SSTORE (noop + dirty overwrite) via `state.hot_slots`, non-flushing slow.
 pub fn sstore(cg: *Codegen) Error!void {
     const vs = &cg.vs;
     const key = try operand_of(cg, try cg.pop_val());
     const val = try operand_of(cg, try cg.pop_val());
-    const top_home = vs.home(vs.len() + 1);
-    try store_operand(vs, key, top_home);
-    try store_operand(vs, val, top_home + 32);
+    if (!cg.is_berlin) {
+        const top_home = vs.home(vs.len() + 1);
+        try store_operand(vs, key, top_home);
+        try store_operand(vs, val, top_home + 32);
+        release_operand(cg, key);
+        release_operand(cg, val);
+        try vs.add_offset(T.b, R.sp, top_home);
+        try cg.e.ldr(R.call, R.helpers, helper_offset("sstore"));
+        try cg.bl(.ctx);
+        return;
+    }
+    const slow = try cg.new_label();
+    const charge = try cg.new_label();
+    const done = try cg.new_label();
+    try cg.e.ldr_w(T.a, R.ctx, ctx_offset("is_static"));
+    try cg.cbnz_w(T.a, slow);
+    try cg.e.cmp_imm(R.gas, 2300);
+    try cg.bcond(.le, slow);
+    try emit_hot_slot_probe(cg, key, slow);
+    const p_off: i32 = @intCast(state_mod.State.slot_present_offset);
+    try emit_cmp_mem256(cg, T.c, p_off, val, true, charge);
+    try emit_sstore_dirty_checks(cg, val, slow);
+    cg.bind(charge);
+    try cg.e.sub_imm(R.gas, R.gas, 100);
     release_operand(cg, key);
     release_operand(cg, val);
-    try vs.add_offset(T.b, R.sp, top_home);
-    try cg.e.ldr(R.call, R.helpers, helper_offset("sstore"));
-    try cg.bl(.ctx);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .sstore,
+        .helper = helper_offset("sstore"),
+        .entry = slow,
+        .done = done,
+        .count = 2,
+        .operands = .{ key, val, .{ .constant = 0 } },
+        .dest = vstack.zero_limbs,
+        .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
 }
 
 fn emit_shift_limb_pair(
@@ -801,7 +1009,7 @@ pub const Routine = enum(u8) {
 
 fn routine_of(kind: SlowKind) Routine {
     return switch (kind) {
-        .mload, .mstore, .mstore8, .mcopy, .keccak => .ctx,
+        .mload, .mstore, .mstore8, .mcopy, .keccak, .sload, .sstore => .ctx,
         .calldataload => .ctx_void,
         .binary => .binary,
     };
@@ -871,9 +1079,9 @@ pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
     try cg.e.ldr(R.call, R.helpers, slow.helper);
     try cg.bl(routine);
     switch (slow.kind) {
-        .mload, .calldataload => try vs.load_into(slow.dest, slow.top_home),
+        .mload, .calldataload, .sload => try vs.load_into(slow.dest, slow.top_home),
         .binary, .keccak => try vs.load_into(slow.dest, slow.top_home + 32),
-        .mstore, .mstore8, .mcopy => {},
+        .mstore, .mstore8, .mcopy, .sstore => {},
     }
     try cg.b(slow.done);
 }

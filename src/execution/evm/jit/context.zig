@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const stack_module = @import("../stack.zig");
+const state_mod = @import("../state.zig");
 
 pub const stack_capacity: usize = stack_module.limit;
 
@@ -110,6 +111,12 @@ pub const JitContext = extern struct {
     chain_id: u64 = 0,
     gas_limit: u64 = 0,
     return_len_ptr: *const u32,
+    hot_slots_ptr: [*]const state_mod.State.HotSlot,
+    hot_epoch_ptr: *const u64,
+    checkpoint_epoch_ptr: *const u64,
+    frame_account: usize,
+    is_static: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 pub const EntryFn = *const fn (ctx: *JitContext) callconv(.c) u32;

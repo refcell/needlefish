@@ -61,6 +61,11 @@ pub fn execute_frame(
         .chain_id = evm.config.chain_id,
         .gas_limit = evm.block.gas_limit,
         .return_len_ptr = &evm.return_len,
+        .hot_slots_ptr = &evm.state.hot_slots,
+        .hot_epoch_ptr = &evm.state.hot_epoch,
+        .checkpoint_epoch_ptr = &evm.state.checkpoint_epoch,
+        .frame_account = @intFromPtr(frame.account),
+        .is_static = @intFromBool(frame.is_static),
     };
     const rc = program.entry(&ctx);
     const code: context.ExitCode = @fromBackingInt(@intCast(rc));

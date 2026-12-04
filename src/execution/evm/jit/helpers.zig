@@ -762,6 +762,11 @@ fn run_leaf_staticcall(
         .chain_id = ctx.chain_id,
         .gas_limit = ctx.gas_limit,
         .return_len_ptr = ctx.return_len_ptr,
+        .hot_slots_ptr = ctx.hot_slots_ptr,
+        .hot_epoch_ptr = ctx.hot_epoch_ptr,
+        .checkpoint_epoch_ptr = ctx.checkpoint_epoch_ptr,
+        .frame_account = @intFromPtr(cached.account),
+        .is_static = 1,
     };
     return finish_leaf_staticcall(ctx, evm, cp, cached.program, &child_ctx, out_off, out_size);
 }

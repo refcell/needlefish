@@ -56,6 +56,7 @@ pub const Codegen = struct {
     shapes: *const analysis.ShapeTable,
     an: *const Analysis,
     exp_byte_gas: u8,
+    is_berlin: bool,
     labels: std.ArrayList(u32) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
     uses_jump_table: bool = false,
@@ -66,6 +67,9 @@ pub const Codegen = struct {
     saved: std.ArrayList(vstack.Entry) = .empty,
     headers: std.ArrayList(HeaderEntry) = .empty,
     checked_growth: i64 = 0,
+    cur_block: usize = 0,
+    prev_inverted: bool = false,
+    inverted_this_block: bool = false,
 
     pub const entry_base: Label = 0;
     pub const epilogue: Label = 1;
@@ -89,6 +93,7 @@ pub const Codegen = struct {
         shapes: *const analysis.ShapeTable,
         an: *const Analysis,
         exp_byte_gas: u8,
+        is_berlin: bool,
     ) Codegen {
         return .{
             .allocator = allocator,
@@ -97,6 +102,7 @@ pub const Codegen = struct {
             .shapes = shapes,
             .an = an,
             .exp_byte_gas = exp_byte_gas,
+            .is_berlin = is_berlin,
             .vs = .{ .e = undefined, .allocator = allocator },
         };
     }
@@ -389,24 +395,73 @@ pub const Codegen = struct {
         if (!adjacent or self.an.blocks.items[index].carry > 0) try self.b(block_label(index));
     }
 
-    pub fn branch_zero(self: *Codegen, reg: Reg, zero: bool, target: u256) Error!void {
+    fn branch_carry_target(self: *const Codegen, index: usize, carry: u8) Label {
+        if (carry == 0) return block_label(index);
+        const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
+        const skip_ovf = self.checked_growth - sp_growth >=
+            @as(i64, self.an.blocks.items[index].max_growth);
+        return if (skip_ovf) self.carry_checked_label(index) else self.carry_label(index);
+    }
+
+    fn can_invert_backedge(self: *const Codegen, index: usize, is_tail: bool) bool {
+        const blocks = self.an.blocks.items;
+        return is_tail and index <= self.cur_block and
+            blocks[self.cur_block].falls_through and self.cur_block + 1 < blocks.len;
+    }
+
+    fn append_edge_stub(self: *Codegen, target: Label, carry: u8) Error!Label {
         const vs = &self.vs;
-        const dest: Label = blk: {
-            const index = self.an.dest_block(target) orelse break :blk exit_invalid_jump;
-            const carry = self.carry_to(index);
-            if (carry == 0 and vs.is_flushed()) break :blk block_label(index);
-            const entry = try self.new_label();
-            try self.edges.append(self.allocator, .{
-                .entry = entry,
-                .target = if (carry > 0) self.carry_label(index) else block_label(index),
-                .start = @intCast(self.saved.items.len),
-                .len = @intCast(vs.len()),
-                .depth = vs.depth,
-                .carry = carry,
-            });
-            try self.saved.appendSlice(self.allocator, vs.items.items);
-            break :blk entry;
+        const entry = try self.new_label();
+        try self.edges.append(self.allocator, .{
+            .entry = entry,
+            .target = target,
+            .start = @intCast(self.saved.items.len),
+            .len = @intCast(vs.len()),
+            .depth = vs.depth,
+            .carry = carry,
+        });
+        try self.saved.appendSlice(self.allocator, vs.items.items);
+        return entry;
+    }
+
+    fn finish_inverted_backedge(self: *Codegen, carry: u8, target: Label) Error!void {
+        try self.vs.transfer(carry);
+        self.checked_growth = 0;
+        try self.b(target);
+        self.inverted_this_block = true;
+    }
+
+    pub fn branch_zero(
+        self: *Codegen,
+        reg: Reg,
+        zero: bool,
+        target: u256,
+        is_tail: bool,
+    ) Error!void {
+        const vs = &self.vs;
+        const index = self.an.dest_block(target) orelse {
+            if (reg == zr) {
+                if (zero) try self.b(exit_invalid_jump);
+                return;
+            }
+            return if (zero)
+                self.cbz(reg, exit_invalid_jump)
+            else
+                self.cbnz(reg, exit_invalid_jump);
         };
+        const carry = self.carry_to(index);
+        const target_label = self.branch_carry_target(index, carry);
+        const is_noop = (carry == 0 and vs.is_flushed()) or (carry > 0 and vs.edge_is_noop(carry));
+        if (reg != zr and !is_noop and self.can_invert_backedge(index, is_tail)) {
+            const fall = try self.append_edge_stub(block_label(self.cur_block + 1), 0);
+            if (zero) try self.cbnz(reg, fall) else try self.cbz(reg, fall);
+            return self.finish_inverted_backedge(carry, target_label);
+        }
+        const dest: Label = if ((carry == 0 and vs.is_flushed()) or
+            (carry > 0 and vs.edge_is_noop(carry)))
+            target_label
+        else
+            try self.append_edge_stub(target_label, carry);
         if (reg == zr) {
             if (zero) try self.b(dest);
             return;
@@ -414,7 +469,7 @@ pub const Codegen = struct {
         if (zero) try self.cbz(reg, dest) else try self.cbnz(reg, dest);
     }
 
-    pub fn branch_to(self: *Codegen, cond: a64.Cond, target: u256) Error!void {
+    pub fn branch_to(self: *Codegen, cond: a64.Cond, target: u256, is_tail: bool) Error!void {
         const vs = &self.vs;
         const index = self.an.dest_block(target) orelse return self.bcond(cond, exit_invalid_jump);
         if (vs.len() > max_edge_window) {
@@ -423,17 +478,16 @@ pub const Codegen = struct {
             return self.bcond(cond, block_label(index));
         }
         const carry = self.carry_to(index);
-        if (carry == 0 and vs.is_flushed()) return self.bcond(cond, block_label(index));
-        const entry = try self.new_label();
-        try self.edges.append(self.allocator, .{
-            .entry = entry,
-            .target = if (carry > 0) self.carry_label(index) else block_label(index),
-            .start = @intCast(self.saved.items.len),
-            .len = @intCast(vs.len()),
-            .depth = vs.depth,
-            .carry = carry,
-        });
-        try self.saved.appendSlice(self.allocator, vs.items.items);
+        const target_label = self.branch_carry_target(index, carry);
+        if ((carry == 0 and vs.is_flushed()) or (carry > 0 and vs.edge_is_noop(carry))) {
+            return self.bcond(cond, target_label);
+        }
+        if (self.can_invert_backedge(index, is_tail)) {
+            const fall = try self.append_edge_stub(block_label(self.cur_block + 1), 0);
+            try self.bcond(cond.invert(), fall);
+            return self.finish_inverted_backedge(carry, target_label);
+        }
+        const entry = try self.append_edge_stub(target_label, carry);
         try self.bcond(cond, entry);
     }
 
@@ -489,6 +543,10 @@ pub const Codegen = struct {
         const vs = &self.vs;
         const blocks = self.an.blocks.items;
         const block = blocks[index];
+        const was_inverted = self.prev_inverted;
+        self.prev_inverted = false;
+        self.cur_block = index;
+        self.inverted_this_block = false;
         if (block.carry > 0) {
             self.bind(self.carry_label(index));
             if (block.max_growth > 0) {
@@ -517,7 +575,7 @@ pub const Codegen = struct {
             }
             break :blk last_kind == .suspend_call;
         };
-        const continues = index > 0 and !block.is_dest and
+        const continues = index > 0 and !block.is_dest and !was_inverted and
             blocks[index - 1].falls_through and !prev_suspended;
         if (!continues or vs.len() > max_continued_window) {
             if (continues) try vs.flush();
@@ -549,7 +607,8 @@ pub const Codegen = struct {
             ended_with_suspend = instr.kind == .suspend_call;
             pc = try self.emit_instr(instr, block.end_pc, index);
         }
-        if (!block.falls_through or ended_with_suspend) return;
+        self.prev_inverted = self.inverted_this_block;
+        if (self.inverted_this_block or !block.falls_through or ended_with_suspend) return;
         if (index + 1 == blocks.len) {
             try self.vs.flush();
             return self.exit_with(.stop);
@@ -601,13 +660,13 @@ pub const Codegen = struct {
             .host, .host_exit => try self.emit_host(instr),
             .suspend_call => try self.emit_suspend_call(instr, block_index),
             .stop, .invalid, .invalid_fe, .jumpdest, .ret, .revert, .jump, .jumpi => {
-                try self.emit_control(instr.kind);
+                try self.emit_control(instr.kind, instr.next() == end_pc);
             },
         }
         return instr.next();
     }
 
-    fn emit_control(self: *Codegen, kind: Kind) Error!void {
+    fn emit_control(self: *Codegen, kind: Kind, is_tail: bool) Error!void {
         const vs = &self.vs;
         switch (kind) {
             .stop => {
@@ -623,12 +682,12 @@ pub const Codegen = struct {
                 try self.exit_with(if (is_rev) .revert else .return_ok);
             },
             .jump => try self.emit_jump(try self.pop_val()),
-            .jumpi => try self.emit_jumpi(),
+            .jumpi => try self.emit_jumpi(is_tail),
             else => return error.UnsupportedOpcode,
         }
     }
 
-    fn emit_jumpi(self: *Codegen) Error!void {
+    fn emit_jumpi(self: *Codegen, is_tail: bool) Error!void {
         const vs = &self.vs;
         const dest = try self.pop_val();
         const condition = try self.pop_val();
@@ -639,9 +698,14 @@ pub const Codegen = struct {
         }
         const target: ?Limbs = if (dest == .const_u256) null else try vs.to_regs(dest);
         const flag = try vs.to_regs(condition);
+        if (target == null and vs.len() <= max_edge_window) {
+            const combined = try fast.or_limbs(self, &flag);
+            vs.release(flag);
+            return self.branch_zero(combined, false, dest.const_u256, is_tail);
+        }
         try lower.test_zero(vs, flag);
         vs.release(flag);
-        const limbs = target orelse return self.branch_to(.ne, dest.const_u256);
+        const limbs = target orelse return self.branch_to(.ne, dest.const_u256, is_tail);
         try vs.flush();
         self.checked_growth = 0;
         const skip = try self.new_label();

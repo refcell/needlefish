@@ -253,7 +253,8 @@ pub fn emit_compare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
             if (vs.len() <= codegen.max_edge_window) {
                 const combined = try fast.or_limbs(cg, &la);
                 vs.release(la);
-                try cg.branch_zero(combined, !fused.inverted, fused.target);
+                const tail = fused.next_pc == end_pc;
+                try cg.branch_zero(combined, !fused.inverted, fused.target, tail);
                 return fused.next_pc;
             }
         }
@@ -264,7 +265,8 @@ pub fn emit_compare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
     vs.release(la);
     vs.release(lb);
     if (fused_branch(cg, instr.next(), end_pc)) |fused| {
-        try cg.branch_to(if (fused.inverted) cond.invert() else cond, fused.target);
+        const tail = fused.next_pc == end_pc;
+        try cg.branch_to(if (fused.inverted) cond.invert() else cond, fused.target, tail);
         return fused.next_pc;
     }
     try vs.push_limbs(try lower.boolean(vs, cond));

@@ -47,7 +47,14 @@ pub fn compile_program_with_slab(
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
     if (!try analysis.analyze(allocator, code, shapes, &an)) return null;
-    var cg = arm64_codegen.Codegen.init(allocator, code, shapes, &an, exp_byte_gas_for(fork));
+    var cg = arm64_codegen.Codegen.init(
+        allocator,
+        code,
+        shapes,
+        &an,
+        exp_byte_gas_for(fork),
+        fork.at_least(.berlin),
+    );
     defer cg.deinit();
     const native_len = cg.generate() catch |err| switch (err) {
         error.BranchOutOfRange, error.OutOfRegisters, error.ImmediateOutOfRange => return null,
