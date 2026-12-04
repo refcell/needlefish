@@ -99,8 +99,12 @@ pub const LazyJumpDests = struct {
         code_len: usize,
         gas_spent: u64,
     ) bool {
-        if (code_len >= 8192 and gas_spent < osr_large_gas) return false;
-        const min_hits: u8 = if (code_len < 8192) 2 else 16;
+        const osr_gas: u64 = if (code_len < 1024)
+            0
+        else
+            @min(osr_large_gas, @as(u64, code_len) * 16);
+        if (gas_spent < osr_gas) return false;
+        const min_hits: u8 = if (code_len < 1024) 2 else if (code_len < 8192) 8 else 16;
         const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
         for (jd.back_hits[0..jd.back_hits_len]) |*slot| {
             if (slot.edge == edge) {

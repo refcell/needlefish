@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .fuzz = if (configured.diff_coverage) true else null,
+        .omit_frame_pointer = if (optimize == .fast or optimize == .small) true else null,
     });
     base.addOptions("build_options", options);
 
@@ -187,6 +188,7 @@ fn add_tool(
             .root_source_file = b.path(tool.path),
             .target = target,
             .optimize = optimize,
+            .omit_frame_pointer = if (optimize == .fast or optimize == .small) true else null,
             .imports = &.{.{ .name = "base", .module = base }},
         }),
     });
@@ -214,6 +216,7 @@ fn add_binaries(
                 .root_source_file = b.path(b.fmt("bin/{s}/main.zig", .{name})),
                 .target = target,
                 .optimize = optimize,
+                .omit_frame_pointer = if (optimize == .fast or optimize == .small) true else null,
                 .imports = &.{.{ .name = "base", .module = base }},
             }),
         });

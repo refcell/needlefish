@@ -49,7 +49,9 @@ pub const ExecCtx = struct {
     stack_limit_ptr: [*]u256,
     frame: *evm_module.Frame,
     evm: *evm_module.Evm,
-    jump_table: ?*const JumpTable,
+    jt_buckets: [*]const JumpTable.Bucket,
+    jt_mask: u32,
+    jt_shift: u5,
     code_ptr: [*]const u8,
     code_len: u32,
     fork_index: u8,
@@ -67,6 +69,29 @@ pub const JumpTable = struct {
         pc: u32,
         cursor: [*]const Item,
     };
+
+    pub const empty_bucket: [1]Bucket = .{.{ .pc = empty_pc, .cursor = undefined }};
+
+    pub inline fn find_fast(
+        buckets: [*]const Bucket,
+        mask: u32,
+        shift: u5,
+        lo: u64,
+        hi_or: u64,
+    ) ?[*]const Item {
+        if (hi_or != 0 or lo >= empty_pc) return null;
+        const pc: u32 = @intCast(lo);
+        var idx: usize = @intCast((pc *% hash_mult) >> shift);
+        const first = buckets[idx];
+        if (first.pc == pc) return first.cursor;
+        if (first.pc == empty_pc) return null;
+        while (true) {
+            idx = (idx + 1) & mask;
+            const b = buckets[idx];
+            if (b.pc == pc) return b.cursor;
+            if (b.pc == empty_pc) return null;
+        }
+    }
 
     pub inline fn find(table: *const JumpTable, dest: u256) ?[*]const Item {
         if (table.buckets.len == 0 or dest >= empty_pc) return null;

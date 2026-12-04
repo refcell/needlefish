@@ -474,8 +474,19 @@ const Builder = struct {
         if (pc + 1 >= code.len) return null;
         const b0 = code[pc];
         const b1 = code[pc + 1];
+        if (b0 == op.SWAP1 and b1 == op.JUMP) {
+            const ops_seq = [_]u8{ op.SWAP1, op.JUMP };
+            b.ensure_block(&ops_seq);
+            b.charge_op(op.SWAP1);
+            b.charge_op(op.JUMP);
+            b.emit(.{ .handler = b.ft.handlers.swap1_jump });
+            b.acc.finalize(b.items);
+            return pc + 2;
+        }
         const pair_handler: ?abi.HandlerFn = if (b0 == op.SWAP1 and b1 == op.POP)
             b.ft.handlers.swap1_pop
+        else if (b0 == op.SWAP1 + 1 and b1 == op.SWAP1)
+            b.ft.handlers.swap2_swap1
         else if (b0 == op.POP and b1 == op.POP)
             b.ft.handlers.pop_pop
         else if (b0 == op.DUP1 and b1 == op.ISZERO)
@@ -511,14 +522,21 @@ const Builder = struct {
             b.charge_op(op.JUMPDEST);
             return pc + 1;
         }
-        const single = [_]u8{byte};
-        b.ensure_block(&single);
+        const info = op.table[byte];
+        const cost = b.ft.costs[byte];
+        if (!b.acc.active or !b.acc.can_fit(info.inputs, info.outputs, cost)) {
+            if (b.acc.active) b.acc.finalize(b.items);
+            b.emit(.{ .handler = b.ft.handlers.block_begin });
+            const meta_idx = b.len;
+            b.emit(.{ .block = BlockMeta.empty });
+            b.acc.open(meta_idx);
+        }
         if (!b.ft.defined[byte]) {
             b.emit(.{ .handler = b.ft.handlers.ops[byte] });
             b.acc.finalize(b.items);
             return pc + 1;
         }
-        b.charge_op(byte);
+        b.acc.add_op(info.inputs, info.outputs, cost);
         b.emit(.{ .handler = b.ft.handlers.ops[byte] });
         switch (byte) {
             op.CALL,
@@ -589,15 +607,15 @@ pub fn compile(
     };
     var pc: usize = 0;
     while (pc < code.len) {
-        if (b.try_fuse_cond_jump(pc)) |next_pc| {
-            pc = next_pc;
-        } else if (b.try_fuse_push(pc)) |next_pc| {
-            pc = next_pc;
-        } else if (b.try_fuse_misc(pc)) |next_pc| {
-            pc = next_pc;
-        } else {
-            pc = b.emit_single(pc);
-        }
+        const byte = code[pc];
+        const fused: ?usize = switch (byte) {
+            op.PUSH0, op.PUSH1...op.PUSH32 => b.try_fuse_push(pc),
+            op.DUP1, op.DUP1 + 1 => b.try_fuse_cond_jump(pc) orelse b.try_fuse_misc(pc),
+            op.DUP1 + 2, op.ISZERO, op.EQ, op.LT, op.GT, op.SLT, op.SGT => b.try_fuse_cond_jump(pc),
+            op.SWAP1, op.SWAP1 + 1, op.POP => b.try_fuse_misc(pc),
+            else => null,
+        };
+        pc = fused orelse b.emit_single(pc);
     }
     b.emit(.{ .handler = ft.handlers.ops[op.STOP] });
     b.acc.finalize(b.items);
@@ -631,7 +649,9 @@ fn build_jump_table(
     bucket_buf: []JumpTable.Bucket,
 ) BuiltJumpTable {
     if (jd_count == 0) return .{ .table = .{ .buckets = &.{}, .shift = 0 }, .used = 0 };
-    const cap = jump_table_buckets_for(jd_count);
+    const cap2 = jump_table_buckets_for(jd_count);
+    const cap4 = std.math.ceilPowerOfTwoAssert(usize, @max(jd_count * 4, 4));
+    const cap = if (cap4 <= bucket_buf.len) cap4 else cap2;
     assert(bucket_buf.len >= cap);
     const buckets = bucket_buf[0..cap];
     const invalid_ptr = items.ptr;

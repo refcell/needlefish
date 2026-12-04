@@ -64,6 +64,8 @@ pub const HandlerTable = struct {
     pop_pop: HandlerFn,
     dup1_iszero: HandlerFn,
     push1_push1: HandlerFn,
+    swap1_jump: HandlerFn,
+    swap2_swap1: HandlerFn,
 };
 
 inline fn enter_block(
@@ -188,12 +190,8 @@ fn binary_handler(comptime func: fn (u256, u256) u256) HandlerFn {
     }.run;
 }
 
-fn divide_handler(
-    comptime func: fn (u256, u256) u256,
-    comptime is_mod: bool,
-    comptime is_signed: bool,
-) HandlerFn {
-    const wide = &struct {
+fn cold_binary_handler(comptime func: fn (u256, u256) u256) HandlerFn {
+    return &struct {
         fn run(
             ctx: *ExecCtx,
             cursor: [*]const Item,
@@ -213,6 +211,14 @@ fn divide_handler(
             return abi.dispatch_next(ctx, cursor + 1, s, gas);
         }
     }.run;
+}
+
+fn divide_handler(
+    comptime func: fn (u256, u256) u256,
+    comptime is_mod: bool,
+    comptime is_signed: bool,
+) HandlerFn {
+    const wide = cold_binary_handler(func);
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -225,43 +231,85 @@ fn divide_handler(
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
             const b = sp[1];
-            const b_hi: u256 = b >> 64;
-            const y: u64 = @truncate(b);
-            const fallback = if (comptime is_signed)
-                (t1 | t2 | t3) != 0 or b_hi != 0 or
-                    t0 >= (@as(u64, 1) << 63) or y >= (@as(u64, 1) << 63)
-            else
-                b_hi != 0;
-            if (fallback) {
+            if (comptime is_signed) {
+                if (try_signed_div_128_by_64(t0, t1, t2, t3, b, is_mod)) |out| {
+                    return abi.dispatch_limbs(
+                        ctx,
+                        cursor + 1,
+                        sp + 1,
+                        gas,
+                        out[0],
+                        out[1],
+                        out[2],
+                        out[3],
+                    );
+                }
                 return @call(
                     abi.tail_mod,
                     abi.outlined(wide),
                     .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
                 );
             }
+            const b_hi: u256 = b >> 64;
+            if (b_hi != 0) {
+                return @call(
+                    abi.tail_mod,
+                    abi.outlined(wide),
+                    .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+                );
+            }
+            const y: u64 = @truncate(b);
             if (y == 0) return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, 0, 0, 0, 0);
             if ((t1 | t2 | t3) == 0) {
                 const res: u64 = if (is_mod) t0 % y else t0 / y;
                 return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, res, 0, 0, 0);
             }
-            const out = div_256_by_64(.{ t0, t1, t2, t3 }, y, is_mod);
+            const dr = uint.div_rem_u256_by_u64(.{ t0, t1, t2, t3 }, y);
+            const out: [4]u64 = if (is_mod) .{ dr.r, 0, 0, 0 } else dr.q;
             return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, out[0], out[1], out[2], out[3]);
         }
     }.run;
 }
 
-inline fn div_256_by_64(limbs: [4]u64, y: u64, comptime is_mod: bool) [4]u64 {
-    var rem: u128 = 0;
-    var q: [4]u64 = undefined;
-    comptime var k: usize = 4;
-    inline while (k > 0) {
-        k -= 1;
-        const cur: u128 = (rem << 64) | limbs[k];
-        q[k] = @intCast(cur / y);
-        rem = cur % y;
-    }
-    if (is_mod) return .{ @intCast(rem), 0, 0, 0 };
-    return q;
+inline fn try_signed_div_128_by_64(
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+    b: u256,
+    comptime is_mod: bool,
+) ?[4]u64 {
+    const sign64: u64 = @as(u64, 1) << 63;
+    const max64: u64 = std.math.maxInt(u64);
+    const a_neg = (t3 >> 63) != 0;
+    const a_ok = if (a_neg)
+        t2 == max64 and t3 == max64 and (t1 >> 63) != 0 and (t0 != 0 or t1 != sign64)
+    else
+        (t2 | t3) == 0 and (t1 >> 63) == 0;
+    const bl = abi.to_limbs(b);
+    const b_neg = (bl[3] >> 63) != 0;
+    const b_ok = if (b_neg)
+        bl[1] == max64 and bl[2] == max64 and bl[3] == max64 and
+            (bl[0] >> 63) != 0 and bl[0] != sign64
+    else
+        (bl[1] | bl[2] | bl[3]) == 0 and (bl[0] >> 63) == 0;
+    if (!a_ok or !b_ok) return null;
+    if (bl[0] == 0) return .{ 0, 0, 0, 0 };
+    const ay: u64 = if (b_neg) 0 -% bl[0] else bl[0];
+    const raw_a: u128 = (@as(u128, t1) << 64) | t0;
+    const ax: u128 = if (a_neg) 0 -% raw_a else raw_a;
+    const mag: u128 = if (ax <= max64) blk: {
+        const x64: u64 = @truncate(ax);
+        break :blk if (is_mod) x64 % ay else x64 / ay;
+    } else blk: {
+        const dr = uint.div_rem_u128_by_u64(@truncate(ax >> 64), @truncate(ax), ay);
+        break :blk if (is_mod) dr.r else (@as(u128, dr.q1) << 64) | dr.q0;
+    };
+    if (mag == 0) return .{ 0, 0, 0, 0 };
+    const res_neg = if (is_mod) a_neg else (a_neg != b_neg);
+    const signed_res: u128 = if (res_neg) 0 -% mag else mag;
+    const hi_fill: u64 = if (res_neg) max64 else 0;
+    return .{ @truncate(signed_res), @truncate(signed_res >> 64), hi_fill, hi_fill };
 }
 
 fn ternary_handler(comptime func: fn (u256, u256, u256) u256) HandlerFn {
@@ -432,7 +480,13 @@ fn h_jump(
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
     const next_sp = sp + 1;
-    const target = ctx.jump_table.?.find_u64(t0, t1 | t2 | t3) orelse {
+    const target = abi.JumpTable.find_fast(
+        ctx.jt_buckets,
+        ctx.jt_mask,
+        ctx.jt_shift,
+        t0,
+        t1 | t2 | t3,
+    ) orelse {
         @branchHint(.cold);
         return @call(abi.tail_mod, abi.outlined(abi.exit_invalid_jump), .{
             ctx, cursor, next_sp, gas, 0, 0, 0, 0,
@@ -455,7 +509,13 @@ fn h_jumpi(
     const cond = sp[1];
     const next_sp = sp + 2;
     if (cond == 0) return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
-    const target = ctx.jump_table.?.find_u64(t0, t1 | t2 | t3) orelse {
+    const target = abi.JumpTable.find_fast(
+        ctx.jt_buckets,
+        ctx.jt_mask,
+        ctx.jt_shift,
+        t0,
+        t1 | t2 | t3,
+    ) orelse {
         @branchHint(.cold);
         return @call(abi.tail_mod, abi.outlined(abi.exit_invalid_jump), .{
             ctx, cursor, next_sp, gas, 0, 0, 0, 0,
@@ -463,6 +523,53 @@ fn h_jumpi(
     };
     const s = StackView{ .sp = next_sp, .tos = next_sp[0] };
     return enter_block(ctx, target[1].block, target + 2, s, gas);
+}
+
+/// Fused `SWAP1 + JUMP` (Solidity internal function return): keeps return value in `t0..t3`.
+fn h_swap1_jump(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const dest = abi.to_limbs(sp[1]);
+    const next_sp = sp + 1;
+    const target = abi.JumpTable.find_fast(
+        ctx.jt_buckets,
+        ctx.jt_mask,
+        ctx.jt_shift,
+        dest[0],
+        dest[1] | dest[2] | dest[3],
+    ) orelse {
+        @branchHint(.cold);
+        return @call(abi.tail_mod, abi.outlined(abi.exit_invalid_jump), .{
+            ctx, cursor, next_sp, gas, t0, t1, t2, t3,
+        });
+    };
+    const s = StackView.init(next_sp, t0, t1, t2, t3);
+    return enter_block(ctx, target[1].block, target + 2, s, gas);
+}
+
+/// Fused `SWAP2 + SWAP1`: rotates `[a, b, c, ...]` -> `[b, c, a, ...]` in one dispatch.
+fn h_swap2_swap1(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const b = sp[1];
+    const c = sp[2];
+    abi.spill(&sp[2], abi.from_limbs(t0, t1, t2, t3));
+    abi.spill(&sp[1], c);
+    return abi.dispatch_word(ctx, cursor + 1, sp, gas, b);
 }
 
 /// Static unconditional jump: cursor[1]=target, cursor[2]=target BlockMeta.
@@ -1928,5 +2035,7 @@ pub fn table_for(comptime fork: Fork) HandlerTable {
         .pop_pop = h_pop_pop,
         .dup1_iszero = h_dup1_iszero,
         .push1_push1 = h_push1_push1,
+        .swap1_jump = h_swap1_jump,
+        .swap2_swap1 = h_swap2_swap1,
     };
 }

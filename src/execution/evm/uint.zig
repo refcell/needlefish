@@ -189,6 +189,37 @@ pub inline fn div_rem_u128_by_u64(hi: u64, lo: u64, d: u64) DivRem128 {
     return .{ .q1 = q1, .q0 = qr.quotient, .r = qr.remainder >> shift };
 }
 
+pub const DivRem256 = struct { q: [4]u64, r: u64 };
+
+/// Fast `u256 / u64` division using one Möller-Granlund reciprocal (zero `compiler_rt` calls).
+pub inline fn div_rem_u256_by_u64(limbs: [4]u64, d: u64) DivRem256 {
+    assert(d != 0);
+    if ((limbs[2] | limbs[3]) == 0) {
+        const res = div_rem_u128_by_u64(limbs[1], limbs[0], d);
+        return .{ .q = .{ res.q0, res.q1, 0, 0 }, .r = res.r };
+    }
+    const shift: u6 = @intCast(@clz(d));
+    const dn = d << shift;
+    const v = reciprocal_inline(dn);
+    const rshift: u6 = if (shift == 0) 0 else @intCast(@as(u7, 64) - shift);
+    const n4: u64 = if (shift == 0) 0 else limbs[3] >> rshift;
+    const n3: u64 = if (shift == 0) limbs[3] else (limbs[3] << shift) | (limbs[2] >> rshift);
+    const n2: u64 = if (shift == 0) limbs[2] else (limbs[2] << shift) | (limbs[1] >> rshift);
+    const n1: u64 = if (shift == 0) limbs[1] else (limbs[1] << shift) | (limbs[0] >> rshift);
+    const n0: u64 = limbs[0] << shift;
+    var q3: u64 = 0;
+    var carry: u64 = n3;
+    if (limbs[3] != 0) {
+        const s3 = div_2by1(n4, n3, dn, v);
+        q3 = s3.quotient;
+        carry = s3.remainder;
+    }
+    const s2 = div_2by1(carry, n2, dn, v);
+    const s1 = div_2by1(s2.remainder, n1, dn, v);
+    const s0 = div_2by1(s1.remainder, n0, dn, v);
+    return .{ .q = .{ s0.quotient, s1.quotient, s2.quotient, q3 }, .r = s0.remainder >> shift };
+}
+
 inline fn reciprocal_inline(d: u64) u64 {
     assert(d >> 63 == 1);
     const d9 = d >> 55;
@@ -541,5 +572,37 @@ test "uint: div_rem_u128_by_u64 matches builtin u128 division" {
         const wide: u128 = (@as(u128, hi) << 64) | lo;
         try std.testing.expectEqual(wide / d, (@as(u128, res.q1) << 64) | res.q0);
         try std.testing.expectEqual(@as(u64, @intCast(wide % d)), res.r);
+    }
+}
+
+test "div_rem_u256_by_u64 matches div_rem" {
+    const edge_ds = [_]u64{ 1, 2, 3, 10, 1_000_000_000, (@as(u64, 1) << 63), std.math.maxInt(u64) };
+    const edge_as = [_]u256{
+        0,
+        1,
+        std.math.maxInt(u64),
+        std.math.maxInt(u128),
+        (@as(u256, 1) << 128) | 0xdead_beef,
+        (@as(u256, 1) << 192) | (@as(u256, 0x1234) << 64) | 7,
+        std.math.maxInt(u256),
+    };
+    for (edge_as) |a| {
+        const limbs = to_limbs(u256, a);
+        for (edge_ds) |d| {
+            const got = div_rem_u256_by_u64(limbs, d);
+            const want = div_rem(u256, a, d);
+            try std.testing.expectEqual(want.quotient, @as(u256, @bitCast(got.q)));
+            try std.testing.expectEqual(@as(u64, @intCast(want.remainder)), got.r);
+        }
+    }
+    var prng = Prng.init(0x0d17_0256);
+    var i: u32 = 0;
+    while (i < 5_000) : (i += 1) {
+        const a = shaped(u256, &prng);
+        const d = @max(@as(u64, 1), @as(u64, @truncate(shaped(u64, &prng))));
+        const got = div_rem_u256_by_u64(to_limbs(u256, a), d);
+        const want = div_rem(u256, a, d);
+        try std.testing.expectEqual(want.quotient, @as(u256, @bitCast(got.q)));
+        try std.testing.expectEqual(@as(u64, @intCast(want.remainder)), got.r);
     }
 }

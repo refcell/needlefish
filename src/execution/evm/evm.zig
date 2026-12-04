@@ -513,12 +513,16 @@ pub const Evm = struct {
         cursor: [*]const tco_abi.Item,
     ) Exit {
         frame.tco_schedule = sched;
+        const jt = &sched.jump_table;
+        const has_jt = jt.buckets.len != 0;
         var ctx = tco_abi.ExecCtx{
             .stack_base = frame.fast_base,
             .stack_limit_ptr = frame.fast_base - stack_module.limit,
             .frame = frame,
             .evm = evm,
-            .jump_table = &sched.jump_table,
+            .jt_buckets = if (has_jt) jt.buckets.ptr else &tco_abi.JumpTable.empty_bucket,
+            .jt_mask = if (has_jt) @intCast(jt.buckets.len - 1) else 0,
+            .jt_shift = if (has_jt) jt.shift else 31,
             .code_ptr = frame.raw_code.ptr,
             .code_len = sched.code_len,
             .fork_index = @backingInt(fork),
