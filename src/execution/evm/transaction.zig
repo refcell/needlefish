@@ -232,39 +232,46 @@ fn type_supported(comptime fork: Fork, tx_type: TxType) bool {
     };
 }
 
+const EnvValidation = union(enum) {
+    ok: Intrinsic,
+    invalid: Invalid,
+};
+
 /// Checks that need no state.
-fn validate_env(comptime fork: Fork, evm: *const Evm, tx: *const TxEnv) ?Invalid {
-    if (!type_supported(fork, tx.tx_type)) return .type_not_supported;
-    if (tx.tx_type == .pq and !evm.block.post_quantum_precompiles) return .type_not_supported;
+fn validate_env(comptime fork: Fork, evm: *const Evm, tx: *const TxEnv) EnvValidation {
+    if (!type_supported(fork, tx.tx_type)) return .{ .invalid = .type_not_supported };
+    if (tx.tx_type == .pq and !evm.block.post_quantum_precompiles) {
+        return .{ .invalid = .type_not_supported };
+    }
     if (fork.at_least(.osaka) and !tx.disable_tx_gas_cap and tx.gas_limit > tx_gas_limit_cap) {
-        return .gas_cap_exceeded;
+        return .{ .invalid = .gas_cap_exceeded };
     }
     if (tx.chain_id) |chain_id| {
-        if (chain_id != evm.config.chain_id) return .chain_id_mismatch;
+        if (chain_id != evm.config.chain_id) return .{ .invalid = .chain_id_mismatch };
     }
     if (!tx.disable_block_gas_limit and tx.gas_limit > evm.block.gas_limit) {
-        return .gas_limit_too_high;
+        return .{ .invalid = .gas_limit_too_high };
     }
     if (tx.gas_priority_fee) |priority| {
-        if (priority > tx.gas_price) return .priority_fee_above_max_fee;
+        if (priority > tx.gas_price) return .{ .invalid = .priority_fee_above_max_fee };
     }
     if (fork.at_least(.london) and !tx.disable_fee_charge and tx.gas_price < evm.block.base_fee) {
-        return .fee_below_base_fee;
+        return .{ .invalid = .fee_below_base_fee };
     }
     if (fork.at_least(.shanghai) and tx.to == null) {
-        if (tx.data.len > evm.config.initcode_size_max) return .initcode_too_large;
+        if (tx.data.len > evm.config.initcode_size_max) return .{ .invalid = .initcode_too_large };
     }
     if (tx.tx_type == .eip4844) {
-        if (validate_blobs(fork, evm, tx)) |invalid| return invalid;
+        if (validate_blobs(fork, evm, tx)) |invalid| return .{ .invalid = invalid };
     }
     if (tx.tx_type == .eip7702) {
-        if (tx.to == null) return .authorization_create;
-        if (tx.authorization_list.len == 0) return .authorization_empty;
+        if (tx.to == null) return .{ .invalid = .authorization_create };
+        if (tx.authorization_list.len == 0) return .{ .invalid = .authorization_empty };
     }
     const intrinsic = intrinsic_gas(fork, tx);
-    if (intrinsic.gas > tx.gas_limit) return .intrinsic_gas_too_low;
-    if (intrinsic.floor > tx.gas_limit) return .floor_gas_too_low;
-    return null;
+    if (intrinsic.gas > tx.gas_limit) return .{ .invalid = .intrinsic_gas_too_low };
+    if (intrinsic.floor > tx.gas_limit) return .{ .invalid = .floor_gas_too_low };
+    return .{ .ok = intrinsic };
 }
 
 fn validate_blobs(comptime fork: Fork, evm: *const Evm, tx: *const TxEnv) ?Invalid {
@@ -284,48 +291,58 @@ fn blob_gas(tx: *const TxEnv) u64 {
     return gas.blob_gas_per_blob * @as(u64, tx.blob_hashes.len);
 }
 
+const BuyGasResult = union(enum) {
+    ok: *state_module.Account,
+    invalid: Invalid,
+};
+
 /// Checks against the sender account, then buys gas and bumps the nonce.
 fn validate_and_buy_gas(
     comptime fork: Fork,
     evm: *Evm,
     tx: *const TxEnv,
     fees: ?*const op.Fees,
-) state_module.Error!?Invalid {
+) state_module.Error!BuyGasResult {
     const sender = try evm.state.load(tx.caller);
     if (sender.info.has_code() and !tx.skip_sender_code_check) {
         const code = try evm.state.code(sender);
         const delegated = fork.at_least(.prague) and bytecode.delegation_target(code) != null;
-        if (!delegated) return .sender_has_code;
+        if (!delegated) return .{ .invalid = .sender_has_code };
     }
     // A wrong nonce is reported before a sender's nonce of 2^64 - 1 (revm, Nethermind).
-    if (tx.nonce < sender.info.nonce) return .nonce_too_low;
-    if (tx.nonce > sender.info.nonce) return .nonce_too_high;
+    if (tx.nonce < sender.info.nonce) return .{ .invalid = .nonce_too_low };
+    if (tx.nonce > sender.info.nonce) return .{ .invalid = .nonce_too_high };
     assert(!tx.wrap_max_nonce or tx.disable_fee_charge);
     const nonce_max = sender.info.nonce == std.math.maxInt(u64);
-    if (nonce_max and !tx.wrap_max_nonce) return .nonce_overflow;
+    if (nonce_max and !tx.wrap_max_nonce) return .{ .invalid = .nonce_overflow };
     if (tx.disable_fee_charge) {
         if (tx.to != null) try evm.state.set_nonce(sender, sender.info.nonce +% 1);
         try evm.state.touch(sender);
-        return null;
+        return .{ .ok = sender };
     }
     // OP Stack: the L1 data fee and the upfront operator fee count toward the balance.
     const op_cost: u512 = if (fees) |f| @as(u512, f.l1) + f.operator_charge else 0;
     const max_cost = @as(u512, tx.gas_limit) * tx.gas_price + tx.value +
         @as(u512, blob_gas(tx)) * tx.max_fee_per_blob_gas + op_cost;
-    if (max_cost > sender.info.balance) return .insufficient_funds;
+    if (max_cost > sender.info.balance) return .{ .invalid = .insufficient_funds };
     const price = effective_gas_price(tx, evm.block.base_fee);
     const gas_cost = @as(u512, tx.gas_limit) * price + blob_gas(tx) * evm.block.blob_base_fee;
     const upfront: u256 = @intCast(gas_cost + op_cost);
-    try evm.state.set_balance(sender, sender.info.balance - upfront);
+    if (upfront != 0) try evm.state.set_balance(sender, sender.info.balance - upfront);
     if (tx.to != null) try evm.state.set_nonce(sender, sender.info.nonce + 1);
     try evm.state.touch(sender);
-    return null;
+    return .{ .ok = sender };
 }
 
-fn warm_addresses(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) state_module.Error!void {
-    if (!fork.at_least(.berlin)) return;
-    _ = try evm.state.access(tx.caller);
-    if (tx.to) |to| _ = try evm.state.access(to);
+fn warm_addresses(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+    sender: *state_module.Account,
+) state_module.Error!?*state_module.Account {
+    if (!fork.at_least(.berlin)) return null;
+    _ = try evm.state.access_loaded(sender);
+    const callee = if (tx.to) |to| (try evm.state.access(to)).account else null;
     try warm_system_addresses(fork, evm);
     for (tx.access_list) |item| {
         try evm.state.warm_listed_account(item.address);
@@ -333,6 +350,7 @@ fn warm_addresses(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) state_module
             try evm.state.warm_listed_slot(item.address, primitives.b256_to_u256(key));
         }
     }
+    return callee;
 }
 
 /// The coinbase (EIP-3651), the precompiles, and the implemented native singletons.
@@ -435,7 +453,10 @@ const checkpoint_zero = state_module.Checkpoint{
 pub fn transact_fork(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) evm_module.Error!Result {
     if (tx.tx_type == .deposit) return transact_deposit(fork, evm, tx);
     if (tx.tx_type == .eip8130) return eip8130_execute.transact(fork, evm, tx);
-    if (validate_env(fork, evm, tx)) |invalid| return .{ .invalid = invalid };
+    const intrinsic = switch (validate_env(fork, evm, tx)) {
+        .ok => |value| value,
+        .invalid => |invalid| return .{ .invalid = invalid },
+    };
     evm.state.begin_transaction();
     var fees_storage: op.Fees = undefined;
     var fees: ?*const op.Fees = null;
@@ -450,23 +471,25 @@ pub fn transact_fork(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) evm_modul
         );
         fees = &fees_storage;
     }
-    if (try validate_and_buy_gas(fork, evm, tx, fees)) |invalid| {
-        evm.state.revert(checkpoint_zero);
-        return .{ .invalid = invalid };
-    }
+    const sender = switch (try validate_and_buy_gas(fork, evm, tx, fees)) {
+        .ok => |account| account,
+        .invalid => |invalid| {
+            evm.state.revert(checkpoint_zero);
+            return .{ .invalid = invalid };
+        },
+    };
     evm.tx = .{
         .origin = tx.caller,
         .gas_price = effective_gas_price(tx, evm.block.base_fee),
         .blob_hashes = tx.blob_hashes,
         .wrap_max_nonce = tx.wrap_max_nonce,
     };
-    try warm_addresses(fork, evm, tx);
+    const callee = try warm_addresses(fork, evm, tx, sender);
     var authorization_refund: u64 = 0;
     if (fork.at_least(.prague)) authorization_refund = try apply_authorizations(evm, tx);
-    const intrinsic = intrinsic_gas(fork, tx);
-    const outcome = try execute_top(fork, evm, tx, intrinsic);
+    const outcome = try execute_top(fork, evm, tx, intrinsic, sender, callee);
     const accounted = account_gas(fork, tx, outcome, intrinsic, authorization_refund);
-    try pay_fees(fork, evm, tx, accounted.gas_used, fees);
+    try pay_fees(fork, evm, tx, accounted.gas_used, fees, sender);
     return .{ .executed = finish(fork, evm, outcome, accounted) };
 }
 
@@ -475,13 +498,14 @@ fn execute_top(
     evm: *Evm,
     tx: *const TxEnv,
     intrinsic: Intrinsic,
+    sender: *state_module.Account,
+    callee: ?*state_module.Account,
 ) evm_module.Error!evm_module.Outcome {
     assert(intrinsic.gas <= tx.gas_limit);
     if (tx.disable_fee_charge) {
         // revm's first frame halts with `OutOfFunds`, returning its gas, when the caller
         // cannot transfer `value` (the up-front balance check is disabled).
-        const caller = try evm.state.load(tx.caller);
-        if (caller.info.balance < tx.value) {
+        if (sender.info.balance < tx.value) {
             // The tracer sees the frame, as geth's EVM.Call enters it before the balance
             // check; revm's call frame loads the callee (and its delegate) before the
             // transfer fails, a create frame checks the balance first.
@@ -507,6 +531,8 @@ fn execute_top(
         .kind = if (tx.to == null) .create else .call,
         .caller = tx.caller,
         .target = tx.to orelse primitives.address_zero,
+        .caller_account = sender,
+        .target_account = callee,
         .value = tx.value,
         .input = tx.data,
         .gas_limit = tx.gas_limit - intrinsic.gas,
@@ -546,8 +572,8 @@ fn transact_deposit(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) evm_module
     if (tx.to != null) try evm.state.set_nonce(sender, sender.info.nonce +| 1);
     try evm.state.touch(sender);
     evm.tx = .{ .origin = tx.caller, .gas_price = 0, .blob_hashes = &.{} };
-    try warm_addresses(fork, evm, tx);
-    const outcome = try execute_top(fork, evm, tx, intrinsic);
+    const callee = try warm_addresses(fork, evm, tx, sender);
+    const outcome = try execute_top(fork, evm, tx, intrinsic, sender, callee);
     if (outcome.status == .halt) {
         return .{ .executed = try fail_deposit(fork, evm, tx, outcome.exit) };
     }
@@ -636,6 +662,7 @@ fn pay_fees(
     tx: *const TxEnv,
     gas_used: u64,
     fees: ?*const op.Fees,
+    sender: *state_module.Account,
 ) evm_module.Error!void {
     assert(gas_used <= tx.gas_limit);
     if (tx.disable_fee_charge) {
@@ -650,7 +677,9 @@ fn pay_fees(
     const price = effective_gas_price(tx, evm.block.base_fee);
     var reimbursement = @as(u256, tx.gas_limit - gas_used) * price;
     if (fees) |f| reimbursement += f.operator_charge - operator_used;
-    try credit(evm, tx.caller, reimbursement, false);
+    if (reimbursement != 0) {
+        try evm.state.set_balance(sender, sender.info.balance + reimbursement);
+    }
     const tip_per_gas = if (fork.at_least(.london)) price - evm.block.base_fee else price;
     try credit(evm, evm.block.coinbase, @as(u256, gas_used) * tip_per_gas, true);
     const f = fees orelse return;
@@ -661,7 +690,7 @@ fn pay_fees(
 
 fn credit(evm: *Evm, address: Address, amount: u256, touch: bool) evm_module.Error!void {
     const account = try evm.state.load(address);
-    try evm.state.set_balance(account, account.info.balance + amount);
+    if (amount != 0) try evm.state.set_balance(account, account.info.balance + amount);
     if (touch) try evm.state.touch(account);
 }
 

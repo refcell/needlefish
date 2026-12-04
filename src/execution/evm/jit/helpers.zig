@@ -609,6 +609,16 @@ fn host_op_fn(comptime fork: Fork) ctx_mod.HostOpFn {
     }.run;
 }
 
+fn h_calldatacopy(ctx: *JitContext) callconv(.c) u32 {
+    return fast_copy_to_mem(ctx, ctx.calldata_ptr[0..ctx.calldata_len], false);
+}
+
+fn h_returndatacopy(ctx: *JitContext) callconv(.c) u32 {
+    const hs: *HostState = @ptrCast(@alignCast(ctx.host_ctx));
+    const evm = hs.evm;
+    return fast_copy_to_mem(ctx, evm.return_buffer[0..evm.return_len], true);
+}
+
 pub fn helpers_for(comptime fork: Fork) RuntimeHelpers {
     return .{
         .div = &h_div,
@@ -628,6 +638,8 @@ pub fn helpers_for(comptime fork: Fork) RuntimeHelpers {
         .mstore = &h_mstore,
         .mstore8 = &h_mstore8,
         .mcopy = &h_mcopy,
+        .calldatacopy = &h_calldatacopy,
+        .returndatacopy = &h_returndatacopy,
         .calldataload = &h_calldataload,
         .ret = &h_ret,
         .keccak256 = &h_keccak256,
@@ -665,19 +677,13 @@ fn try_fast_empty_delegatecall(comptime fork: Fork, ctx: *JitContext, hs: *HostS
             target,
         ) != null or native.lookup(evm.op_upgrade(), target) != null) return null;
     }
-    if (evm.state.accounts.getPtr(target)) |existing| {
-        if (existing.info.has_code()) return null;
-    } else {
-        const info = evm.state.database.basic(target) catch return null;
-        if (info != null and info.?.has_code()) return null;
-    }
     const in_off_w = ctx.stack_ptr[2];
     const in_size_w = ctx.stack_ptr[3];
     const out_off_w = ctx.stack_ptr[4];
     const out_size_w = ctx.stack_ptr[5];
     if (in_off_w > std.math.maxInt(u32) or in_size_w > std.math.maxInt(u32) or
         out_off_w > std.math.maxInt(u32) or out_size_w > std.math.maxInt(u32)) return null;
-    const accessed = evm.state.access(target) catch return null;
+    const accessed = (evm.state.access_if_no_code(target) catch return null) orelse return null;
     if (accessed.is_cold) {
         const extra: i64 = gas_mod.cold_account_access_extra;
         if (ctx.gas_remaining < extra) return @backingInt(ExitCode.out_of_gas);

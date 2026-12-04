@@ -41,6 +41,23 @@ pub fn Curve(comptime F: type, comptime b: F) type {
                 if (point.infinity) return Self.identity;
                 return .{ .x = point.x, .y = point.y, .z = F.one };
             }
+
+            /// Direct affine addition `a + b` (2M + 1S + 1 inv vs 11M + 4S + 1 inv via Jacobian).
+            pub fn add(a: Affine, b_pt: Affine) Affine {
+                if (a.infinity) return b_pt;
+                if (b_pt.infinity) return a;
+                const dx = b_pt.x.sub(a.x);
+                if (dx.is_zero()) {
+                    if (!a.y.eql(b_pt.y) or a.y.is_zero()) return Affine.identity;
+                    const xx = a.x.square();
+                    const slope = xx.double().add(xx).mul(a.y.double().inverse());
+                    const x3 = slope.square().sub(a.x.double());
+                    return .{ .x = x3, .y = slope.mul(a.x.sub(x3)).sub(a.y), .infinity = false };
+                }
+                const slope = b_pt.y.sub(a.y).mul(dx.inverse());
+                const x3 = slope.square().sub(a.x).sub(b_pt.x);
+                return .{ .x = x3, .y = slope.mul(a.x.sub(x3)).sub(a.y), .infinity = false };
+            }
         };
 
         x: F,

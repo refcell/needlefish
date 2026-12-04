@@ -91,6 +91,7 @@ pub const CallRequest = struct {
     /// Accounts the interpreter already loaded for `target` and `code_address` (stable
     /// pointers into the state cache); null makes `start_call` look them up.
     target_account: ?*Account = null,
+    caller_account: ?*Account = null,
     code_account: ?*Account = null,
 };
 
@@ -162,6 +163,9 @@ pub const Message = struct {
     input: []const u8 = &.{},
     gas_limit: u64,
     is_static: bool = false,
+    /// Already-loaded caller/target accounts from transaction setup (stable state pointers).
+    caller_account: ?*Account = null,
+    target_account: ?*Account = null,
 };
 
 pub const Outcome = struct {
@@ -402,7 +406,10 @@ pub const Evm = struct {
         }
         var step: Step = switch (message.kind) {
             .call => call: {
-                const code_address = try evm.resolve_code_address(fork, message.target);
+                const code_address = if (message.target_account) |target_acc|
+                    try evm.resolve_code_address_account(fork, target_acc)
+                else
+                    try evm.resolve_code_address(fork, message.target);
                 // A delegate goes in loaded, so the frame does not stamp it as read.
                 const delegated = !std.mem.eql(u8, &code_address, &message.target);
                 break :call try evm.traced_call(fork, .{
@@ -412,10 +419,12 @@ pub const Evm = struct {
                     .value = message.value,
                     .input = message.input,
                     .gas_limit = message.gas_limit,
+                    .target_account = message.target_account,
+                    .caller_account = message.caller_account,
                     .code_account = if (delegated)
                         (try evm.state.access_unseen(code_address)).account
                     else
-                        null,
+                        message.target_account,
                 }, null, message.caller);
             },
             .create => try evm.traced_create(fork, .{
@@ -895,6 +904,18 @@ pub const Evm = struct {
         return delegate;
     }
 
+    fn resolve_code_address_account(
+        evm: *Evm,
+        comptime fork: Fork,
+        account: *Account,
+    ) Error!Address {
+        if (!fork.at_least(.prague)) return account.address;
+        const code = try evm.state.code(account);
+        const delegate = bytecode.delegation_target(code) orelse return account.address;
+        _ = try evm.state.access_unseen(delegate);
+        return delegate;
+    }
+
     /// OP Stack rules of the current block, or null on Ethereum.
     pub fn op_upgrade(evm: *const Evm) ?@import("op.zig").Upgrade {
         const context = evm.block.op orelse return null;
@@ -938,7 +959,7 @@ pub const Evm = struct {
         const checkpoint = evm.state.checkpoint();
         const account = try evm.call_account(request, parent, address);
         if (request.kind != .delegatecall) {
-            const from = try evm.caller_account(parent, caller_address);
+            const from = try evm.caller_account(request, parent, caller_address);
             if (!try evm.state.transfer(from, account, request.value)) {
                 evm.state.revert(checkpoint);
                 return failed(request.gas_limit, .revert);
@@ -1026,12 +1047,21 @@ pub const Evm = struct {
 
     /// The caller is normally the parent frame, which already holds a stable pointer to its
     /// account; only top-level calls look it up.
-    fn caller_account(evm: *Evm, parent: ?*Frame, caller_address: Address) Error!*Account {
+    fn caller_account(
+        evm: *Evm,
+        request: CallRequest,
+        parent: ?*Frame,
+        caller_address: Address,
+    ) Error!*Account {
         if (parent) |frame| {
             if (std.mem.eql(u8, &frame.address, &caller_address)) {
                 assert(std.mem.eql(u8, &frame.account.address, &caller_address));
                 return frame.account;
             }
+        }
+        if (request.caller_account) |loaded| {
+            assert(std.mem.eql(u8, &loaded.address, &caller_address));
+            return loaded;
         }
         return evm.state.load(caller_address);
     }

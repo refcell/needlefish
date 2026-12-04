@@ -753,6 +753,15 @@ pub const State = struct {
         return result;
     }
 
+    /// Mark an already-loaded account seen and warm (EIP-2929) without another map lookup.
+    pub fn access_loaded(state: *State, account: *Account) Error!Access {
+        const seen = account.seen_tx == state.tx_id;
+        account.seen_tx = state.tx_id;
+        var result = try state.warm(account);
+        result.seen = seen;
+        return result;
+    }
+
     /// Load and warm `address` only if it has no bytecode; returns null when code is present.
     /// Avoids double `accounts`/`database.basic` probes on inline empty-target calls.
     pub fn access_if_no_code(state: *State, address: Address) Error!?Access {

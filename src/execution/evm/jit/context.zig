@@ -69,6 +69,8 @@ pub const RuntimeHelpers = extern struct {
     mstore: CtxFn,
     mstore8: CtxFn,
     mcopy: CtxFn,
+    calldatacopy: CtxFn,
+    returndatacopy: CtxFn,
     calldataload: CtxVoidFn,
     ret: RetFn,
     keccak256: CtxFn,

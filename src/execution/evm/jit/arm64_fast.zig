@@ -370,6 +370,155 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     }
 }
 
+/// Inline zero-size fast path for CALLDATACOPY (`is_return = false`) and RETURNDATACOPY.
+pub fn copy_data(cg: *Codegen, instr: analysis.Instr, is_return: bool) Error!void {
+    const vs = &cg.vs;
+    const size_peek = vs.peek(2) orelse return error.UnsupportedOpcode;
+    if (size_peek == .const_u256 and size_peek.const_u256 != 0) {
+        return cg.ctx_call(instr.shape(cg.shapes).helper, instr.op_byte, 3, 0);
+    }
+    const dest = try operand_of(cg, try cg.pop_val());
+    const src = try operand_of(cg, try cg.pop_val());
+    const size = try operand_of(cg, try cg.pop_val());
+    if (size == .constant and !is_return) {
+        release_operand(cg, dest);
+        release_operand(cg, src);
+        return;
+    }
+    const slow = try cg.new_label();
+    const done = try cg.new_label();
+    if (size == .limbs) {
+        const nz = try or_limbs(cg, &size.limbs);
+        if (nz != zr) try cg.cbnz(nz, slow);
+    }
+    if (is_return) try emit_return_offset_check(cg, src, slow);
+    release_operand(cg, dest);
+    release_operand(cg, src);
+    release_operand(cg, size);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .mcopy,
+        .helper = if (is_return) helper_offset("returndatacopy") else helper_offset("calldatacopy"),
+        .entry = slow,
+        .done = done,
+        .count = 3,
+        .operands = .{ dest, src, size },
+        .dest = vstack.zero_limbs,
+        .top_home = vs.home(vs.len() + 2),
+    });
+    cg.bind(done);
+}
+
+fn emit_return_offset_check(cg: *Codegen, src: Operand, slow: Label) Error!void {
+    const e = &cg.e;
+    switch (src) {
+        .constant => |v| {
+            if (v == 0) return;
+            if (v > max_const_offset) return cg.b(slow);
+            try e.ldr(T.b, R.ctx, ctx_offset("return_len_ptr"));
+            try e.ldr_w(T.b, T.b, 0);
+            try e.mov_imm64(T.a, @intCast(v));
+            try e.cmp(T.a, T.b);
+            try cg.bcond(.hi, slow);
+        },
+        .limbs => |limbs| {
+            const hi = try or_limbs(cg, limbs[1..4]);
+            if (hi != zr) try cg.cbnz(hi, slow);
+            try e.ldr(T.b, R.ctx, ctx_offset("return_len_ptr"));
+            try e.ldr_w(T.b, T.b, 0);
+            try e.cmp(limbs[0], T.b);
+            try cg.bcond(.hi, slow);
+        },
+    }
+}
+
+fn operand_u32_reg(cg: *Codegen, op_val: Operand, scratch: Reg, slow: Label) Error!Reg {
+    const e = &cg.e;
+    switch (op_val) {
+        .constant => |v| {
+            if (v > max_const_offset) {
+                try cg.b(slow);
+                return zr;
+            }
+            if (v == 0) return zr;
+            try e.mov_imm64(scratch, @intCast(v));
+            return scratch;
+        },
+        .limbs => |limbs| {
+            const hi = try or_limbs(cg, limbs[1..4]);
+            if (hi != zr) try cg.cbnz(hi, slow);
+            if (limbs[0] == zr) return zr;
+            try e.lsr_imm(T.a, limbs[0], 32);
+            try cg.cbnz(T.a, slow);
+            return limbs[0];
+        },
+    }
+}
+
+/// Inline RETURN/REVERT fast path for zero-size or already-allocated output slices.
+pub fn emit_return(cg: *Codegen, is_rev: bool) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const code: ctx_mod.ExitCode = if (is_rev) .revert else .return_ok;
+    const offset = try cg.pop_val();
+    const size = try cg.pop_val();
+    if (size == .const_u256 and size.const_u256 == 0) {
+        vs.release_val(offset);
+        try e.str(zr, R.ctx, ctx_offset("output_offset"));
+        try e.str(zr, R.ctx, ctx_offset("output_len"));
+        return cg.exit_with(code);
+    }
+    const off = try operand_of(cg, offset);
+    const sz = try operand_of(cg, size);
+    const slow = try cg.new_label();
+    const zero_label: ?Label = if (sz == .limbs) try cg.new_label() else null;
+    if (sz == .limbs) {
+        const nz = try or_limbs(cg, &sz.limbs);
+        if (nz == zr) {
+            try e.str(zr, R.ctx, ctx_offset("output_offset"));
+            try e.str(zr, R.ctx, ctx_offset("output_len"));
+            release_operand(cg, off);
+            release_operand(cg, sz);
+            return cg.exit_with(code);
+        }
+        try cg.cbz(nz, zero_label.?);
+    }
+    const off_reg = try operand_u32_reg(cg, off, T.c, slow);
+    const sz_reg = try operand_u32_reg(cg, sz, T.d, slow);
+    if (off_reg == zr) {
+        try e.mov(T.a, sz_reg);
+    } else {
+        try e.add(T.a, off_reg, sz_reg);
+    }
+    try e.ldr(T.b, R.ctx, ctx_offset("memory_len"));
+    try e.cmp(T.a, T.b);
+    try cg.bcond(.hi, slow);
+    try e.str(off_reg, R.ctx, ctx_offset("output_offset"));
+    try e.str(sz_reg, R.ctx, ctx_offset("output_len"));
+    try cg.exit_with(code);
+    if (zero_label) |zl| {
+        cg.bind(zl);
+        try e.str(zr, R.ctx, ctx_offset("output_offset"));
+        try e.str(zr, R.ctx, ctx_offset("output_len"));
+        try cg.exit_with(code);
+    }
+    cg.bind(slow);
+    const top_home = vs.home(vs.len() + 1);
+    try store_operand(vs, off, top_home);
+    try store_operand(vs, sz, top_home + 32);
+    try vs.add_offset(T.b, R.sp, top_home);
+    try e.str(T.b, R.ctx, ctx_offset("stack_ptr"));
+    try e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
+    try e.mov(0, R.ctx);
+    try e.movz_w(1, @intFromBool(is_rev));
+    try cg.call_helper(helper_offset("ret"));
+    try e.ldr(R.sp, R.ctx, ctx_offset("stack_ptr"));
+    try e.ldr(R.gas, R.ctx, ctx_offset("gas_remaining"));
+    try cg.cbnz_w(0, Codegen.exit_helper_err);
+    try cg.exit_with(code);
+    release_operand(cg, off);
+    release_operand(cg, sz);
+}
+
 /// Inline 32-byte and 64-byte KECCAK256 via hardware SHA3 helpers without flushing `VStack`.
 pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;

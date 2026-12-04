@@ -191,14 +191,14 @@ pub fn g1_add(input: []const u8, out: *[g1_length]u8) Error!void {
     if (input.len != 2 * g1_length) return error.InvalidInputLength;
     const a = try decode_g1(input[0..g1_length]);
     const b = try decode_g1(input[g1_length..][0..g1_length]);
-    encode_g1(a.to_jacobian().add_affine(b).to_affine(), out);
+    encode_g1(a.add(b), out);
 }
 
 pub fn g2_add(input: []const u8, out: *[g2_length]u8) Error!void {
     if (input.len != 2 * g2_length) return error.InvalidInputLength;
     const a = try decode_g2(input[0..g2_length]);
     const b = try decode_g2(input[g2_length..][0..g2_length]);
-    encode_g2(a.to_jacobian().add_affine(b).to_affine(), out);
+    encode_g2(a.add(b), out);
 }
 
 pub fn g1_msm(input: []const u8, out: *[g1_length]u8) Error!void {

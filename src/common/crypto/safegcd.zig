@@ -46,18 +46,34 @@ pub fn Modulus(comptime Int: type, comptime modulus: Int) type {
             var d: Signed62 = @splat(0);
             var e: Signed62 = to_signed62(1);
             var delta: i64 = 1;
+            var len: usize = limb_count;
             var batches: u32 = 0;
-            while (!is_zero(&g)) : (batches += 1) {
+            while (true) : (batches += 1) {
                 assert(batches < batch_count_max);
-                const low_f = low_bits(&f);
-                const low_g = low_bits(&g);
+                const low_f = low_bits_len(&f, len);
+                const low_g = low_bits_len(&g, len);
                 const matrix = divsteps_var(&delta, low_f, low_g);
-                update_fg(&f, &g, matrix);
-                update_de(&d, &e, matrix);
+                update_fg_len(&f, &g, matrix, len);
+                while (len > 1 and (f[len - 1] == 0 or f[len - 1] == -1) and
+                    (g[len - 1] == 0 or g[len - 1] == -1))
+                {
+                    f[len - 2] += f[len - 1] << limb_bits;
+                    g[len - 2] += g[len - 1] << limb_bits;
+                    len -= 1;
+                }
+                if (is_zero_len(&g, len)) {
+                    update_d_only(&d, &e, matrix);
+                    break;
+                }
+                if (batches == 0) {
+                    update_de_first(&d, &e, matrix);
+                } else {
+                    update_de(&d, &e, matrix);
+                }
             }
             // f = +-1 because gcd(x, m) = 1.
-            const sign_negative = f[limb_count - 1] < 0;
-            assert(f[0] == 1 or f[0] == limb_mask);
+            const sign_negative = f[len - 1] < 0;
+            assert(f[0] == 1 or f[0] == -1 or f[0] == limb_mask);
             const inverse = reduce(&d, sign_negative);
             assert(mul_mod(inverse, x) == 1);
             return inverse;
@@ -110,6 +126,37 @@ pub fn Modulus(comptime Int: type, comptime modulus: Int) type {
             e[limb_count - 1] = @intCast(ce);
         }
 
+        fn update_de_first(d: *Signed62, e: *Signed62, t: Matrix) void {
+            var cd: i128 = t.v;
+            var ce: i128 = t.r;
+            const md = cancel_factor(cd);
+            const me = cancel_factor(ce);
+            cd = (cd + @as(i128, md) * m_limbs[0]) >> limb_bits;
+            ce = (ce + @as(i128, me) * m_limbs[0]) >> limb_bits;
+            inline for (1..limb_count) |i| {
+                cd += @as(i128, md) * m_limbs[i];
+                ce += @as(i128, me) * m_limbs[i];
+                d[i - 1] = @intCast(cd & limb_mask);
+                e[i - 1] = @intCast(ce & limb_mask);
+                cd >>= limb_bits;
+                ce >>= limb_bits;
+            }
+            d[limb_count - 1] = @intCast(cd);
+            e[limb_count - 1] = @intCast(ce);
+        }
+
+        fn update_d_only(d: *Signed62, e: *const Signed62, t: Matrix) void {
+            var cd: i128 = @as(i128, t.u) * d[0] + @as(i128, t.v) * e[0];
+            const md = cancel_factor(cd);
+            cd = (cd + @as(i128, md) * m_limbs[0]) >> limb_bits;
+            inline for (1..limb_count) |i| {
+                cd += @as(i128, t.u) * d[i] + @as(i128, t.v) * e[i] + @as(i128, md) * m_limbs[i];
+                d[i - 1] = @intCast(cd & limb_mask);
+                cd >>= limb_bits;
+            }
+            d[limb_count - 1] = @intCast(cd);
+        }
+
         /// The multiple of m in [0, 2^62) that makes `value + factor * m` divisible by 2^62.
         fn cancel_factor(value: i128) i64 {
             const low: u64 = @truncate(@as(u128, @bitCast(value)));
@@ -149,15 +196,17 @@ pub fn Modulus(comptime Int: type, comptime modulus: Int) type {
         }
 
         /// The low 64 bits of the two's complement value.
-        fn low_bits(limbs: *const Signed62) u64 {
+        inline fn low_bits_len(limbs: *const Signed62, len: usize) u64 {
             const low: u64 = @bitCast(limbs[0]);
+            if (len == 1) return low;
             const next: u64 = @bitCast(limbs[1]);
             return low | (next << limb_bits);
         }
 
-        fn is_zero(limbs: *const Signed62) bool {
+        inline fn is_zero_len(limbs: *const Signed62, len: usize) bool {
+            if (len == 1) return limbs[0] == 0;
             var accumulated: i64 = 0;
-            for (limbs) |limb| accumulated |= limb;
+            for (limbs[0..len]) |limb| accumulated |= limb;
             return accumulated == 0;
         }
 
@@ -199,13 +248,21 @@ pub fn Modulus(comptime Int: type, comptime modulus: Int) type {
             return .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
         }
 
-        fn update_fg(f: *Signed62, g: *Signed62, t: Matrix) void {
+        fn update_fg_len(f: *Signed62, g: *Signed62, t: Matrix, len: usize) void {
+            assert(len >= 1 and len <= limb_count);
+            switch (len) {
+                inline 1...limb_count => |k| update_fg_k(k, f, g, t),
+                else => unreachable,
+            }
+        }
+
+        fn update_fg_k(comptime k: usize, f: *Signed62, g: *Signed62, t: Matrix) void {
             var cf: i128 = @as(i128, t.u) * f[0] + @as(i128, t.v) * g[0];
             var cg: i128 = @as(i128, t.q) * f[0] + @as(i128, t.r) * g[0];
             assert(cf & limb_mask == 0 and cg & limb_mask == 0);
             cf >>= limb_bits;
             cg >>= limb_bits;
-            inline for (1..limb_count) |i| {
+            inline for (1..k) |i| {
                 cf += @as(i128, t.u) * f[i] + @as(i128, t.v) * g[i];
                 cg += @as(i128, t.q) * f[i] + @as(i128, t.r) * g[i];
                 f[i - 1] = @intCast(cf & limb_mask);
@@ -213,8 +270,8 @@ pub fn Modulus(comptime Int: type, comptime modulus: Int) type {
                 cf >>= limb_bits;
                 cg >>= limb_bits;
             }
-            f[limb_count - 1] = @intCast(cf);
-            g[limb_count - 1] = @intCast(cg);
+            f[k - 1] = @intCast(cf);
+            g[k - 1] = @intCast(cg);
         }
     };
 }

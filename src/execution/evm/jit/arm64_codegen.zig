@@ -262,7 +262,7 @@ pub const Codegen = struct {
         try e.ret();
     }
 
-    fn exit_with(self: *Codegen, code: ExitCode) Error!void {
+    pub fn exit_with(self: *Codegen, code: ExitCode) Error!void {
         try self.e.movz_w(0, @intCast(@backingInt(code)));
         try self.b(epilogue);
     }
@@ -663,7 +663,11 @@ pub const Codegen = struct {
             .mcopy => try fast.copy(self, instr),
             .sload => try fast.sload(self),
             .sstore => try fast.sstore(self),
-            .host, .host_exit => try self.emit_host(instr),
+            .host, .host_exit => switch (instr.op_byte) {
+                0x37 => try fast.copy_data(self, instr, false),
+                0x3E => try fast.copy_data(self, instr, true),
+                else => try self.emit_host(instr),
+            },
             .suspend_call => try self.emit_suspend_call(instr, block_index),
             .stop, .invalid, .invalid_fe, .jumpdest, .ret, .revert, .jump, .jumpi => {
                 try self.emit_control(instr.kind, instr.next() == end_pc);
@@ -682,11 +686,7 @@ pub const Codegen = struct {
             .invalid => try self.b(exit_invalid_opcode),
             .invalid_fe => try self.b(exit_invalid_fe),
             .jumpdest => {},
-            .ret, .revert => {
-                const is_rev = kind == .revert;
-                try self.ctx_call(helper_offset("ret"), @intFromBool(is_rev), 2, 0);
-                try self.exit_with(if (is_rev) .revert else .return_ok);
-            },
+            .ret, .revert => try fast.emit_return(self, kind == .revert),
             .jump => try self.emit_jump(try self.pop_val()),
             .jumpi => try self.emit_jumpi(is_tail),
             else => return error.UnsupportedOpcode,
