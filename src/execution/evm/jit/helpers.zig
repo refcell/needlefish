@@ -464,6 +464,49 @@ fn fast_copy_to_mem(ctx: *JitContext, src: []const u8, is_returndata: bool) u32 
     return 0;
 }
 
+fn fast_log(ctx: *JitContext, hs: *HostState, topic_count: u8) u32 {
+    if (ctx.is_static != 0) return @backingInt(ExitCode.static_violation);
+    const offset_w = ctx.stack_ptr[0];
+    const size_w = ctx.stack_ptr[1];
+    var topics: [4]primitives.B256 = undefined;
+    for (0..topic_count) |i| topics[i] = primitives.u256_to_b256(ctx.stack_ptr[2 + i]);
+    ctx.stack_ptr += 2 + @as(usize, topic_count);
+    var data: []const u8 = &.{};
+    if (size_w != 0) {
+        if (offset_w > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
+            return @backingInt(ExitCode.out_of_gas);
+        }
+        const off: u64 = @intCast(offset_w);
+        const size: u64 = @intCast(size_w);
+        if (off + size > ctx.memory_len and !expand_ctx_mem(ctx, off + size)) {
+            return @backingInt(ExitCode.out_of_gas);
+        }
+        const data_gas = gas_mod.log_data_byte * size;
+        if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < data_gas) {
+            return @backingInt(ExitCode.out_of_gas);
+        }
+        ctx.gas_remaining -= @intCast(data_gas);
+        data = ctx.memory_ptr[@intCast(off)..][0..@intCast(size)];
+    }
+    hs.evm.state.log(hs.frame.address, topics[0..topic_count], data) catch |err| {
+        _ = hs.evm.fail(err);
+        return @backingInt(ExitCode.fatal);
+    };
+    return 0;
+}
+
+fn fast_tstore(ctx: *JitContext, hs: *HostState) u32 {
+    if (ctx.is_static != 0) return @backingInt(ExitCode.static_violation);
+    const key = ctx.stack_ptr[0];
+    const val = ctx.stack_ptr[1];
+    ctx.stack_ptr += 2;
+    hs.evm.state.transient_store(hs.frame.address, key, val) catch |err| {
+        _ = hs.evm.fail(err);
+        return @backingInt(ExitCode.fatal);
+    };
+    return 0;
+}
+
 fn host_op_fn(comptime fork: Fork) ctx_mod.HostOpFn {
     return &struct {
         fn run(ctx: *JitContext, opcode_u32: u32) callconv(.c) u32 {
@@ -506,6 +549,14 @@ fn host_op_fn(comptime fork: Fork) ctx_mod.HostOpFn {
                     evm.return_buffer[0..evm.return_len],
                     true,
                 ),
+                op.TLOAD => {
+                    ctx.stack_ptr[0] = evm.state.transient_load(hs.frame.address, ctx.stack_ptr[0]);
+                    return 0;
+                },
+                op.TSTORE => return fast_tstore(ctx, hs),
+                op.LOG0...op.LOG4 => if (evm.tracer == null) {
+                    return fast_log(ctx, hs, opcode - op.LOG0);
+                },
                 op.STATICCALL => if (comptime fork.at_least(.berlin)) {
                     if (try_fast_staticcall(fork, ctx, hs)) |rc| return rc;
                 },

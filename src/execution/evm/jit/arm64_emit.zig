@@ -178,6 +178,10 @@ pub const Emitter = struct {
         const w = 0x8B000000 | @as(u32, rm) << 16 | @as(u32, shift) << 10 | @as(u32, rn) << 5 | rd;
         try self.emit(w);
     }
+    pub fn add_lsr(self: *Emitter, rd: Reg, rn: Reg, rm: Reg, shift: u6) Error!void {
+        const w = 0x8B400000 | @as(u32, rm) << 16 | @as(u32, shift) << 10 | @as(u32, rn) << 5 | rd;
+        try self.emit(w);
+    }
     pub fn sub(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
         try self.rrr(0xCB000000, rd, rn, rm);
     }

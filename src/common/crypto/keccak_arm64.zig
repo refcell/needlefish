@@ -15,13 +15,15 @@ pub const supported = builtin.cpu.arch == .aarch64 and
 
 const Lane = @Vector(2, u64);
 
-const round_constants = [24]u64{
-    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
-    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
-    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
-    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
-    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+const round_constants = [24]Lane{
+    .{ 0x0000000000000001, 0 }, .{ 0x0000000000008082, 0 }, .{ 0x800000000000808A, 0 },
+    .{ 0x8000000080008000, 0 }, .{ 0x000000000000808B, 0 }, .{ 0x0000000080000001, 0 },
+    .{ 0x8000000080008081, 0 }, .{ 0x8000000000008009, 0 }, .{ 0x000000000000008A, 0 },
+    .{ 0x0000000000000088, 0 }, .{ 0x0000000080008009, 0 }, .{ 0x000000008000000A, 0 },
+    .{ 0x000000008000808B, 0 }, .{ 0x800000000000008B, 0 }, .{ 0x8000000000008089, 0 },
+    .{ 0x8000000000008003, 0 }, .{ 0x8000000000008002, 0 }, .{ 0x8000000000000080, 0 },
+    .{ 0x000000000000800A, 0 }, .{ 0x800000008000000A, 0 }, .{ 0x8000000080008081, 0 },
+    .{ 0x8000000000008080, 0 }, .{ 0x0000000080000001, 0 }, .{ 0x8000000080008008, 0 },
 };
 
 const rho_offsets: [25]u6 = blk: {
@@ -76,7 +78,7 @@ inline fn bcax(a: Lane, b: Lane, c: Lane) Lane {
     );
 }
 
-inline fn round_lanes(state: *[25]Lane, rc: u64) void {
+inline fn round_lanes(state: *[25]Lane, round: usize) void {
     var parity: [5]Lane = undefined;
     inline for (0..5) |x| {
         parity[x] = eor3(
@@ -86,7 +88,7 @@ inline fn round_lanes(state: *[25]Lane, rc: u64) void {
         );
     }
     var moved: [25]Lane = undefined;
-    inline for (0..5) |x| {
+    inline for (.{ 0, 2, 4, 1, 3 }) |x| {
         const d = rax1(parity[(x + 4) % 5], parity[(x + 1) % 5]);
         inline for (0..5) |y| {
             const idx = x + 5 * y;
@@ -107,11 +109,11 @@ inline fn round_lanes(state: *[25]Lane, rc: u64) void {
             );
         }
     }
-    state[0] ^= Lane{ rc, 0 };
+    state[0] ^= round_constants[round];
 }
 
 inline fn permute_lanes(lanes: *[25]Lane) void {
-    for (round_constants) |rc| round_lanes(lanes, rc);
+    for (0..24) |round| round_lanes(lanes, round);
 }
 
 pub fn permute(state: *[25]u64) void {

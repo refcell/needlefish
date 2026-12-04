@@ -67,6 +67,7 @@ pub const Codegen = struct {
     saved: std.ArrayList(vstack.Entry) = .empty,
     headers: std.ArrayList(HeaderEntry) = .empty,
     checked_growth: i64 = 0,
+    checked_mem_bytes: u64 = 0,
     cur_block: usize = 0,
     prev_inverted: bool = false,
     inverted_this_block: bool = false,
@@ -310,6 +311,7 @@ pub const Codegen = struct {
         const shape = instr.shape(self.shapes);
         try self.vs.flush();
         self.checked_growth = 0;
+        self.checked_mem_bytes = 0;
         try e.str(R.sp, R.ctx, ctx_offset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
         try e.mov(0, R.ctx);
@@ -382,6 +384,7 @@ pub const Codegen = struct {
             self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
         try self.vs.transfer(carry);
         self.checked_growth = 0;
+        self.checked_mem_bytes = 0;
         if (carry > 0) {
             if (!adjacent) {
                 const target = if (skip_ovf)
@@ -427,6 +430,7 @@ pub const Codegen = struct {
     fn finish_inverted_backedge(self: *Codegen, carry: u8, target: Label) Error!void {
         try self.vs.transfer(carry);
         self.checked_growth = 0;
+        self.checked_mem_bytes = 0;
         try self.b(target);
         self.inverted_this_block = true;
     }
@@ -558,6 +562,7 @@ pub const Codegen = struct {
             const need: u64 = if (block.min_stack > block.carry) block.min_stack else 0;
             try self.block_checks(block, need, 0);
             self.checked_growth = block.max_growth;
+            self.checked_mem_bytes = 0;
             const body = try self.new_label();
             self.bind(body);
             try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
@@ -581,6 +586,7 @@ pub const Codegen = struct {
             if (continues) try vs.flush();
             try self.block_checks(block, block.min_stack, block.max_growth);
             self.checked_growth = block.max_growth;
+            if (!continues) self.checked_mem_bytes = 0;
             return vs.begin(block.min_stack);
         }
         const length: i64 = @intCast(vs.len());
