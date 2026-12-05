@@ -124,17 +124,22 @@ pub const JumpTable = struct {
 /// Invariant: `min_stack + max_growth <= 1024`, so `entry_span = 1024 - max_growth - min_stack`.
 pub const BlockMeta = extern struct {
     gas: u32,
-    min_stack: u16,
-    entry_span: u16,
+    min_bytes: u16,
+    span_bytes: u16,
 
-    pub const empty: BlockMeta = .{ .gas = 0, .min_stack = 0, .entry_span = stack_limit };
+    pub const empty: BlockMeta = .{
+        .gas = 0,
+        .min_bytes = 0,
+        .span_bytes = stack_limit * @sizeOf(u256),
+    };
 
     pub inline fn from_bounds(gas_cost: u32, min_stack: u16, max_growth: u16) BlockMeta {
         assert(@as(u32, min_stack) + @as(u32, max_growth) <= stack_limit);
+        const span_slots: u32 = stack_limit - @as(u32, max_growth) - @as(u32, min_stack);
         return .{
             .gas = gas_cost,
-            .min_stack = min_stack,
-            .entry_span = @intCast(stack_limit - max_growth - min_stack),
+            .min_bytes = @intCast(@as(u32, min_stack) * @sizeOf(u256)),
+            .span_bytes = @intCast(span_slots * @sizeOf(u256)),
         };
     }
 };
@@ -223,6 +228,11 @@ pub const StackView = struct {
     pub inline fn size(s: StackView, base: [*]u256) u32 {
         assert(@intFromPtr(base) >= @intFromPtr(s.sp));
         return @intCast((@intFromPtr(base) - @intFromPtr(s.sp)) >> 5);
+    }
+
+    pub inline fn byte_depth(s: StackView, base: [*]u256) u32 {
+        assert(@intFromPtr(base) >= @intFromPtr(s.sp));
+        return @intCast(@intFromPtr(base) - @intFromPtr(s.sp));
     }
 
     pub inline fn push(s: *StackView, value: u256) void {
@@ -362,7 +372,7 @@ pub fn fail_block_stack(
     const s = StackView.init(sp, t0, t1, t2, t3);
     const meta = cursor[1].block;
     s.flush(ctx.frame, gas);
-    return if (s.size(ctx.stack_base) < meta.min_stack) .stack_underflow else .stack_overflow;
+    return if (s.byte_depth(ctx.stack_base) < meta.min_bytes) .stack_underflow else .stack_overflow;
 }
 
 test "tco_abi: block meta and stack view invariants" {
@@ -381,5 +391,6 @@ test "tco_abi: block meta and stack view invariants" {
     try std.testing.expectEqual(@as(u256, 11), s.pop());
     try std.testing.expectEqual(@as(u32, 0), s.size(base));
     const meta = BlockMeta.from_bounds(25, 2, 3);
-    try std.testing.expectEqual(@as(u16, 1019), meta.entry_span);
+    try std.testing.expectEqual(@as(u16, 1019 * 32), meta.span_bytes);
+    try std.testing.expectEqual(@as(u16, 2 * 32), meta.min_bytes);
 }

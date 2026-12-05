@@ -357,38 +357,153 @@ const Builder = struct {
         return m.next_pc;
     }
 
-    /// Try to emit a PUSH-led fusion (static jump, PUSH+op, AND_MASK160, PUSH1+PUSH1).
+    /// Try to emit a PUSH-led fusion (static jump, const-fold, PUSH+op, PUSH+PUSH).
     fn try_fuse_push(b: *Builder, pc: usize) ?usize {
-        const code = b.code;
-        const b0 = code[pc];
-        const is_push0 = b0 == op.PUSH0 and b.ft.defined[op.PUSH0];
-        const is_pushn = b0 >= op.PUSH1 and b0 <= op.PUSH32;
-        if (!is_push0 and !is_pushn) return null;
-        const imm_len: u8 = if (is_push0) 0 else b0 - op.PUSH1 + 1;
-        const next_idx = pc + 1 + imm_len;
-        if (next_idx >= code.len) return null;
-        const b1 = code[next_idx];
+        const p0 = match_push(b.code, &b.ft.defined, pc) orelse return null;
+        if (p0.next_pc >= b.code.len) return null;
+        const b1 = b.code[p0.next_pc];
         if (b1 == op.JUMP or b1 == op.JUMPI) {
-            return b.emit_push_jump(pc, b0, b1, imm_len, next_idx);
+            return b.emit_push_jump(pc, p0.push_op, b1, p0.imm_len, p0.next_pc);
         }
-        if (b0 == op.PUSH1 + 19 and b1 == op.AND and next_idx <= code.len) {
-            if (read_push_imm(code, pc + 1, 20) == (@as(u256, 1) << 160) - 1) {
-                return b.emit_pair(b0, op.AND, b.ft.handlers.and_mask160, next_idx + 1);
+        if (b.try_fold_const_shift(p0)) |end_pc| return end_pc;
+        if (p0.push_op == op.PUSH1 + 19 and b1 == op.AND) {
+            if (p0.val == (@as(u256, 1) << 160) - 1) {
+                return b.emit_pair(p0.push_op, op.AND, b.ft.handlers.and_mask160, p0.next_pc + 1);
             }
         }
-        if (b0 == op.PUSH1 and b1 == op.PUSH1 and next_idx + 1 < code.len) {
-            const ops_seq = [_]u8{ op.PUSH1, op.PUSH1 };
-            b.ensure_block(&ops_seq);
-            b.charge_op(op.PUSH1);
-            b.charge_op(op.PUSH1);
-            const v0: u64 = code[pc + 1];
-            const v1: u64 = code[next_idx + 1];
-            b.emit(.{ .handler = b.ft.handlers.push1_push1 });
-            b.emit(.{ .imm = v0 | (v1 << 8) });
-            return next_idx + 2;
+        if (p0.imm_len <= 8) {
+            if (b.try_fuse_push_push(p0)) |end_pc| return end_pc;
+            if (!b.ft.defined[b1]) return null;
+            return b.try_fuse_push_imm64(pc, p0.push_op, b1, p0.imm_len, p0.next_pc);
         }
-        if (imm_len > 8 or !b.ft.defined[b1]) return null;
-        return b.try_fuse_push_imm64(pc, b0, b1, imm_len, next_idx);
+        return null;
+    }
+
+    fn emit_const_push(b: *Builder, val: u256) void {
+        if (val == 0 and b.ft.defined[op.PUSH0]) {
+            b.emit(.{ .handler = b.ft.handlers.ops[op.PUSH0] });
+            return;
+        }
+        const limbs = abi.to_limbs(val);
+        const count: u8 = if (limbs[3] != 0)
+            4
+        else if (limbs[2] != 0)
+            3
+        else if (limbs[1] != 0)
+            2
+        else
+            1;
+        const push_op: u8 = op.PUSH1 + (count - 1) * 8;
+        b.emit(.{ .handler = b.ft.handlers.ops[push_op] });
+        for (0..count) |k| b.emit(.{ .imm = limbs[k] });
+    }
+
+    fn emit_const_and(b: *Builder, val: u256) void {
+        if (val == (@as(u256, 1) << 160) - 1) {
+            b.emit(.{ .handler = b.ft.handlers.and_mask160 });
+            return;
+        }
+        if (val <= std.math.maxInt(u64)) {
+            b.emit(.{ .handler = b.ft.handlers.push_and_1 });
+            b.emit(.{ .imm = @intCast(val) });
+            return;
+        }
+        const limbs = abi.to_limbs(val);
+        b.emit(.{ .handler = b.ft.handlers.push_and_4 });
+        for (limbs) |limb| b.emit(.{ .imm = limb });
+    }
+
+    /// Fold compile-time shift/mask idioms:
+    /// - `PUSH a; PUSH b; PUSH c; SHL; SUB [; NOT] [; AND]`
+    /// - `PUSH a; PUSH b; SHL|SHR [; AND]`
+    fn try_fold_const_shift(b: *Builder, p0: PushMatch) ?usize {
+        const code = b.code;
+        const p1 = match_push(code, &b.ft.defined, p0.next_pc) orelse return null;
+        if (p1.next_pc >= code.len) return null;
+        if (match_push(code, &b.ft.defined, p1.next_pc)) |p2| {
+            if (p2.next_pc + 1 < code.len and
+                code[p2.next_pc] == op.SHL and code[p2.next_pc + 1] == op.SUB and
+                b.ft.defined[op.SHL])
+            {
+                const shifted: u256 = if (p2.val >= 256) 0 else p1.val << @intCast(p2.val);
+                var val: u256 = shifted -% p0.val;
+                var ops_buf: [7]u8 = .{ p0.push_op, p1.push_op, p2.push_op, op.SHL, op.SUB, 0, 0 };
+                var ops_len: usize = 5;
+                var end_pc = p2.next_pc + 2;
+                if (end_pc < code.len and code[end_pc] == op.NOT) {
+                    val = ~val;
+                    ops_buf[ops_len] = op.NOT;
+                    ops_len += 1;
+                    end_pc += 1;
+                }
+                const fold_and = end_pc < code.len and code[end_pc] == op.AND;
+                if (fold_and) {
+                    ops_buf[ops_len] = op.AND;
+                    ops_len += 1;
+                    end_pc += 1;
+                }
+                b.ensure_block(ops_buf[0..ops_len]);
+                for (ops_buf[0..ops_len]) |x| b.charge_op(x);
+                if (fold_and) b.emit_const_and(val) else b.emit_const_push(val);
+                return end_pc;
+            }
+        }
+        const sh_op = code[p1.next_pc];
+        if ((sh_op != op.SHL and sh_op != op.SHR) or !b.ft.defined[sh_op]) return null;
+        const val: u256 = if (p1.val >= 256)
+            0
+        else if (sh_op == op.SHL)
+            p0.val << @intCast(p1.val)
+        else
+            p0.val >> @intCast(p1.val);
+        var ops_buf: [4]u8 = .{ p0.push_op, p1.push_op, sh_op, 0 };
+        var ops_len: usize = 3;
+        var end_pc = p1.next_pc + 1;
+        const fold_and = end_pc < code.len and code[end_pc] == op.AND;
+        if (fold_and) {
+            ops_buf[ops_len] = op.AND;
+            ops_len += 1;
+            end_pc += 1;
+        }
+        b.ensure_block(ops_buf[0..ops_len]);
+        for (ops_buf[0..ops_len]) |x| b.charge_op(x);
+        if (fold_and) b.emit_const_and(val) else b.emit_const_push(val);
+        return end_pc;
+    }
+
+    fn try_fuse_push_push(b: *Builder, p0: PushMatch) ?usize {
+        const code = b.code;
+        const p1 = match_push(code, &b.ft.defined, p0.next_pc) orelse return null;
+        // Pattern: `PUSH0..8(ret); PUSH1..32(dest); JUMP` -> fused internal call.
+        if (p1.next_pc < code.len and code[p1.next_pc] == op.JUMP) {
+            const ops_seq = [_]u8{ p0.push_op, p1.push_op, op.JUMP };
+            b.ensure_block(&ops_seq);
+            for (ops_seq) |x| b.charge_op(x);
+            const site = b.len;
+            b.emit(.{ .handler = b.ft.handlers.push_jump_static });
+            b.emit(.{ .target = b.items.ptr });
+            b.emit(.{ .block = BlockMeta.empty });
+            b.emit(.{ .imm = @intCast(p0.val) });
+            b.record_jump(site, p1.val);
+            b.acc.finalize(b.items);
+            return p1.next_pc + 1;
+        }
+        // Never steal `p1` if `p1` leads a static JUMPI, PUSH-op, or stronger fusion.
+        if (p1.imm_len > 8) return null;
+        if (p1_has_better_fusion(code, &b.ft.defined, p1)) return null;
+        const ops_seq = [_]u8{ p0.push_op, p1.push_op };
+        b.ensure_block(&ops_seq);
+        b.charge_op(p0.push_op);
+        b.charge_op(p1.push_op);
+        if (p0.push_op == op.PUSH1 and p1.push_op == op.PUSH1) {
+            b.emit(.{ .handler = b.ft.handlers.push1_push1 });
+            b.emit(.{ .imm = @as(u64, @intCast(p0.val)) | (@as(u64, @intCast(p1.val)) << 8) });
+        } else {
+            b.emit(.{ .handler = b.ft.handlers.push_push_1 });
+            b.emit(.{ .imm = @intCast(p0.val) });
+            b.emit(.{ .imm = @intCast(p1.val) });
+        }
+        return p1.next_pc;
     }
 
     fn emit_push_jump(b: *Builder, pc: usize, b0: u8, b1: u8, imm_len: u8, next_idx: usize) usize {
@@ -430,6 +545,18 @@ const Builder = struct {
         next_idx: usize,
     ) ?usize {
         const imm64: u64 = if (imm_len == 0) 0 else read_push_u64(b.code, pc + 1, imm_len);
+        if (b.try_fuse_push_cmp_jumpi(b0, b1, imm64, next_idx)) |end_pc| return end_pc;
+        // Pattern: `PUSH0..8 + DUP3 + ADD + MSTORE`.
+        if (b1 == op.DUP1 + 2 and next_idx + 2 < b.code.len and
+            b.code[next_idx + 1] == op.ADD and b.code[next_idx + 2] == op.MSTORE)
+        {
+            const ops_seq = [_]u8{ b0, op.DUP1 + 2, op.ADD, op.MSTORE };
+            b.ensure_block(&ops_seq);
+            for (ops_seq) |x| b.charge_op(x);
+            b.emit(.{ .handler = b.ft.handlers.push_dup3_add_mstore });
+            b.emit(.{ .imm = imm64 });
+            return next_idx + 3;
+        }
         if (b1 == op.ADD and next_idx + 1 < b.code.len and b.code[next_idx + 1] == op.DUP1) {
             const ops_seq = [_]u8{ b0, op.ADD, op.DUP1 };
             b.ensure_block(&ops_seq);
@@ -469,12 +596,74 @@ const Builder = struct {
         return next_idx + 1;
     }
 
+    fn try_fuse_push_cmp_jumpi(
+        b: *Builder,
+        b0: u8,
+        b1: u8,
+        imm64: u64,
+        next_idx: usize,
+    ) ?usize {
+        const cmp_j: abi.HandlerFn = switch (b1) {
+            op.EQ => b.ft.handlers.push_eq_jumpi_static,
+            op.LT => b.ft.handlers.push_lt_jumpi_static,
+            op.GT => b.ft.handlers.push_gt_jumpi_static,
+            else => return null,
+        };
+        const m = match_push_jumpi(b.code, next_idx + 1) orelse return null;
+        const ops_seq = [_]u8{ b0, b1, m.push_op, op.JUMPI };
+        b.ensure_block(&ops_seq);
+        for (ops_seq) |x| b.charge_op(x);
+        const site = b.len;
+        b.emit(.{ .handler = cmp_j });
+        b.emit(.{ .target = b.items.ptr });
+        b.emit(.{ .block = BlockMeta.empty });
+        const fall_meta_idx = b.len;
+        b.emit(.{ .block = BlockMeta.empty });
+        b.emit(.{ .imm = imm64 });
+        b.record_jump(site, m.dest);
+        b.acc.finalize(b.items);
+        b.open_fallthrough_after_static_jumpi(m.next_pc, fall_meta_idx);
+        return m.next_pc;
+    }
+
     fn try_fuse_misc(b: *Builder, pc: usize) ?usize {
         const code = b.code;
         if (pc + 1 >= code.len) return null;
         const b0 = code[pc];
         const b1 = code[pc + 1];
-        if (b0 == op.SWAP1 and b1 == op.JUMP) {
+        if (b0 == op.SWAP1) {
+            if (b.try_fuse_swap1(pc, b1)) |end_pc| return end_pc;
+        }
+        if (b0 == op.DUP1 + 1 and b1 == op.MSTORE) {
+            if (match_push(code, &b.ft.defined, pc + 2)) |pm| {
+                if (pm.imm_len <= 8 and pm.next_pc < code.len and code[pm.next_pc] == op.ADD) {
+                    const ops_seq = [_]u8{ op.DUP1 + 1, op.MSTORE, pm.push_op, op.ADD };
+                    b.ensure_block(&ops_seq);
+                    for (ops_seq) |x| b.charge_op(x);
+                    b.emit(.{ .handler = b.ft.handlers.dup2_mstore_push_add });
+                    b.emit(.{ .imm = @intCast(pm.val) });
+                    return pm.next_pc + 1;
+                }
+            }
+        }
+        if (b0 == op.POP and b1 == op.POP and pc + 2 < code.len and code[pc + 2] == op.POP) {
+            var count: usize = 3;
+            while (count < 16 and pc + count < code.len and code[pc + count] == op.POP) {
+                count += 1;
+            }
+            var ops_buf: [16]u8 = @splat(op.POP);
+            b.ensure_block(ops_buf[0..count]);
+            for (0..count) |_| b.charge_op(op.POP);
+            b.emit(.{ .handler = b.ft.handlers.pop_n });
+            b.emit(.{ .imm = count });
+            return pc + count;
+        }
+        const pair_handler = match_pair_handler(&b.ft.handlers, b0, b1) orelse return null;
+        return b.emit_pair(b0, b1, pair_handler, pc + 2);
+    }
+
+    fn try_fuse_swap1(b: *Builder, pc: usize, b1: u8) ?usize {
+        if (b1 == op.JUMP) {
             const ops_seq = [_]u8{ op.SWAP1, op.JUMP };
             b.ensure_block(&ops_seq);
             b.charge_op(op.SWAP1);
@@ -483,27 +672,18 @@ const Builder = struct {
             b.acc.finalize(b.items);
             return pc + 2;
         }
-        const pair_handler: ?abi.HandlerFn = if (b0 == op.SWAP1 and b1 == op.POP)
-            b.ft.handlers.swap1_pop
-        else if (b0 == op.SWAP1 + 1 and b1 == op.SWAP1)
-            b.ft.handlers.swap2_swap1
-        else if (b0 == op.POP and b1 == op.POP)
-            b.ft.handlers.pop_pop
-        else if (b0 == op.DUP1 and b1 == op.ISZERO)
-            b.ft.handlers.dup1_iszero
-        else if (b0 == op.DUP1 + 1 and b1 == op.MSTORE)
-            b.ft.handlers.dup2_mstore
-        else
-            null;
-        if (pair_handler) |h| {
-            const ops_seq = [_]u8{ b0, b1 };
-            b.ensure_block(&ops_seq);
-            b.charge_op(b0);
-            b.charge_op(b1);
-            b.emit(.{ .handler = h });
-            return pc + 2;
-        }
-        return null;
+        const pm = match_push(b.code, &b.ft.defined, pc + 1) orelse return null;
+        if (pm.next_pc >= b.code.len or b.code[pm.next_pc] != op.JUMP) return null;
+        const ops_seq = [_]u8{ op.SWAP1, pm.push_op, op.JUMP };
+        b.ensure_block(&ops_seq);
+        for (ops_seq) |x| b.charge_op(x);
+        const site = b.len;
+        b.emit(.{ .handler = b.ft.handlers.swap1_jump_static });
+        b.emit(.{ .target = b.items.ptr });
+        b.emit(.{ .block = BlockMeta.empty });
+        b.record_jump(site, pm.val);
+        b.acc.finalize(b.items);
+        return pm.next_pc + 1;
     }
 
     fn emit_single(b: *Builder, pc: usize) usize {
@@ -565,6 +745,77 @@ const Builder = struct {
     }
 };
 
+const PushMatch = struct { push_op: u8, imm_len: u8, val: u256, next_pc: usize };
+
+fn match_push(code: []const u8, defined: *const [256]bool, pc: usize) ?PushMatch {
+    if (pc >= code.len) return null;
+    const b0 = code[pc];
+    if (b0 == op.PUSH0 and defined[op.PUSH0]) {
+        return .{ .push_op = op.PUSH0, .imm_len = 0, .val = 0, .next_pc = pc + 1 };
+    }
+    if (b0 >= op.PUSH1 and b0 <= op.PUSH32) {
+        const imm_len: u8 = b0 - op.PUSH1 + 1;
+        const next_pc = @min(code.len, pc + 1 + imm_len);
+        return .{
+            .push_op = b0,
+            .imm_len = imm_len,
+            .val = read_push_imm(code, pc + 1, imm_len),
+            .next_pc = next_pc,
+        };
+    }
+    return null;
+}
+
+fn match_pair_handler(h: *const handlers.HandlerTable, b0: u8, b1: u8) ?abi.HandlerFn {
+    if (b0 == op.SWAP1 and b1 == op.POP) return h.swap1_pop;
+    if (b0 == op.SWAP1 + 1 and b1 == op.SWAP1) return h.swap2_swap1;
+    if (b0 == op.POP and b1 == op.POP) return h.pop_pop;
+    if (b0 == op.DUP1 and b1 == op.ISZERO) return h.dup1_iszero;
+    if (b0 == op.DUP1 + 1 and b1 == op.MSTORE) return h.dup2_mstore;
+    if (b0 == op.ADD and b1 == op.MSTORE) return h.add_mstore;
+    if (b0 == op.ADD and b1 == op.MLOAD) return h.add_mload;
+    if (b0 == op.DUP1 and b1 == op.ADD) return h.dup_add_1;
+    if (b0 == op.DUP1 + 1 and b1 == op.ADD) return h.dup_add_2;
+    if (b0 == op.DUP1 + 2 and b1 == op.ADD) return h.dup_add_3;
+    if (b0 == op.DUP1 + 3 and b1 == op.ADD) return h.dup_add_4;
+    return null;
+}
+
+fn p1_has_better_fusion(code: []const u8, defined: *const [256]bool, p1: PushMatch) bool {
+    if (p1.next_pc >= code.len) return false;
+    const nxt = code[p1.next_pc];
+    switch (nxt) {
+        op.JUMP,
+        op.JUMPI,
+        op.ADD,
+        op.SUB,
+        op.MUL,
+        op.DIV,
+        op.AND,
+        op.OR,
+        op.XOR,
+        op.SHL,
+        op.SHR,
+        op.EQ,
+        op.LT,
+        op.GT,
+        op.MLOAD,
+        op.MSTORE,
+        op.SWAP1,
+        => return true,
+        op.DUP1 + 2 => return p1.next_pc + 2 < code.len and
+            code[p1.next_pc + 1] == op.ADD and code[p1.next_pc + 2] == op.MSTORE,
+        else => {},
+    }
+    const p2 = match_push(code, defined, p1.next_pc) orelse return false;
+    if (p2.next_pc >= code.len) return false;
+    const after_p2 = code[p2.next_pc];
+    if (after_p2 == op.JUMP or after_p2 == op.SHL or after_p2 == op.SHR) return true;
+    const p3 = match_push(code, defined, p2.next_pc) orelse return false;
+    return p3.next_pc + 1 < code.len and code[p3.next_pc] == op.SHL and
+        code[p3.next_pc + 1] == op.SUB;
+}
+
 const PushJumpMatch = struct { push_op: u8, dest: u256, next_pc: usize };
 
 fn match_push_jumpi(code: []const u8, pc: usize) ?PushJumpMatch {
@@ -610,8 +861,10 @@ pub fn compile(
         const byte = code[pc];
         const fused: ?usize = switch (byte) {
             op.PUSH0, op.PUSH1...op.PUSH32 => b.try_fuse_push(pc),
-            op.DUP1, op.DUP1 + 1 => b.try_fuse_cond_jump(pc) orelse b.try_fuse_misc(pc),
-            op.DUP1 + 2, op.ISZERO, op.EQ, op.LT, op.GT, op.SLT, op.SGT => b.try_fuse_cond_jump(pc),
+            op.DUP1, op.DUP1 + 1, op.DUP1 + 2 => b.try_fuse_cond_jump(pc) orelse
+                b.try_fuse_misc(pc),
+            op.DUP1 + 3, op.ADD => b.try_fuse_misc(pc),
+            op.ISZERO, op.EQ, op.LT, op.GT, op.SLT, op.SGT => b.try_fuse_cond_jump(pc),
             op.SWAP1, op.SWAP1 + 1, op.POP => b.try_fuse_misc(pc),
             else => null,
         };
