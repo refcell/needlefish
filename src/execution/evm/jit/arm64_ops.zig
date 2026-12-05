@@ -52,18 +52,35 @@ pub fn power_of_two(value: u256) ?u8 {
 
 pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
-    const a = try cg.pop_val();
-    const b = try cg.pop_val();
+    const a_entry = try cg.pop_entry();
+    const b_entry = try cg.pop_entry();
+    const a = a_entry.val;
+    const b = b_entry.val;
     if (a == .const_u256 and b == .const_u256) {
         const folded = lower.fold(instr.op_byte, a.const_u256, b.const_u256) orelse
             return error.UnsupportedOpcode;
-        return vs.push_const(folded);
+        try vs.push_const(folded);
+        if (instr.kind == .mul) {
+            cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
+        }
+        return;
     }
     if (a == .const_u256 or b == .const_u256) {
-        if (try try_emit_binary_const(cg, instr, a, b)) return;
+        if (try try_emit_binary_const(cg, instr, a, b)) {
+            if (instr.kind == .mul) {
+                cg.last_mul = .{
+                    .prod_id = vs.top_id(),
+                    .lhs_id = a_entry.id,
+                    .rhs_id = b_entry.id,
+                };
+            }
+            return;
+        }
     }
     if (instr.kind == .mul and !a.is_narrow() and !b.is_narrow()) {
-        return fast.mul_wide(cg, a, b);
+        try fast.mul_wide(cg, a, b);
+        cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
+        return;
     }
     const la = try vs.to_regs(a);
     const lb = try vs.to_regs(b);
@@ -76,6 +93,9 @@ pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
     vs.release(la);
     vs.release(lb);
     try vs.push_limbs(out);
+    if (instr.kind == .mul) {
+        cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
+    }
 }
 
 fn try_emit_binary_const(cg: *Codegen, instr: Instr, a: VVal, b: VVal) Error!bool {

@@ -85,6 +85,7 @@ pub const VVal = union(enum) {
 pub const Entry = struct {
     val: VVal,
     synced: bool,
+    id: u32 = 0,
 };
 
 pub const VStack = struct {
@@ -96,6 +97,14 @@ pub const VStack = struct {
     free: u32 = alloc_mask,
     next: u8 = 0,
     first_reg: usize = 0,
+    next_id: u32 = 1,
+
+    fn fresh_id(self: *VStack) u32 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        return id;
+    }
 
     pub fn init(allocator: std.mem.Allocator, e: *Emitter) VStack {
         return .{ .e = e, .allocator = allocator };
@@ -126,6 +135,7 @@ pub const VStack = struct {
             self.items.items[min_stack - 1 - position] = .{
                 .val = .{ .reg256 = limbs },
                 .synced = false,
+                .id = self.fresh_id(),
             };
         }
         self.first_reg = min_stack - carry;
@@ -140,7 +150,11 @@ pub const VStack = struct {
         @memmove(items[extra..], items[0..old]);
         self.depth += @intCast(extra);
         for (items[0..extra], 0..) |*entry, index| {
-            entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true };
+            entry.* = .{
+                .val = .{ .mem_slot = self.home(index) },
+                .synced = true,
+                .id = self.fresh_id(),
+            };
         }
         self.first_reg += extra;
     }
@@ -157,7 +171,11 @@ pub const VStack = struct {
         self.depth = @intCast(self.items.items.len);
         self.first_reg = self.items.items.len;
         for (self.items.items, 0..) |*entry, index| {
-            entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true };
+            entry.* = .{
+                .val = .{ .mem_slot = self.home(index) },
+                .synced = true,
+                .id = self.fresh_id(),
+            };
         }
     }
 
@@ -246,7 +264,7 @@ pub const VStack = struct {
         const entry = &self.items.items[index];
         if (!entry.synced) try self.store(entry.val, self.home(index));
         self.release_val(entry.val);
-        entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true };
+        entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true, .id = entry.id };
     }
 
     pub fn add_offset(self: *VStack, rd: Reg, rn: Reg, delta: i64) Error!void {
@@ -338,7 +356,11 @@ pub const VStack = struct {
             .reg256 => |limbs| VVal.from_limbs(limbs),
             else => val,
         };
-        try self.items.append(self.allocator, .{ .val = normal, .synced = false });
+        try self.items.append(self.allocator, .{
+            .val = normal,
+            .synced = false,
+            .id = self.fresh_id(),
+        });
         self.note_register(self.items.items.len - 1);
     }
 
@@ -361,6 +383,41 @@ pub const VStack = struct {
         return self.items.items[count - 1 - n].val;
     }
 
+    pub fn pop_entry(self: *VStack) ?Entry {
+        return self.items.pop();
+    }
+
+    pub fn top_id(self: *const VStack) u32 {
+        const count = self.items.items.len;
+        return if (count == 0) 0 else self.items.items[count - 1].id;
+    }
+
+    pub fn peek_id(self: *const VStack, n: usize) u32 {
+        const count = self.items.items.len;
+        if (n >= count) return 0;
+        return self.items.items[count - 1 - n].id;
+    }
+
+    pub fn find_and_retain(self: *VStack, id: u32) Error!?VVal {
+        if (id == 0) return null;
+        var idx = self.items.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.items.items[idx].id != id) continue;
+            try self.materialize(idx);
+            const val = self.items.items[idx].val;
+            switch (val) {
+                .reg64 => |reg| _ = self.retain(reg),
+                .reg256 => |limbs| for (limbs) |reg| {
+                    _ = self.retain(reg);
+                },
+                .const_u256, .mem_slot => {},
+            }
+            return val;
+        }
+        return null;
+    }
+
     fn materialize(self: *VStack, index: usize) Error!void {
         const offset = switch (self.items.items[index].val) {
             .mem_slot => |o| o,
@@ -369,7 +426,8 @@ pub const VStack = struct {
         const limbs = try self.alloc4();
         errdefer self.release(limbs);
         try self.load_into(limbs, offset);
-        self.items.items[index] = .{ .val = .{ .reg256 = limbs }, .synced = true };
+        const id = self.items.items[index].id;
+        self.items.items[index] = .{ .val = .{ .reg256 = limbs }, .synced = true, .id = id };
         self.note_register(index);
     }
 
@@ -378,7 +436,8 @@ pub const VStack = struct {
         if (n == 0 or n > count) return false;
         const index = count - n;
         try self.materialize(index);
-        const val = self.items.items[index].val;
+        const entry = self.items.items[index];
+        const val = entry.val;
         switch (val) {
             .reg64 => |reg| _ = self.retain(reg),
             .reg256 => |limbs| for (limbs) |reg| {
@@ -387,7 +446,7 @@ pub const VStack = struct {
             .const_u256, .mem_slot => {},
         }
         errdefer self.release_val(val);
-        try self.items.append(self.allocator, .{ .val = val, .synced = false });
+        try self.items.append(self.allocator, .{ .val = val, .synced = false, .id = entry.id });
         self.note_register(count);
         return true;
     }
@@ -404,9 +463,9 @@ pub const VStack = struct {
             try self.materialize(other);
         }
         const items = self.items.items;
-        const moved = items[top].val;
-        items[top] = .{ .val = items[other].val, .synced = false };
-        items[other] = .{ .val = moved, .synced = false };
+        const moved = items[top];
+        items[top] = .{ .val = items[other].val, .synced = false, .id = items[other].id };
+        items[other] = .{ .val = moved.val, .synced = false, .id = moved.id };
         self.note_register(other);
         return true;
     }

@@ -71,6 +71,25 @@ fn div_rem_with(comptime hardware: bool, comptime T: type, a: T, b: u256) DivRem
 
 pub inline fn div(a: u256, b: u256) u256 {
     if (b == 0) return 0;
+    if (a < b) return 0;
+    const al = to_limbs(u256, a);
+    const bl = to_limbs(u256, b);
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        if ((al[2] | al[3]) == 0) {
+            const q = div_u128_by_u64(al[1], al[0], bl[0]);
+            return @bitCast([4]u64{ q.q0, q.q1, 0, 0 });
+        }
+        return @bitCast(div_u256_by_u64_quotient(al, bl[0]));
+    }
+    if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
+        if (al[2] == 0) return div_u128_by_u128(al[0], al[1], bl[0], bl[1]);
+        const q = div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
+        return @bitCast([4]u64{ q.q0, q.q1, 0, 0 });
+    }
+    return @call(.never_inline, div_wide_knuth, .{ a, b });
+}
+
+noinline fn div_wide_knuth(a: u256, b: u256) u256 {
     return div_rem(u256, a, b).quotient;
 }
 
@@ -241,6 +260,212 @@ pub inline fn div_rem_u256_by_u64(limbs: [4]u64, d: u64) DivRem256 {
     const s1 = div_2by1(s2.remainder, n1, dn, v);
     const s0 = div_2by1(s1.remainder, n0, dn, v);
     return .{ .q = .{ s0.quotient, s1.quotient, s2.quotient, q3 }, .r = s0.remainder >> shift };
+}
+
+pub const Div128 = struct { q1: u64, q0: u64 };
+
+inline fn mul_u64_u128_gt(q: u64, b0: u64, b1: u64, a0: u64, a1: u64) bool {
+    const p0: u128 = @as(u128, q) * b0;
+    const p1: u128 = @as(u128, q) * b1 + (p0 >> 64);
+    if ((p1 >> 64) != 0) return true;
+    const hi: u64 = @truncate(p1);
+    return hi > a1 or (hi == a1 and @as(u64, @truncate(p0)) > a0);
+}
+
+inline fn mul_u64_u128_gt_u192(q: u64, b0: u64, b1: u64, a0: u64, a1: u64, a2: u64) bool {
+    const p0: u128 = @as(u128, q) * b0;
+    const p1: u128 = @as(u128, q) * b1 + (p0 >> 64);
+    const p2: u64 = @truncate(p1 >> 64);
+    if (p2 != a2) return p2 > a2;
+    const p1_lo: u64 = @truncate(p1);
+    if (p1_lo != a1) return p1_lo > a1;
+    return @as(u64, @truncate(p0)) > a0;
+}
+
+/// Quotient of `(hi:lo) / d` when `0 < hi < d` and `d > maxInt(u32)`.
+/// Uses a single hardware `udiv` when `q < 2^32`, else Möller-Granlund 2-by-1.
+inline fn div_u128_lt_by_u64_wide(hi: u64, lo: u64, d: u64) u64 {
+    assert(hi != 0 and hi < d);
+    assert(d > std.math.maxInt(u32));
+    const sa: u6 = @intCast(@clz(hi));
+    const ka: u7 = 64 - @as(u7, sa);
+    if (ka <= 31) {
+        const k: u6 = @intCast(ka);
+        const b_hi = d >> k;
+        if (b_hi >= (@as(u64, 1) << 32)) {
+            const a_hi = (hi << sa) | (lo >> k);
+            const q_hat = a_hi / b_hi;
+            const prod: u128 = @as(u128, q_hat) * d;
+            const full: u128 = (@as(u128, hi) << 64) | lo;
+            return if (prod > full) q_hat - 1 else q_hat;
+        }
+    }
+    const shift: u6 = @intCast(@clz(d));
+    const dn = d << shift;
+    const v = reciprocal_inline(dn);
+    const nh = if (shift == 0)
+        hi
+    else
+        (hi << shift) | (lo >> @intCast(@as(u7, 64) - shift));
+    return div_2by1(nh, lo << shift, dn, v).quotient;
+}
+
+noinline fn div_u128_ge_by_u64_wide(hi: u64, lo: u64, d: u64) Div128 {
+    assert(hi >= d);
+    assert(d > std.math.maxInt(u32));
+    const q1 = hi / d;
+    const rem_hi = hi - q1 * d;
+    if (rem_hi == 0) return .{ .q1 = q1, .q0 = lo / d };
+    return .{ .q1 = q1, .q0 = div_u128_lt_by_u64_wide(rem_hi, lo, d) };
+}
+
+/// Quotient-only `u128 / u64` division: strips trailing zeros of `d`, uses 1-UDIV when
+/// `q < 2^32`, and isolates `hi >= d` out-of-line so LLVM never speculates `udiv`.
+pub inline fn div_u128_by_u64(hi: u64, lo: u64, d: u64) Div128 {
+    assert(d != 0);
+    if (hi == 0) return .{ .q1 = 0, .q0 = lo / d };
+    var a_hi = hi;
+    var a_lo = lo;
+    var d_cur = d;
+    if ((d_cur & 1) == 0) {
+        const tz: u6 = @intCast(@ctz(d_cur));
+        d_cur >>= tz;
+        const rs: u6 = @intCast(@as(u7, 64) - tz);
+        a_lo = (a_hi << rs) | (a_lo >> tz);
+        a_hi >>= tz;
+        if (d_cur == 1) return .{ .q1 = a_hi, .q0 = a_lo };
+        if (a_hi == 0) return .{ .q1 = 0, .q0 = a_lo / d_cur };
+    }
+    if (d_cur <= std.math.maxInt(u32)) {
+        var q1: u64 = 0;
+        var r_hi = a_hi;
+        if (r_hi >= d_cur) {
+            @branchHint(.unlikely);
+            q1 = r_hi / d_cur;
+            r_hi -= q1 * d_cur;
+        }
+        const t1 = (r_hi << 32) | (a_lo >> 32);
+        const q_hi = t1 / d_cur;
+        const r1 = t1 - q_hi * d_cur;
+        const t0 = (r1 << 32) | (a_lo & 0xFFFF_FFFF);
+        return .{ .q1 = q1, .q0 = (q_hi << 32) | (t0 / d_cur) };
+    }
+    if (a_hi < d_cur) return .{ .q1 = 0, .q0 = div_u128_lt_by_u64_wide(a_hi, a_lo, d_cur) };
+    return @call(.never_inline, div_u128_ge_by_u64_wide, .{ a_hi, a_lo, d_cur });
+}
+
+/// Quotient-only `u128 / u128` for `b1 != 0`, staying entirely in registers.
+pub fn div_u128_by_u128(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
+    assert(b1 != 0);
+    if (a1 < b1 or (a1 == b1 and a0 < b0)) return 0;
+    assert(a1 >= b1);
+    const sa: u6 = @intCast(@clz(a1));
+    const ra: u6 = if (sa == 0) 0 else @intCast(@as(u7, 64) - sa);
+    const b_hi: u64 = if (sa == 0) b1 else (b1 << sa) | (b0 >> ra);
+    if (b_hi >= (@as(u64, 1) << 32)) {
+        const a_hi: u64 = if (sa == 0) a1 else (a1 << sa) | (a0 >> ra);
+        const q = a_hi / b_hi;
+        return if (mul_u64_u128_gt(q, b0, b1, a0, a1)) q - 1 else q;
+    }
+    const sb: u6 = @intCast(@clz(b1));
+    const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
+    const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
+    const un2: u64 = if (sb == 0) 0 else a1 >> rb;
+    const un1: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
+    var q = div_2by1(un2, un1, vn1, reciprocal_inline(vn1)).quotient;
+    if (mul_u64_u128_gt(q, b0, b1, a0, a1)) {
+        q -= 1;
+        if (mul_u64_u128_gt(q, b0, b1, a0, a1)) q -= 1;
+    }
+    return q;
+}
+
+/// Quotient of `(a2:a1:a0) / (b1:b0)` when `b1 != 0` and `(a2:a1) < (b1:b0)` (`q < 2^64`).
+fn div_u192_lt_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) u64 {
+    assert(b1 != 0);
+    assert(a2 < b1 or (a2 == b1 and a1 < b0));
+    if (a2 == 0) return div_u128_by_u128(a0, a1, b0, b1);
+    const sa: u6 = @intCast(@clz(a2));
+    const ka: u7 = 64 - @as(u7, sa);
+    if (ka <= 31) {
+        const k: u6 = @intCast(ka);
+        const b_hi = b1 >> k;
+        if (b_hi >= (@as(u64, 1) << 32)) {
+            const a_hi = (a2 << sa) | (a1 >> k);
+            const q = a_hi / b_hi;
+            return if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) q - 1 else q;
+        }
+    }
+    const sb: u6 = @intCast(@clz(b1));
+    const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
+    const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
+    const un3: u64 = if (sb == 0) a2 else (a2 << sb) | (a1 >> rb);
+    const un2: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
+    var q: u64 = if (un3 == vn1)
+        std.math.maxInt(u64)
+    else
+        div_2by1(un3, un2, vn1, reciprocal_inline(vn1)).quotient;
+    if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) {
+        q -= 1;
+        if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) q -= 1;
+    }
+    return q;
+}
+
+/// Quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
+pub fn div_u192_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) Div128 {
+    assert(b1 != 0);
+    if (a2 < b1 or (a2 == b1 and a1 < b0)) {
+        return .{ .q1 = 0, .q0 = div_u192_lt_by_u128(a0, a1, a2, b0, b1) };
+    }
+    const q1 = div_u128_by_u128(a1, a2, b0, b1);
+    const hi_a: u128 = (@as(u128, a2) << 64) | a1;
+    const b_128: u128 = (@as(u128, b1) << 64) | b0;
+    const hi_rem = hi_a - @as(u128, q1) * b_128;
+    assert(hi_rem < b_128);
+    const q0 = div_u192_lt_by_u128(a0, @truncate(hi_rem), @truncate(hi_rem >> 64), b0, b1);
+    return .{ .q1 = q1, .q0 = q0 };
+}
+
+/// Quotient-only `u256 / u64`, stripping trailing zeros of `d` and skipping zero top limbs.
+pub fn div_u256_by_u64_quotient(limbs: [4]u64, d: u64) [4]u64 {
+    assert(d != 0);
+    var a = limbs;
+    var d_cur = d;
+    if ((d_cur & 1) == 0) {
+        const tz: u6 = @intCast(@ctz(d_cur));
+        d_cur >>= tz;
+        const rs: u6 = @intCast(@as(u7, 64) - tz);
+        a[0] = (a[1] << rs) | (a[0] >> tz);
+        a[1] = (a[2] << rs) | (a[1] >> tz);
+        a[2] = (a[3] << rs) | (a[2] >> tz);
+        a[3] >>= tz;
+        if (d_cur == 1) return a;
+    }
+    if ((a[2] | a[3]) == 0) {
+        const res = div_u128_by_u64(a[1], a[0], d_cur);
+        return .{ res.q0, res.q1, 0, 0 };
+    }
+    const shift: u6 = @intCast(@clz(d_cur));
+    const dn = d_cur << shift;
+    const v = reciprocal_inline(dn);
+    const rshift: u6 = if (shift == 0) 0 else @intCast(@as(u7, 64) - shift);
+    const n4: u64 = if (shift == 0) 0 else a[3] >> rshift;
+    const n3: u64 = if (shift == 0) a[3] else (a[3] << shift) | (a[2] >> rshift);
+    const n2: u64 = if (shift == 0) a[2] else (a[2] << shift) | (a[1] >> rshift);
+    const n1: u64 = if (shift == 0) a[1] else (a[1] << shift) | (a[0] >> rshift);
+    const n0: u64 = a[0] << shift;
+    var q3: u64 = 0;
+    var carry: u64 = n3;
+    if (a[3] != 0) {
+        const s3 = div_2by1(n4, n3, dn, v);
+        q3 = s3.quotient;
+        carry = s3.remainder;
+    }
+    const s2 = div_2by1(carry, n2, dn, v);
+    const s1 = div_2by1(s2.remainder, n1, dn, v);
+    const s0 = div_2by1(s1.remainder, n0, dn, v);
+    return .{ s0.quotient, s1.quotient, s2.quotient, q3 };
 }
 
 inline fn reciprocal_inline(d: u64) u64 {
@@ -660,5 +885,65 @@ test "div_rem_u256_by_u64 matches div_rem" {
         const want = div_rem(u256, a, d);
         try std.testing.expectEqual(want.quotient, @as(u256, @bitCast(got.q)));
         try std.testing.expectEqual(@as(u64, @intCast(want.remainder)), got.r);
+    }
+}
+
+test "uint: quotient-only fast dividers match div_rem across all shapes" {
+    const edge_u64 = [_]u64{
+        1,
+        2,
+        3,
+        7,
+        10,
+        1_000_000_000,
+        1_000_000_000_000_000_000,
+        (@as(u64, 1) << 32) - 1,
+        @as(u64, 1) << 32,
+        (@as(u64, 1) << 32) + 1,
+        (@as(u64, 1) << 63) - 1,
+        @as(u64, 1) << 63,
+        (@as(u64, 1) << 63) + 1,
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+    };
+    for (edge_u64) |d| {
+        for (edge_u64) |hi| {
+            for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |lo| {
+                const wide: u128 = (@as(u128, hi) << 64) | lo;
+                const got = div_u128_by_u64(hi, lo, d);
+                try testing.expectEqual(wide / d, (@as(u128, got.q1) << 64) | got.q0);
+            }
+        }
+    }
+    var prng = Prng.init(0x0d17_9901);
+    var i: u32 = 0;
+    while (i < 20_000) : (i += 1) {
+        const a128 = shaped(u128, &prng);
+        const b128 = @max(@as(u128, 1) << 64, shaped(u128, &prng));
+        const got128 = div_u128_by_u128(
+            @truncate(a128),
+            @truncate(a128 >> 64),
+            @truncate(b128),
+            @truncate(b128 >> 64),
+        );
+        try testing.expectEqual(@as(u64, @intCast(a128 / b128)), got128);
+
+        const a256 = shaped(u256, &prng) & ((@as(u256, 1) << 192) - 1);
+        const al = to_limbs(u256, a256);
+        const got192 = div_u192_by_u128(
+            al[0],
+            al[1],
+            al[2],
+            @truncate(b128),
+            @truncate(b128 >> 64),
+        );
+        try testing.expectEqual(
+            a256 / @as(u256, b128),
+            @as(u256, @bitCast([4]u64{ got192.q0, got192.q1, 0, 0 })),
+        );
+
+        const full_a = shaped(u256, &prng);
+        const full_b = @max(@as(u256, 1), shaped(u256, &prng));
+        try testing.expectEqual(full_a / full_b, div(full_a, full_b));
     }
 }

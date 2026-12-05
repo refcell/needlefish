@@ -38,6 +38,8 @@ const Fixup = struct { at: u32, label: Label, kind: a64.FixupKind };
 const Edge = struct { entry: Label, target: Label, start: u32, len: u32, depth: i32, carry: u8 };
 const HeaderEntry = struct { index: u32, body: Label };
 const RotatedHeader = struct { header: u32, body: Label };
+pub const LastMul = struct { prod_id: u32 = 0, lhs_id: u32 = 0, rhs_id: u32 = 0 };
+pub const MemConst = struct { valid: bool = false, offset: u64 = 0, value: u256 = 0 };
 
 const max_continued_window = 64;
 pub const max_edge_window = 8;
@@ -75,6 +77,8 @@ pub const Codegen = struct {
     cur_block: usize = 0,
     prev_inverted: bool = false,
     inverted_this_block: bool = false,
+    last_mul: LastMul = .{},
+    known_mem: [2]MemConst = @splat(.{}),
 
     pub const entry_base: Label = 0;
     pub const epilogue: Label = 1;
@@ -281,6 +285,35 @@ pub const Codegen = struct {
         return self.vs.pop() orelse error.UnsupportedOpcode;
     }
 
+    pub fn pop_entry(self: *Codegen) Error!vstack.Entry {
+        return self.vs.pop_entry() orelse error.UnsupportedOpcode;
+    }
+
+    pub fn clear_known_mem(self: *Codegen) void {
+        self.known_mem = @splat(.{});
+    }
+
+    pub fn invalidate_mem_range(self: *Codegen, offset: u64, width: u64) void {
+        const end = offset +| width;
+        for (&self.known_mem) |*slot| {
+            if (!slot.valid) continue;
+            if (slot.offset < end and offset < slot.offset +| 32) slot.valid = false;
+        }
+    }
+
+    pub fn note_mem_const(self: *Codegen, offset: u64, value: u256) void {
+        self.invalidate_mem_range(offset, 32);
+        self.known_mem[1] = self.known_mem[0];
+        self.known_mem[0] = .{ .valid = true, .offset = offset, .value = value };
+    }
+
+    pub fn lookup_mem_const(self: *const Codegen, offset: u64) ?u256 {
+        for (self.known_mem) |slot| {
+            if (slot.valid and slot.offset == offset) return slot.value;
+        }
+        return null;
+    }
+
     pub fn ctx_call(
         self: *Codegen,
         offset: u32,
@@ -291,6 +324,7 @@ pub const Codegen = struct {
         const e = &self.e;
         try self.vs.flush();
         self.checked_growth = 0;
+        self.clear_known_mem();
         try e.str(R.sp, R.ctx, ctx_offset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
         try e.mov(0, R.ctx);
@@ -317,6 +351,7 @@ pub const Codegen = struct {
         try self.vs.flush();
         self.checked_growth = 0;
         self.checked_mem_bytes = 0;
+        self.clear_known_mem();
         try e.str(R.sp, R.ctx, ctx_offset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
         try e.mov(0, R.ctx);
@@ -425,6 +460,7 @@ pub const Codegen = struct {
         try self.vs.begin_carried(block.min_stack, carry);
         self.checked_growth = block.max_growth;
         self.checked_mem_bytes = 0;
+        self.clear_known_mem();
         try self.charge_gas(self.segment_gas(block.start_pc, block.end_pc));
         self.rotate_body_label = body;
         defer self.rotate_body_label = null;
@@ -436,6 +472,7 @@ pub const Codegen = struct {
         try self.vs.begin(0);
         self.checked_growth = 0;
         self.checked_mem_bytes = 0;
+        self.clear_known_mem();
     }
 
     fn leave_to(self: *Codegen, index: usize, adjacent: bool) Error!void {
@@ -451,6 +488,7 @@ pub const Codegen = struct {
         try self.vs.transfer(carry);
         self.checked_growth = 0;
         self.checked_mem_bytes = 0;
+        self.clear_known_mem();
         if (carry > 0) {
             if (!adjacent) {
                 const target = if (skip_ovf)
@@ -497,6 +535,7 @@ pub const Codegen = struct {
         try self.vs.transfer(carry);
         self.checked_growth = 0;
         self.checked_mem_bytes = 0;
+        self.clear_known_mem();
         try self.b(target);
         self.inverted_this_block = true;
     }
@@ -647,6 +686,7 @@ pub const Codegen = struct {
             try self.block_checks(block, need, 0);
             self.checked_growth = block.max_growth;
             self.checked_mem_bytes = 0;
+            self.clear_known_mem();
             const body = try self.new_label();
             self.bind(body);
             try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
@@ -670,7 +710,10 @@ pub const Codegen = struct {
             if (continues) try vs.flush();
             try self.block_checks(block, block.min_stack, block.max_growth);
             self.checked_growth = block.max_growth;
-            if (!continues) self.checked_mem_bytes = 0;
+            if (!continues) {
+                self.checked_mem_bytes = 0;
+                self.clear_known_mem();
+            }
             return vs.begin(block.min_stack);
         }
         const length: i64 = @intCast(vs.len());

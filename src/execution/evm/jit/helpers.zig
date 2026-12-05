@@ -111,11 +111,19 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const bl: [4]u64 = @bitCast(bv);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
         if ((al[2] | al[3]) == 0) {
-            const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+            const res = uint.div_u128_by_u64(al[1], al[0], bl[0]);
             out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
         } else {
-            const res = uint.div_rem_u256_by_u64(al, bl[0]);
-            out.* = @bitCast(res.q);
+            out.* = @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]));
+        }
+        return;
+    }
+    if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
+        if (al[2] == 0) {
+            out.* = uint.div_u128_by_u128(al[0], al[1], bl[0], bl[1]);
+        } else {
+            const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
+            out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
         }
         return;
     }
@@ -137,9 +145,19 @@ fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const bl: [4]u64 = @bitCast(abs_b);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
         const q: u256 = if ((al[2] | al[3]) == 0) blk: {
-            const res = uint.div_rem_u128_by_u64(al[1], al[0], bl[0]);
+            const res = uint.div_u128_by_u64(al[1], al[0], bl[0]);
             break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
-        } else @bitCast(uint.div_rem_u256_by_u64(al, bl[0]).q);
+        } else @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]));
+        out.* = if (neg_a != neg_b) 0 -% q else q;
+        return;
+    }
+    if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
+        const q: u256 = if (al[2] == 0)
+            uint.div_u128_by_u128(al[0], al[1], bl[0], bl[1])
+        else blk: {
+            const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
+            break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+        };
         out.* = if (neg_a != neg_b) 0 -% q else q;
         return;
     }
