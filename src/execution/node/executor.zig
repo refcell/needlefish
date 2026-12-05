@@ -476,6 +476,9 @@ pub const Executor = struct {
         const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         errdefer executor.abort_block();
         executor.set_block_env(block);
+        if (executor.spec.is_dao_fork_block(block.number)) {
+            try l1_rules.apply_dao_fork(executor.state);
+        }
         try executor.pre_block_calls(fork, block);
         try op_rules.apply_transitions(executor.state, executor.spec, block.timestamp);
         return .{

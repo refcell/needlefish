@@ -81,17 +81,51 @@ fn parse_config(value: ?Value) Error!Config {
     };
     var config: Config = .{ .chain_id = (try optional_quantity(u64, object, "chainId")) orelse 0 };
     const keys = .{
-        .{ "london_block", "londonBlock" },   .{ "shanghai_time", "shanghaiTime" },
-        .{ "cancun_time", "cancunTime" },     .{ "prague_time", "pragueTime" },
-        .{ "osaka_time", "osakaTime" },       .{ "bedrock_block", "bedrockBlock" },
-        .{ "regolith_time", "regolithTime" }, .{ "canyon_time", "canyonTime" },
-        .{ "delta_time", "deltaTime" },       .{ "ecotone_time", "ecotoneTime" },
-        .{ "fjord_time", "fjordTime" },       .{ "granite_time", "graniteTime" },
-        .{ "holocene_time", "holoceneTime" }, .{ "isthmus_time", "isthmusTime" },
-        .{ "jovian_time", "jovianTime" },     .{ "block_time", "blockTime" },
+        .{ "homestead_block", "homesteadBlock" },
+        .{ "dao_fork_block", "daoForkBlock" },
+        .{ "eip150_block", "eip150Block" },
+        .{ "eip155_block", "eip155Block" },
+        .{ "eip158_block", "eip158Block" },
+        .{ "byzantium_block", "byzantiumBlock" },
+        .{ "constantinople_block", "constantinopleBlock" },
+        .{ "petersburg_block", "petersburgBlock" },
+        .{ "istanbul_block", "istanbulBlock" },
+        .{ "muir_glacier_block", "muirGlacierBlock" },
+        .{ "berlin_block", "berlinBlock" },
+        .{ "london_block", "londonBlock" },
+        .{ "arrow_glacier_block", "arrowGlacierBlock" },
+        .{ "gray_glacier_block", "grayGlacierBlock" },
+        .{ "merge_netsplit_block", "mergeNetsplitBlock" },
+        .{ "shanghai_time", "shanghaiTime" },
+        .{ "cancun_time", "cancunTime" },
+        .{ "prague_time", "pragueTime" },
+        .{ "osaka_time", "osakaTime" },
+        .{ "bpo1_time", "bpo1Time" },
+        .{ "bpo2_time", "bpo2Time" },
+        .{ "bpo3_time", "bpo3Time" },
+        .{ "bpo4_time", "bpo4Time" },
+        .{ "bpo5_time", "bpo5Time" },
+        .{ "bedrock_block", "bedrockBlock" },
+        .{ "regolith_time", "regolithTime" },
+        .{ "canyon_time", "canyonTime" },
+        .{ "delta_time", "deltaTime" },
+        .{ "ecotone_time", "ecotoneTime" },
+        .{ "fjord_time", "fjordTime" },
+        .{ "granite_time", "graniteTime" },
+        .{ "holocene_time", "holoceneTime" },
+        .{ "isthmus_time", "isthmusTime" },
+        .{ "jovian_time", "jovianTime" },
+        .{ "block_time", "blockTime" },
     };
     inline for (keys) |key| {
         @field(config, key[0]) = try optional_quantity(u64, object, key[1]);
+    }
+    if (object.get("daoForkSupport")) |support| {
+        if (support == .bool) {
+            config.dao_fork_support = support.bool;
+        } else if (support != .null) {
+            return error.InvalidGenesis;
+        }
     }
     if (object.get("optimism")) |optimism| {
         if (optimism != .object) return error.InvalidGenesis;
@@ -103,6 +137,10 @@ fn parse_config(value: ?Value) Error!Config {
     }
     if (object.get("base")) |base| config.base_upgrade_times = try parse_base_upgrades(base);
     config.activation_admin_address = try fixed(Address, object, "activationAdminAddress");
+    config.deposit_contract_address = try fixed(Address, object, "depositContractAddress");
+    if (object.get("blobSchedule")) |schedule| {
+        config.blob_schedule = try parse_blob_schedule(schedule);
+    }
     return config;
 }
 
@@ -127,6 +165,39 @@ fn parse_base_upgrades(value: Value) Error![genesis_module.base_upgrade_count]?u
     assert(matched <= object.count());
     if (matched != object.count()) return error.InvalidGenesis;
     return times;
+}
+
+fn parse_blob_schedule(
+    value: Value,
+) Error![genesis_module.blob_schedule_count]?genesis_module.BlobScheduleEntry {
+    if (value == .null) return @splat(null);
+    if (value != .object) return error.InvalidGenesis;
+    const object = value.object;
+    var schedule: [genesis_module.blob_schedule_count]?genesis_module.BlobScheduleEntry =
+        @splat(null);
+    const forks = comptime std.enums.values(genesis_module.BlobScheduleFork);
+    assert(forks.len == genesis_module.blob_schedule_count);
+    inline for (forks) |fork| {
+        if (object.get(@tagName(fork))) |entry_val| {
+            if (entry_val != .null) {
+                if (entry_val != .object) return error.InvalidGenesis;
+                const entry = entry_val.object;
+                const target = (try optional_quantity(u64, entry, "target")) orelse
+                    return error.InvalidGenesis;
+                const max = (try optional_quantity(u64, entry, "max")) orelse
+                    return error.InvalidGenesis;
+                const fraction = (try optional_quantity(u64, entry, "baseFeeUpdateFraction")) orelse
+                    return error.InvalidGenesis;
+                schedule[@backingInt(fork)] = .{
+                    .target = target,
+                    .max = max,
+                    .base_fee_update_fraction = fraction,
+                };
+            }
+        }
+    }
+    assert(schedule.len == genesis_module.blob_schedule_count);
+    return schedule;
 }
 
 fn parse_storage(allocator: std.mem.Allocator, value: ?Value) Error![]const state.StorageSlot {

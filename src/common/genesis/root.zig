@@ -52,14 +52,55 @@ pub const BaseUpgrade = enum(u8) {
 
 pub const base_upgrade_count = @typeInfo(BaseUpgrade).@"enum".field_names.len;
 
+/// Per-fork EIP-4844+ blob parameters parsed from genesis `config.blobSchedule`.
+pub const BlobScheduleEntry = struct {
+    target: u64,
+    max: u64,
+    base_fee_update_fraction: u64,
+};
+
+/// Forks accepted in genesis `config.blobSchedule`, in activation order.
+pub const BlobScheduleFork = enum(u8) {
+    cancun,
+    prague,
+    osaka,
+    bpo1,
+    bpo2,
+    bpo3,
+    bpo4,
+    bpo5,
+};
+
+pub const blob_schedule_count = @typeInfo(BlobScheduleFork).@"enum".field_names.len;
+
 /// The subset of the genesis `config` object that affects genesis and fork rules.
 pub const Config = struct {
     chain_id: u64 = 0,
+    homestead_block: ?u64 = null,
+    dao_fork_block: ?u64 = null,
+    dao_fork_support: bool = false,
+    eip150_block: ?u64 = null,
+    eip155_block: ?u64 = null,
+    eip158_block: ?u64 = null,
+    byzantium_block: ?u64 = null,
+    constantinople_block: ?u64 = null,
+    petersburg_block: ?u64 = null,
+    istanbul_block: ?u64 = null,
+    muir_glacier_block: ?u64 = null,
+    berlin_block: ?u64 = null,
+    arrow_glacier_block: ?u64 = null,
+    gray_glacier_block: ?u64 = null,
+    merge_netsplit_block: ?u64 = null,
     london_block: ?u64 = null,
     shanghai_time: ?u64 = null,
     cancun_time: ?u64 = null,
     prague_time: ?u64 = null,
     osaka_time: ?u64 = null,
+    bpo1_time: ?u64 = null,
+    bpo2_time: ?u64 = null,
+    bpo3_time: ?u64 = null,
+    bpo4_time: ?u64 = null,
+    bpo5_time: ?u64 = null,
     bedrock_block: ?u64 = null,
     regolith_time: ?u64 = null,
     canyon_time: ?u64 = null,
@@ -78,6 +119,8 @@ pub const Config = struct {
     /// Base upgrades (`config.base`), indexed by `BaseUpgrade`.
     base_upgrade_times: [base_upgrade_count]?u64 = @splat(null),
     activation_admin_address: ?Address = null,
+    deposit_contract_address: ?Address = null,
+    blob_schedule: [blob_schedule_count]?BlobScheduleEntry = @splat(null),
 
     pub fn base_upgrade_time(config: Config, upgrade: BaseUpgrade) ?u64 {
         return config.base_upgrade_times[@backingInt(upgrade)];

@@ -113,5 +113,9 @@ ci: tidy test
 vectors:
     etc/scripts/fetch-vectors.sh
 
+# Run Ethereum Execution Spec Tests (blockchain_tests) against Kingfisher EVM
+blockchaintest *args:
+    zig build blockchaintest -Doptimize=ReleaseSafe -- {{ args }}
+
 clean:
     rm -rf zig-out .zig-cache
