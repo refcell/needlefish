@@ -5,11 +5,11 @@
 //!
 //!     magic "NFRP" | version u32 | body_bytes u64 | keccak256(body) | payload
 //!
-//! Version 2 (written): the payload is the body itself. Version 1 (still read): the payload
-//! is raw deflate (`std.compress.flate`, no container); it saved only ~17% on mainnet
-//! archives and inflating cost a third of `base replay run`'s load time. Either way the body
-//! must have exactly `body_bytes` bytes and match the digest, so a corrupt or truncated file
-//! is rejected before it is parsed.
+//! Version 3 (written): the payload is the raw body, with per-block withdrawals appended after
+//! slots. Version 2 (still read): the payload is the raw body without withdrawals. Version 1
+//! (still read): the payload is raw deflate (`std.compress.flate`, no container) without
+//! withdrawals. Either way the body must have exactly `body_bytes` bytes and match the digest,
+//! so a corrupt or truncated file is rejected before it is parsed.
 //!
 //! Body:
 //!
@@ -18,10 +18,12 @@
 //!     opaque_count u32 | opaque_count x hash [32] | block_count x block
 //!     block = tx_count u32 | tx_count x (tx_bytes u32 | tx) |
 //!             tx_count x receipt | account_count u32 | account_count x account |
-//!             slot_count u32 | slot_count x slot
-//!     receipt = status u8 | cumulative_gas_used u64 | log_count u32
-//!     account = address [20] | present u8 | nonce u64 | balance [32] | code_hash [32]
-//!     slot    = address [20] | slot [32] | value [32]
+//!             slot_count u32 | slot_count x slot |
+//!             withdrawal_count u32 | withdrawal_count x withdrawal
+//!     receipt    = status u8 | cumulative_gas_used u64 | log_count u32
+//!     account    = address [20] | present u8 | nonce u64 | balance [32] | code_hash [32]
+//!     slot       = address [20] | slot [32] | value [32]
+//!     withdrawal = index u64 | validator_index u64 | address [20] | amount_gwei u64
 //!
 //! `witness` is the canonical `NFWT` encoding (`db/witness_codec.zig`): `state` holds the
 //! pre-state trie nodes every block needs (deduplicated across blocks), `codes` the bytecodes
@@ -45,6 +47,7 @@ const assert = std.debug.assert;
 
 const db = @import("../../execution/db/root.zig");
 const trie = @import("../../execution/trie/root.zig");
+const Withdrawal = @import("../../execution/payload/root.zig").Withdrawal;
 
 const codec = db.witness_codec;
 const witness_module = db.witness;
@@ -55,8 +58,10 @@ const keccak256 = trie.node.keccak256;
 const flate = std.compress.flate;
 
 pub const magic = [4]u8{ 'N', 'F', 'R', 'P' };
-pub const version: u32 = 2;
-/// The first format: the body deflated. Read, never written.
+pub const version: u32 = 3;
+/// Version 2: raw body without per-block withdrawals. Read, never written.
+pub const version_raw_v2: u32 = 2;
+/// The first format: the body deflated without per-block withdrawals. Read, never written.
 pub const version_deflate: u32 = 1;
 /// Magic, version, body size, body digest.
 pub const frame_bytes = 4 + 4 + 8 + 32;
@@ -111,6 +116,7 @@ pub const SlotPost = struct {
 const receipt_bytes = 1 + 8 + 4;
 const account_bytes = 20 + 1 + 8 + 32 + 32;
 const slot_bytes = 20 + 32 + 32;
+const withdrawal_bytes = 8 + 8 + 20 + 8;
 
 /// A decoded (or assembled) archive. Owns every byte it points at.
 pub const Archive = struct {
@@ -124,11 +130,14 @@ pub const Archive = struct {
     accounts_len: u32 = 0,
     slots: []SlotPost,
     slots_len: u32 = 0,
+    withdrawals: []Withdrawal,
+    withdrawals_len: u32 = 0,
     /// Per block i, `[starts[i], starts[i+1])` indexes its transactions (and receipts),
-    /// accounts and slots. Capacity `blocks_max + 1`; entry 0 is 0.
+    /// accounts, slots, and withdrawals. Capacity `blocks_max + 1`; entry 0 is 0.
     block_starts: []u32,
     account_starts: []u32,
     slot_starts: []u32,
+    withdrawal_starts: []u32,
     block_count: u32 = 0,
     /// Opaque branch hashes, strictly ascending.
     opaque_branches: []Hash,
@@ -145,6 +154,7 @@ pub const Archive = struct {
         accounts_max: u32,
         slots_max: u32,
         opaque_max: u32 = 4096,
+        withdrawals_max: u32 = 1 << 14,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Archive {
@@ -164,11 +174,13 @@ pub const Archive = struct {
         errdefer allocator.free(accounts);
         const slots = try allocator.alloc(SlotPost, @max(config.slots_max, 1));
         errdefer allocator.free(slots);
+        const withdrawals = try allocator.alloc(Withdrawal, @max(config.withdrawals_max, 1));
+        errdefer allocator.free(withdrawals);
         const opaque_hashes = try allocator.alloc(Hash, @max(config.opaque_max, 1));
         errdefer allocator.free(opaque_hashes);
         const ancestors = try allocator.alloc(Hash, ancestors_max);
         errdefer allocator.free(ancestors);
-        const starts = try allocator.alloc(u32, 3 * (blocks_max + 1));
+        const starts = try allocator.alloc(u32, 4 * (blocks_max + 1));
         @memset(starts, 0);
         return .{
             .witness = witness,
@@ -176,18 +188,21 @@ pub const Archive = struct {
             .receipts = receipts,
             .accounts = accounts,
             .slots = slots,
+            .withdrawals = withdrawals,
             .block_starts = starts[0 .. blocks_max + 1],
             .account_starts = starts[blocks_max + 1 ..][0 .. blocks_max + 1],
-            .slot_starts = starts[2 * (blocks_max + 1) ..],
+            .slot_starts = starts[2 * (blocks_max + 1) ..][0 .. blocks_max + 1],
+            .withdrawal_starts = starts[3 * (blocks_max + 1) ..],
             .opaque_branches = opaque_hashes,
             .ancestors = ancestors,
         };
     }
 
     pub fn deinit(self: *Archive, allocator: std.mem.Allocator) void {
-        allocator.free(self.block_starts.ptr[0 .. 3 * (blocks_max + 1)]);
+        allocator.free(self.block_starts.ptr[0 .. 4 * (blocks_max + 1)]);
         allocator.free(self.ancestors);
         allocator.free(self.opaque_branches);
+        allocator.free(self.withdrawals);
         allocator.free(self.slots);
         allocator.free(self.accounts);
         allocator.free(self.receipts);
@@ -202,11 +217,13 @@ pub const Archive = struct {
         self.transactions.clear();
         self.accounts_len = 0;
         self.slots_len = 0;
+        self.withdrawals_len = 0;
         self.opaque_len = 0;
         self.ancestors_len = 0;
         self.parent_state_root = @splat(0);
         self.block_count = 0;
         assert(self.block_starts[0] == 0 and self.account_starts[0] == 0);
+        assert(self.slot_starts[0] == 0 and self.withdrawal_starts[0] == 0);
     }
 
     /// Starts the next block: the transactions, accounts and slots appended until the next
@@ -217,6 +234,7 @@ pub const Archive = struct {
         self.block_starts[self.block_count] = self.transactions.count;
         self.account_starts[self.block_count] = self.accounts_len;
         self.slot_starts[self.block_count] = self.slots_len;
+        self.withdrawal_starts[self.block_count] = self.withdrawals_len;
         assert(self.block_starts[self.block_count - 1] <= self.transactions.count);
     }
 
@@ -246,6 +264,16 @@ pub const Archive = struct {
         self.slots[self.slots_len] = slot;
         self.slots_len += 1;
         self.slot_starts[self.block_count] = self.slots_len;
+    }
+
+    pub fn add_withdrawal(self: *Archive, withdrawal: Withdrawal) error{WitnessFull}!void {
+        assert(self.block_count > 0);
+        if (self.withdrawals_len == self.withdrawals.len) return error.WitnessFull;
+        self.withdrawals[self.withdrawals_len] = withdrawal;
+        self.withdrawals_len += 1;
+        self.withdrawal_starts[self.block_count] = self.withdrawals_len;
+        const count = self.block_count;
+        assert(self.withdrawal_starts[count] >= self.withdrawal_starts[count - 1]);
     }
 
     /// Adds an opaque branch hash (kept sorted, duplicates ignored).
@@ -329,19 +357,30 @@ pub const Archive = struct {
         return self.slots[self.slot_starts[index]..self.slot_starts[index + 1]];
     }
 
+    pub fn block_withdrawals(self: *const Archive, index: u32) []const Withdrawal {
+        assert(index < self.block_count);
+        const start = self.withdrawal_starts[index];
+        const end = self.withdrawal_starts[index + 1];
+        assert(start <= end and end <= self.withdrawals_len);
+        return self.withdrawals[start..end];
+    }
+
     pub fn transactions_total(self: *const Archive) u32 {
         return self.block_starts[self.block_count];
     }
 
     /// Body bytes of everything after the witness.
-    fn blocks_bytes(self: *const Archive) u64 {
-        var size: u64 = 4 + 32 * @as(u64, self.opaque_len) + 12 * @as(u64, self.block_count);
+    fn blocks_bytes(self: *const Archive, with_withdrawals: bool) u64 {
+        const per_block_headers: u64 = if (with_withdrawals) 16 else 12;
+        var size: u64 = 4 + 32 * @as(u64, self.opaque_len) +
+            per_block_headers * @as(u64, self.block_count);
         size += 32 + 4 + 32 * @as(u64, self.ancestors_len);
         const total = self.transactions_total();
         size += (4 + receipt_bytes) * @as(u64, total);
         for (0..total) |index| size += self.transactions.get(@intCast(index)).len;
         size += account_bytes * @as(u64, self.accounts_len);
         size += slot_bytes * @as(u64, self.slots_len);
+        if (with_withdrawals) size += withdrawal_bytes * @as(u64, self.withdrawals_len);
         return size;
     }
 };
@@ -352,13 +391,24 @@ pub fn encode_body(
     archive: *const Archive,
     witness_config: Witness.Config,
 ) EncodeError![]u8 {
+    return encode_body_version(allocator, archive, witness_config, version);
+}
+
+/// Writes the canonical body of `archive` in format `format_version` into `allocator`.
+pub fn encode_body_version(
+    allocator: std.mem.Allocator,
+    archive: *const Archive,
+    witness_config: Witness.Config,
+    format_version: u32,
+) EncodeError![]u8 {
     assert(archive.block_count > 0);
     assert(archive.witness.headers.count == archive.block_count);
     assert(archive.ancestors_len > 0);
+    const with_withdrawals = format_version >= version;
     var encoder = try codec.Encoder.init(allocator, witness_config);
     defer encoder.deinit(allocator);
     const witness_bytes = try encoder.encoded_size(&archive.witness);
-    const size: u64 = body_prefix_bytes + witness_bytes + archive.blocks_bytes();
+    const size: u64 = body_prefix_bytes + witness_bytes + archive.blocks_bytes(with_withdrawals);
     if (size > body_bytes_max) return error.OutOfMemory;
     const body = try allocator.alloc(u8, @intCast(size));
     errdefer allocator.free(body);
@@ -372,12 +422,14 @@ pub fn encode_body(
     for (archive.ancestors[0..archive.ancestors_len]) |hash| writer.bytes(&hash);
     writer.int(u32, archive.opaque_len);
     for (archive.opaque_branches[0..archive.opaque_len]) |hash| writer.bytes(&hash);
-    for (0..archive.block_count) |block| write_block(&writer, archive, @intCast(block));
+    for (0..archive.block_count) |block| {
+        write_block(&writer, archive, @intCast(block), with_withdrawals);
+    }
     assert(writer.offset == body.len);
     return body;
 }
 
-fn write_block(writer: *Writer, archive: *const Archive, block: u32) void {
+fn write_block(writer: *Writer, archive: *const Archive, block: u32, with_withdrawals: bool) void {
     const count = archive.transaction_count(block);
     writer.int(u32, count);
     for (0..count) |position| {
@@ -407,10 +459,25 @@ fn write_block(writer: *Writer, archive: *const Archive, block: u32) void {
         writer.int(u256, slot.slot);
         writer.int(u256, slot.value);
     }
+    if (with_withdrawals) {
+        const withdrawals = archive.block_withdrawals(block);
+        writer.int(u32, @intCast(withdrawals.len));
+        for (withdrawals) |withdrawal| {
+            writer.int(u64, withdrawal.index);
+            writer.int(u64, withdrawal.validator_index);
+            writer.bytes(&withdrawal.address.bytes);
+            writer.int(u64, withdrawal.amount_gwei);
+        }
+    }
 }
 
-/// Parses a canonical body into `out` (cleared first, and again on error).
+/// Parses a canonical v3 body into `out` (cleared first, and again on error).
 pub fn decode_body(body: []const u8, out: *Archive) DecodeError!void {
+    return decode_body_version(body, out, version);
+}
+
+/// Parses a canonical body of `format_version` into `out` (cleared first, and again on error).
+pub fn decode_body_version(body: []const u8, out: *Archive, format_version: u32) DecodeError!void {
     out.clear();
     errdefer out.clear();
     var reader: Reader = .{ .bytes = body };
@@ -426,12 +493,13 @@ pub fn decode_body(body: []const u8, out: *Archive) DecodeError!void {
     out.parent_state_root = (try reader.take(32))[0..32].*;
     try read_ancestors(&reader, out);
     try read_opaque(&reader, out);
-    for (0..block_count) |_| try read_block(&reader, out);
+    const with_withdrawals = format_version >= version;
+    for (0..block_count) |_| try read_block(&reader, out, with_withdrawals);
     if (reader.remaining() != 0) return error.NonCanonical;
     assert(out.block_count == block_count);
 }
 
-fn read_block(reader: *Reader, out: *Archive) DecodeError!void {
+fn read_block(reader: *Reader, out: *Archive, with_withdrawals: bool) DecodeError!void {
     out.begin_block() catch return error.NonCanonical;
     const count = try reader.int(u32);
     if (count > reader.remaining() / (4 + receipt_bytes)) return error.Truncated;
@@ -456,6 +524,7 @@ fn read_block(reader: *Reader, out: *Archive) DecodeError!void {
     }
     try read_accounts(reader, out);
     try read_slots(reader, out);
+    if (with_withdrawals) try read_withdrawals(reader, out);
 }
 
 fn read_ancestors(reader: *Reader, out: *Archive) DecodeError!void {
@@ -524,6 +593,20 @@ fn read_slots(reader: *Reader, out: *Archive) DecodeError!void {
         if (previous) |p| if (!slot_less(&p, &slot)) return error.NonCanonical;
         previous = slot;
         out.add_slot(slot) catch return error.NonCanonical;
+    }
+}
+
+fn read_withdrawals(reader: *Reader, out: *Archive) DecodeError!void {
+    const count = try reader.int(u32);
+    if (count > reader.remaining() / withdrawal_bytes) return error.Truncated;
+    for (0..count) |_| {
+        const withdrawal: Withdrawal = .{
+            .index = try reader.int(u64),
+            .validator_index = try reader.int(u64),
+            .address = .{ .bytes = (try reader.take(20))[0..20].* },
+            .amount_gwei = try reader.int(u64),
+        };
+        out.add_withdrawal(withdrawal) catch return error.NonCanonical;
     }
 }
 
@@ -619,7 +702,10 @@ pub fn read_frame(allocator: std.mem.Allocator, file: []const u8) DecodeError![]
     if (file.len < frame_bytes) return error.Truncated;
     if (!std.mem.eql(u8, file[0..4], &magic)) return error.BadMagic;
     const file_version = std.mem.readInt(u32, file[4..8], .little);
-    if (file_version != version and file_version != version_deflate) {
+    if (file_version != version and
+        file_version != version_raw_v2 and
+        file_version != version_deflate)
+    {
         return error.UnsupportedVersion;
     }
     const body_bytes = std.mem.readInt(u64, file[8..16], .little);
@@ -627,7 +713,7 @@ pub fn read_frame(allocator: std.mem.Allocator, file: []const u8) DecodeError![]
     const digest: Hash = file[16..48].*;
     const body = try allocator.alloc(u8, @intCast(body_bytes));
     errdefer allocator.free(body);
-    if (file_version == version) {
+    if (file_version == version or file_version == version_raw_v2) {
         if (file.len - frame_bytes != body_bytes) return error.Corrupt;
         @memcpy(body, file[frame_bytes..]);
     } else try inflate(allocator, file[frame_bytes..], body);
@@ -653,5 +739,6 @@ fn inflate(allocator: std.mem.Allocator, payload: []const u8, body: []u8) Decode
 pub fn decode(allocator: std.mem.Allocator, file: []const u8, out: *Archive) DecodeError!void {
     const body = try read_frame(allocator, file);
     defer allocator.free(body);
-    try decode_body(body, out);
+    const file_version = std.mem.readInt(u32, file[4..8], .little);
+    try decode_body_version(body, out, file_version);
 }

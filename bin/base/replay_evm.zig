@@ -118,7 +118,7 @@ const Recorder = struct {
 
 /// Records the pre-state with one normal replay; every block must reproduce its header.
 fn record(gpa: std.mem.Allocator, archive: *const Archive, recorder: *Recorder) !void {
-    const spec = &base.execution.chainspec.ChainSpec.presets.base_mainnet;
+    const spec = try cli.spec_for_chain(archive.chain_id);
     const replayer = try gpa.create(replay.Replayer);
     defer gpa.destroy(replayer);
     try replayer.init(gpa, spec, archive, cli.replayer_config(archive, 0));
@@ -319,7 +319,7 @@ fn evm_run(
     out: *Io.Writer,
 ) !bool {
     assert(senders.len == archive.block_count);
-    const spec = &base.execution.chainspec.ChainSpec.presets.base_mainnet;
+    const spec = try cli.spec_for_chain(archive.chain_id);
     var flat: Flat = .{ .database = database };
     const config = cli.replayer_config(archive, 0).executor;
     var executor = try Executor.init_backend(gpa, spec, flat.backend(), config);
@@ -344,7 +344,7 @@ fn evm_run(
         }
         const env = node.chain.env_of(&header);
         const withdrawals: ?[]const base.execution.payload.Withdrawal =
-            if (header.withdrawals_root != null) &.{} else null;
+            if (header.withdrawals_root != null) archive.block_withdrawals(block) else null;
         executor.given_senders = senders[block];
         const start_ns = clock.read();
         const executed = try executor.execute_block(&env, transactions[0..count], withdrawals);

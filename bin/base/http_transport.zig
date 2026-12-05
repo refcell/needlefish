@@ -26,6 +26,8 @@ pub const HttpTransport = struct {
     /// The status of the last answered request (`.too_many_requests` tells a rate limit
     /// from a network failure); null when the last request got no answer.
     status: ?std.http.Status = null,
+    proxy_arena: ?std.heap.ArenaAllocator = null,
+    environ_map: ?*const std.process.Environ.Map = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, url: []const u8) HttpTransport {
         assert(std.mem.startsWith(u8, url, "http://") or std.mem.startsWith(u8, url, "https://"));
@@ -39,6 +41,39 @@ pub const HttpTransport = struct {
 
     pub fn deinit(http: *HttpTransport) void {
         http.client.deinit();
+        if (http.proxy_arena) |*arena| arena.deinit();
+    }
+
+    /// Loads standard `HTTP_PROXY`/`HTTPS_PROXY` and `SSL_CERT_FILE` settings from
+    /// `environ_map` into the underlying `std.http.Client`.
+    pub fn init_env(
+        http: *HttpTransport,
+        environ_map: *const std.process.Environ.Map,
+    ) void {
+        assert(http.url.len > 0);
+        http.environ_map = environ_map;
+        http.apply_env();
+    }
+
+    fn apply_env(http: *HttpTransport) void {
+        const environ_map = http.environ_map orelse return;
+        if (http.proxy_arena) |*arena| arena.deinit();
+        http.proxy_arena = .init(http.allocator);
+        const arena = http.proxy_arena.?.allocator();
+        http.client.initDefaultProxies(arena, environ_map) catch {};
+        if (environ_map.get("SSL_CERT_FILE")) |cert_path| {
+            if (cert_path.len > 0 and cert_path[0] == '/') {
+                const now = std.Io.Clock.real.now(http.io);
+                http.client.ca_bundle.rescan(http.allocator, http.io, now) catch {};
+                http.client.ca_bundle.addCertsFromFilePathAbsolute(
+                    http.allocator,
+                    http.io,
+                    now,
+                    cert_path,
+                ) catch {};
+                if (http.client.ca_bundle.map.size > 0) http.client.now = now;
+            }
+        }
     }
 
     pub fn transport(http: *HttpTransport) rpc.Transport {
@@ -88,6 +123,7 @@ pub const HttpTransport = struct {
     fn reset_client(http: *HttpTransport) void {
         http.client.deinit();
         http.client = .{ .allocator = http.allocator, .io = http.io };
+        http.apply_env();
     }
 
     fn fetch(http: *HttpTransport, body: []const u8, response: []u8) rpc.TransportError!usize {

@@ -25,6 +25,7 @@ const transaction_json = @import("../../consensus/sources/transaction_json.zig")
 const object = @import("../../consensus/sources/json_object.zig");
 const db = @import("../../execution/db/root.zig");
 const trie = @import("../../execution/trie/root.zig");
+const Withdrawal = @import("../../execution/payload/root.zig").Withdrawal;
 const archive_module = @import("archive.zig");
 const Prng = @import("../../testing/prng.zig").Prng;
 
@@ -150,6 +151,7 @@ pub fn add_block(
     const transactions_root = header.transactions_root.bytes;
     const transactions = try decode_transactions(arena, files.block, transactions_root);
     try add_receipts(arena, archive, transactions, files.receipts);
+    try add_withdrawals(arena, archive, files.block, header.withdrawals_root);
     try add_codes(allocator, arena, archive, seen, files.prestate);
     try add_proof_nodes(allocator, arena, archive, seen, files.proofs_pre, pre_state_root);
     if (files.codes_extra) |codes| try add_code_list(allocator, arena, archive, seen, codes);
@@ -211,6 +213,46 @@ fn add_receipts(
             .log_count = @intCast(logs.array.items.len),
         });
     }
+}
+
+/// Appends the block's EIP-4895 withdrawals (when present) and binds any non-empty list
+/// to `withdrawals_root` via its ordered trie root.
+fn add_withdrawals(
+    arena: std.mem.Allocator,
+    archive: *Archive,
+    raw: []const u8,
+    withdrawals_root: ?@import("../../common/primitives/root.zig").B256,
+) Error!void {
+    const block = try parse(arena, raw);
+    if (block != .object) return error.Malformed;
+    const list = block.object.get("withdrawals") orelse return;
+    if (list == .null) return;
+    if (list != .array) return error.Malformed;
+    const count = list.array.items.len;
+    if (count == 0) return;
+    const encoded = try arena.alloc([]const u8, count);
+    for (list.array.items, 0..) |entry, position| {
+        const withdrawal: Withdrawal = .{
+            .index = try quantity(u64, try field(entry, "index")),
+            .validator_index = try quantity(u64, try field(entry, "validatorIndex")),
+            .address = .{ .bytes = try fixed(20, try field(entry, "address")) },
+            .amount_gwei = try quantity(u64, try field(entry, "amount")),
+        };
+        try archive.add_withdrawal(withdrawal);
+        const cw: consensus.Withdrawal = .{
+            .index = withdrawal.index,
+            .validator_index = withdrawal.validator_index,
+            .address = withdrawal.address,
+            .amount = withdrawal.amount_gwei,
+        };
+        const buffer = try arena.alloc(u8, rlp.length(cw));
+        encoded[position] = rlp.encode_to(buffer, cw);
+    }
+    const want = withdrawals_root orelse return error.Inconsistent;
+    if (!std.mem.eql(u8, &trie.ordered_trie_root(encoded), &want.bytes)) {
+        return error.Inconsistent;
+    }
+    assert(archive.block_withdrawals(archive.block_count - 1).len == count);
 }
 
 /// Every pre-state code the block runs (prestateTracer): bound by the code hashes the

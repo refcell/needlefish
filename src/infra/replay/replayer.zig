@@ -22,12 +22,14 @@ const assert = std.debug.assert;
 const archive_module = @import("archive.zig");
 const primitives = @import("../../common/primitives/root.zig");
 const consensus = @import("../../common/consensus/root.zig");
+const rlp = @import("../../common/rlp/root.zig");
 const evm = @import("../../execution/evm/root.zig");
 const chainspec = @import("../../execution/chainspec/root.zig");
 const db = @import("../../execution/db/root.zig");
 const trie = @import("../../execution/trie/root.zig");
 const node_executor = @import("../../execution/node/executor.zig");
 const chain_module = @import("../../execution/node/chain.zig");
+const Withdrawal = @import("../../execution/payload/root.zig").Withdrawal;
 
 const Archive = archive_module.Archive;
 const SparseState = db.witness.SparseState;
@@ -246,6 +248,7 @@ pub const Check = enum(u8) {
     receipts_root,
     state_root,
     withdrawals_root,
+    requests_hash,
     block_hash,
 };
 
@@ -512,9 +515,10 @@ pub const Replayer = struct {
             self.executor.next_transactions = self.fill_views(index + 1);
             self.prefilled = index + 1;
         }
-        // Base blocks carry an empty withdrawals list from Canyon on.
-        const withdrawals: ?[]const @import("../../execution/payload/root.zig").Withdrawal =
-            if (header.withdrawals_root != null) &.{} else null;
+        // Base blocks carry an empty withdrawals list from Canyon on; L1 blocks carry their
+        // archive withdrawals from Shanghai on.
+        const withdrawals: ?[]const Withdrawal =
+            if (header.withdrawals_root != null) self.archive.block_withdrawals(index) else null;
         const env = chain_module.env_of(header);
         const executed = self.executor.execute_block(&env, transactions, withdrawals) catch |err| {
             outcome.failure = if (self.sparse.incomplete or !self.gaps.empty())
@@ -532,7 +536,7 @@ pub const Replayer = struct {
             return;
         }
         outcome.computed_state_root = executed.state_root;
-        self.compare(header, transactions, &executed, outcome);
+        self.compare(header, transactions, withdrawals orelse &.{}, &executed, outcome);
         if (!outcome.check(.receipts_root) or !outcome.check(.gas_used)) {
             const expected = self.archive.block_receipts(index);
             outcome.receipt_diff = diff_receipts(expected, executed.receipts);
@@ -544,6 +548,7 @@ pub const Replayer = struct {
         self: *Replayer,
         header: *const Header,
         transactions: []const []const u8,
+        withdrawals: []const Withdrawal,
         executed: *const node_executor.Executed,
         outcome: *Outcome,
     ) void {
@@ -554,6 +559,7 @@ pub const Replayer = struct {
             .header = header,
             .hash = &outcome.hash,
             .transactions = transactions,
+            .withdrawals = withdrawals,
             .executed = executed,
         });
     }
@@ -719,6 +725,7 @@ pub const HeaderCheck = struct {
     header: *const Header,
     hash: *const Hash,
     transactions: []const []const u8,
+    withdrawals: []const Withdrawal = &.{},
     executed: *const node_executor.Executed,
 };
 
@@ -742,6 +749,11 @@ pub fn check_header(input: HeaderCheck) u16 {
             input.gaps.account(l2_to_l1_message_passer);
             sealed.withdrawals_root = .{ .bytes = @splat(0) };
         }
+    } else if (input.spec.mode == .l1 and header.withdrawals_root != null) {
+        sealed.withdrawals_root = .{ .bytes = l1_withdrawals_root(input.withdrawals) };
+    }
+    if (input.spec.mode == .l1 and header.requests_hash != null) {
+        sealed.requests_hash = consensus.block.requests_hash(executed.requests);
     }
     const results = [check_count]bool{
         sealed.transactions_root.eql(header.transactions_root),
@@ -751,6 +763,7 @@ pub fn check_header(input: HeaderCheck) u16 {
         sealed.receipts_root.eql(header.receipts_root),
         sealed.state_root.eql(header.state_root),
         std.meta.eql(sealed.withdrawals_root, header.withdrawals_root),
+        std.meta.eql(sealed.requests_hash, header.requests_hash),
         std.mem.eql(u8, &sealed.hash().bytes, input.hash),
     };
     var passed: u16 = 0;
@@ -760,6 +773,28 @@ pub fn check_header(input: HeaderCheck) u16 {
     assert(passed <= all_checks);
     assert(results[check_count - 1] == (passed >> (check_count - 1) == 1));
     return passed;
+}
+
+const l1_withdrawals_max = 256;
+
+fn l1_withdrawals_root(list: []const Withdrawal) Hash {
+    assert(list.len <= l1_withdrawals_max);
+    var bytes: [l1_withdrawals_max * 64]u8 = undefined;
+    var items: [l1_withdrawals_max][]const u8 = undefined;
+    var position: usize = 0;
+    for (list, 0..) |w, index| {
+        const cw: consensus.Withdrawal = .{
+            .index = w.index,
+            .validator_index = w.validator_index,
+            .address = w.address,
+            .amount = w.amount_gwei,
+        };
+        const encoded = rlp.encode_to(bytes[position..], cw);
+        items[index] = encoded;
+        position += encoded.len;
+    }
+    assert(position <= bytes.len);
+    return trie.ordered.ordered_trie_root(items[0..list.len]);
 }
 
 /// The first receipt whose status, cumulative gas, or log count differs.

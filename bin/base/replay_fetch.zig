@@ -23,6 +23,9 @@ const assert = std.debug.assert;
 pub const trace_url = "https://base.drpc.org";
 /// Archive proofs and headers (batched).
 pub const proof_url = "https://base-mainnet.public.blastapi.io";
+/// Ethereum L1 public keyless RPC endpoint (traces, receipts, headers, proofs).
+pub const eth_trace_url = "https://eth.drpc.org";
+pub const eth_proof_url = "https://eth-mainnet.public.blastapi.io";
 pub const default_count = 10;
 /// Stay this far behind the head so the window is final enough to fetch consistently.
 const head_margin = 32;
@@ -37,18 +40,30 @@ const ancestors = replay.archive.ancestors_max;
 const beacon_roots = "0x000f3df6d732807ef1319fb7b8bb8522d0beac02";
 const history = "0x0000f90827f1c53a10cb7a02335b175320002935";
 const message_passer = "0x4200000000000000000000000000000000000016";
+const withdrawal_requests = "0x00000961ef480eb55e80d19ad83579a64c007002";
+const consolidation_requests = "0x0000bbddc7ce488642fb579f8b00f3a590007251";
 /// The system caller of the pre-block calls.
 const system_address = "0xfffffffffffffffffffffffffffffffffffffffe";
 const history_buffer_length = 8191;
 
 const Flags = struct {
+    chain_id: u64 = base.execution.chainspec.ChainSpec.presets.base_mainnet.chain_id,
     count: u32 = default_count,
     from: ?u64 = null,
     cache: []const u8 = ".cache/replay",
     out: []const u8 = replay_cli.default_archive,
-    /// Archive proofs endpoint (`eth_getProof`, batched); another public keyless endpoint
-    /// when the default one rate-limits.
-    proof_url: []const u8 = proof_url,
+    trace_url: ?[]const u8 = null,
+    proof_url: ?[]const u8 = null,
+
+    fn resolved_trace_url(flags: *const Flags) []const u8 {
+        if (flags.trace_url) |url| return url;
+        return if (flags.chain_id == 1) eth_trace_url else trace_url;
+    }
+
+    fn resolved_proof_url(flags: *const Flags) []const u8 {
+        if (flags.proof_url) |url| return url;
+        return if (flags.chain_id == 1) eth_proof_url else proof_url;
+    }
 };
 
 fn parse(args: []const []const u8) !Flags {
@@ -56,7 +71,9 @@ fn parse(args: []const []const u8) !Flags {
     var index: usize = 0;
     while (index + 1 < args.len) : (index += 2) {
         const value = args[index + 1];
-        if (std.mem.eql(u8, args[index], "--count")) {
+        if (std.mem.eql(u8, args[index], "--chain")) {
+            flags.chain_id = try replay_cli.parse_chain_id(value);
+        } else if (std.mem.eql(u8, args[index], "--count")) {
             flags.count = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, args[index], "--from")) {
             flags.from = try std.fmt.parseInt(u64, value, 10);
@@ -64,6 +81,8 @@ fn parse(args: []const []const u8) !Flags {
             flags.cache = value;
         } else if (std.mem.eql(u8, args[index], "--out")) {
             flags.out = value;
+        } else if (std.mem.eql(u8, args[index], "--trace-url")) {
+            flags.trace_url = value;
         } else if (std.mem.eql(u8, args[index], "--proof-url")) {
             flags.proof_url = value;
         } else return error.InvalidArguments;
@@ -181,8 +200,9 @@ const Fetcher = struct {
 
 pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
     const flags = parse(args) catch {
-        std.debug.print("usage: base replay fetch [--count <n>] [--from <block>] " ++
-            "[--cache <dir>] [--out <archive>] [--proof-url <url>]\n", .{});
+        std.debug.print("usage: base replay fetch [--chain <base|ethereum|sepolia|hoodi>] " ++
+            "[--count <n>] [--from <block>] [--cache <dir>] [--out <archive>] " ++
+            "[--trace-url <url>] [--proof-url <url>]\n", .{});
         return 2;
     };
     const gpa = init.gpa;
@@ -193,8 +213,14 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
     var f: Fetcher = .{
         .init = init,
         .arena = .init(gpa),
-        .trace = .{ .http = .init(gpa, init.io, trace_url), .response = response },
-        .proof = .{ .http = .init(gpa, init.io, flags.proof_url), .response = proof_response },
+        .trace = .{
+            .http = .init(gpa, init.io, flags.resolved_trace_url()),
+            .response = response,
+        },
+        .proof = .{
+            .http = .init(gpa, init.io, flags.resolved_proof_url()),
+            .response = proof_response,
+        },
         .dir = undefined,
         .flags = flags,
     };
@@ -203,6 +229,8 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
     defer f.proof.http.deinit();
     f.trace.http.timeout_ms = 120_000;
     f.proof.http.timeout_ms = 120_000;
+    f.trace.http.init_env(init.environ_map);
+    f.proof.http.init_env(init.environ_map);
     const window = try choose_window(&f);
     const sub = try std.fmt.allocPrint(gpa, "{s}/{d}-{d}", .{
         flags.cache,
@@ -213,7 +241,8 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
     try Io.Dir.cwd().createDirPath(init.io, sub);
     f.dir = try Io.Dir.cwd().openDir(init.io, sub, .{});
     defer f.dir.close(init.io);
-    std.debug.print("fetching Base mainnet blocks {d}..{d} into {s}\n", .{
+    std.debug.print("fetching {s} blocks {d}..{d} into {s}\n", .{
+        replay_cli.chain_label(window.chain_id),
         window.first,
         window.first + window.count - 1,
         sub,
@@ -239,18 +268,25 @@ fn batch_results(arena: std.mem.Allocator, text: []const u8, results: []json.Val
 }
 
 fn choose_window(f: *Fetcher) !replay_cli.Window {
-    if (f.flags.from) |first| return .{ .first = first, .count = f.flags.count };
+    if (f.flags.from) |first| {
+        return .{ .first = first, .count = f.flags.count, .chain_id = f.flags.chain_id };
+    }
     const head_text = try f.call(&f.trace, "eth_blockNumber", "[]");
     const head = try std.fmt.parseInt(u64, std.mem.trim(u8, head_text, "\"")[2..], 16);
     if (head < head_margin + f.flags.count + ancestors) return error.ChainTooShort;
-    return .{ .first = head - head_margin - f.flags.count + 1, .count = f.flags.count };
+    return .{
+        .first = head - head_margin - f.flags.count + 1,
+        .count = f.flags.count,
+        .chain_id = f.flags.chain_id,
+    };
 }
 
 fn fetch_window(f: *Fetcher, window: replay_cli.Window) !void {
-    const window_json = try std.fmt.allocPrint(f.alloc(), "{{\"first\":{d},\"count\":{d}}}", .{
-        window.first,
-        window.count,
-    });
+    const window_json = try std.fmt.allocPrint(
+        f.alloc(),
+        "{{\"first\":{d},\"count\":{d},\"chain_id\":{d}}}",
+        .{ window.first, window.count, window.chain_id },
+    );
     try f.save("window.json", window_json);
     try fetch_headers(f, window);
     for (0..window.count) |offset| {
@@ -524,6 +560,7 @@ fn load_extra(f: *Fetcher, number: u64, keys: *Keys) !void {
 /// the first block also gets the precompiles, which the executor loads on every
 /// transaction.
 fn seed_extra(f: *Fetcher, window: replay_cli.Window) !void {
+    const spec = try replay_cli.spec_for_chain(window.chain_id);
     for (0..window.count) |offset| {
         _ = f.arena.reset(.retain_capacity);
         const number = window.first + offset;
@@ -540,7 +577,11 @@ fn seed_extra(f: *Fetcher, window: replay_cli.Window) !void {
         try keys.add_slot(f.alloc(), beacon_roots, try slot_hex(f, ring + history_buffer_length));
         const parent_slot = (number - 1) % history_buffer_length;
         try keys.add_slot(f.alloc(), history, try slot_hex(f, parent_slot));
-        try keys.add_account(f.alloc(), message_passer);
+        if (spec.mode == .l2) {
+            try keys.add_account(f.alloc(), message_passer);
+        } else {
+            try seed_l1_extra(f, &keys, block);
+        }
         try keys.add_account(f.alloc(), system_address);
         if (offset == 0) {
             for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0x100 }) |id| {
@@ -549,6 +590,24 @@ fn seed_extra(f: *Fetcher, window: replay_cli.Window) !void {
             }
         }
         try write_extra(f, number, &keys);
+    }
+}
+
+fn seed_l1_extra(f: *Fetcher, keys: *Keys, block: json.Value) !void {
+    for ([_][]const u8{ withdrawal_requests, consolidation_requests }) |contract| {
+        for (0..4) |slot| try keys.add_slot(f.alloc(), contract, try slot_hex(f, slot));
+    }
+    if (block.object.get("miner")) |miner| {
+        if (miner == .string) try keys.add_account(f.alloc(), miner.string);
+    }
+    if (block.object.get("withdrawals")) |withdrawals| {
+        if (withdrawals == .array) {
+            for (withdrawals.array.items) |entry| {
+                if (entry != .object) continue;
+                const address = entry.object.get("address") orelse continue;
+                if (address == .string) try keys.add_account(f.alloc(), address.string);
+            }
+        }
     }
 }
 

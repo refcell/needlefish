@@ -103,7 +103,7 @@ fn bench_run(
     out: *Io.Writer,
 ) !bool {
     assert(archive.block_count > 0);
-    const spec = &base.execution.chainspec.ChainSpec.presets.base_mainnet;
+    const spec = try cli.spec_for_chain(archive.chain_id);
     const replayer = try gpa.create(replay.Replayer);
     defer gpa.destroy(replayer);
     try replayer.init(gpa, spec, archive, config);

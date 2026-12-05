@@ -13,6 +13,7 @@ const replayer_module = @import("replayer.zig");
 const keccak256 = @import("../../execution/trie/root.zig").node.keccak256;
 
 pub const fixture = @embedFile("testdata/base-mainnet-53715983-10.nfrp");
+pub const ethereum_fixture = @embedFile("testdata/ethereum-mainnet-26560793-1.nfrp");
 
 pub const fixture_config: archive_module.Archive.Config = .{
     .witness = .{
@@ -167,4 +168,25 @@ test "replay: probe mode replays past a block that lacks state; normal mode stop
     try testing.expectEqual(@as(u32, 10), probe.replayed);
     try testing.expect(probe.first_gaps > 0);
     try testing.expect(normal.first_gaps > 0);
+}
+
+test "replay: Ethereum L1 mainnet block reproduces every header field" {
+    const allocator = testing.allocator;
+    var archive = try archive_module.Archive.init(allocator, fixture_config);
+    defer archive.deinit(allocator);
+    try archive_module.decode(allocator, ethereum_fixture, &archive);
+    try testing.expectEqual(@as(u64, 1), archive.chain_id);
+    try testing.expectEqual(@as(u32, 1), archive.block_count);
+    try testing.expectEqual(@as(u32, 115), archive.transactions_total());
+    try testing.expectEqual(@as(usize, 16), archive.block_withdrawals(0).len);
+
+    const replayer = try allocator.create(replayer_module.Replayer);
+    defer allocator.destroy(replayer);
+    const spec = &chainspec.ChainSpec.presets.ethereum_mainnet;
+    try replayer.init(allocator, spec, &archive, replayer_module.config_for(&archive));
+    defer replayer.deinit(allocator);
+    const outcome = try replayer.replay_next();
+    try testing.expectEqual(@as(u64, 26_560_793), outcome.number);
+    try testing.expect(outcome.ok());
+    try testing.expect(replayer.done());
 }

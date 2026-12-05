@@ -55,13 +55,21 @@ pub const View = struct {
     block_count: u32,
     totals: Totals = .{},
 
-    pub fn header(view: *View, first: u64, archive_bytes: u64) !void {
+    pub fn header(
+        view: *View,
+        chain_name: []const u8,
+        chain_id: u64,
+        first: u64,
+        archive_bytes: u64,
+    ) !void {
         const s = view.style;
         assert(view.block_count > 0);
-        try view.out.print("{s}needlefish replay{s}  Base mainnet (chain 8453)  " ++
+        try view.out.print("{s}needlefish replay{s}  {s} (chain {d})  " ++
             "{d} blocks {d}..{d}  archive {d:.1} MB, offline\n\n", .{
             s.bold(),
             s.reset(),
+            chain_name,
+            chain_id,
             view.block_count,
             first,
             first + view.block_count - 1,
@@ -74,7 +82,7 @@ pub const View = struct {
             "gas",
             "exec",
             "state root",
-            "tx  gas bloom blob rcpt state wdr hash",
+            "tx  gas bloom blob rcpt state wdr req hash",
             s.reset(),
         });
         try view.out.flush();
@@ -109,7 +117,7 @@ pub const View = struct {
 
     fn checks(view: *View, outcome: *const Outcome) !void {
         const s = view.style;
-        const widths = [_]u8{ 4, 4, 6, 5, 5, 6, 4, 4 };
+        const widths = [_]u8{ 4, 4, 6, 5, 5, 6, 4, 4, 4 };
         comptime assert(widths.len == replay.replayer.check_count);
         inline for (@typeInfo(Check).@"enum".field_names, 0..) |name, index| {
             const ok = outcome.failure == null and outcome.check(@field(Check, name));

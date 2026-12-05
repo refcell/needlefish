@@ -27,9 +27,10 @@ const assert = std.debug.assert;
 
 pub const default_archive = "replay.nfrp";
 const usage =
-    \\usage: base replay fetch [--count <n>] [--from <block>] [--cache <dir>] [--out <archive>]
-    \\                         [--proof-url <url>]
-    \\       base replay import <raw dir> [--out <archive>]
+    \\usage: base replay fetch [--chain <base|ethereum|sepolia|hoodi>] [--count <n>]
+    \\                         [--from <block>] [--cache <dir>] [--out <archive>]
+    \\                         [--trace-url <url>] [--proof-url <url>]
+    \\       base replay import <raw dir> [--out <archive>] [--chain <name>]
     \\       base replay run [<archive>] [--blocks <n>] [--plain] [--recovery-threads <n>]
     \\       base replay bench <archive> [<warm runs>] [--recovery-threads <n>]
     \\
@@ -106,19 +107,26 @@ pub fn main(init: std.process.Init, args: []const []const u8) !u8 {
 }
 
 fn import_main(init: std.process.Init, args: []const []const u8) !u8 {
-    if (args.len != 1 and args.len != 3) {
+    if (args.len == 0) {
         std.debug.print("{s}", .{usage});
         return 2;
     }
     var out_path: []const u8 = default_archive;
-    if (args.len == 3) {
-        if (!std.mem.eql(u8, args[1], "--out")) return error.InvalidArguments;
-        out_path = args[2];
+    var chain_override: ?u64 = null;
+    var index: usize = 1;
+    while (index < args.len) : (index += 2) {
+        if (index + 1 >= args.len) return error.InvalidArguments;
+        if (std.mem.eql(u8, args[index], "--out")) {
+            out_path = args[index + 1];
+        } else if (std.mem.eql(u8, args[index], "--chain")) {
+            chain_override = try parse_chain_id(args[index + 1]);
+        } else return error.InvalidArguments;
     }
     const gpa = init.gpa;
     var dir = try Io.Dir.cwd().openDir(init.io, args[0], .{});
     defer dir.close(init.io);
-    const window = try read_window(init, dir);
+    var window = try read_window(init, dir);
+    if (chain_override) |id| window.chain_id = id;
     var archive = try Archive.init(gpa, archive_config_for(window.count));
     defer archive.deinit(gpa);
     try import_blocks(init, dir, &archive, window);
@@ -155,18 +163,81 @@ pub fn write_archive(
     });
 }
 
-pub const Window = struct { first: u64, count: u32 };
+pub const Window = struct {
+    first: u64,
+    count: u32,
+    chain_id: u64 = base.execution.chainspec.ChainSpec.presets.base_mainnet.chain_id,
+};
+
+pub fn spec_for_chain(chain_id: u64) !*const base.execution.chainspec.ChainSpec {
+    const presets = base.execution.chainspec.ChainSpec.presets;
+    return switch (chain_id) {
+        presets.ethereum_mainnet.chain_id => &presets.ethereum_mainnet,
+        presets.ethereum_sepolia.chain_id => &presets.ethereum_sepolia,
+        presets.ethereum_hoodi.chain_id => &presets.ethereum_hoodi,
+        presets.base_mainnet.chain_id => &presets.base_mainnet,
+        presets.base_sepolia.chain_id => &presets.base_sepolia,
+        else => error.UnsupportedChain,
+    };
+}
+
+pub fn chain_label(chain_id: u64) []const u8 {
+    const presets = base.execution.chainspec.ChainSpec.presets;
+    return switch (chain_id) {
+        presets.ethereum_mainnet.chain_id => "Ethereum mainnet",
+        presets.ethereum_sepolia.chain_id => "Ethereum Sepolia",
+        presets.ethereum_hoodi.chain_id => "Ethereum Hoodi",
+        presets.base_mainnet.chain_id => "Base mainnet",
+        presets.base_sepolia.chain_id => "Base Sepolia",
+        else => "Ethereum chain",
+    };
+}
+
+pub fn parse_chain_id(name: []const u8) !u64 {
+    const presets = base.execution.chainspec.ChainSpec.presets;
+    if (std.mem.eql(u8, name, "ethereum") or std.mem.eql(u8, name, "eth") or
+        std.mem.eql(u8, name, "mainnet") or std.mem.eql(u8, name, "1"))
+    {
+        return presets.ethereum_mainnet.chain_id;
+    }
+    if (std.mem.eql(u8, name, "sepolia") or std.mem.eql(u8, name, "ethereum-sepolia") or
+        std.mem.eql(u8, name, "11155111"))
+    {
+        return presets.ethereum_sepolia.chain_id;
+    }
+    if (std.mem.eql(u8, name, "hoodi") or std.mem.eql(u8, name, "ethereum-hoodi") or
+        std.mem.eql(u8, name, "560048"))
+    {
+        return presets.ethereum_hoodi.chain_id;
+    }
+    if (std.mem.eql(u8, name, "base") or std.mem.eql(u8, name, "base-mainnet") or
+        std.mem.eql(u8, name, "8453"))
+    {
+        return presets.base_mainnet.chain_id;
+    }
+    if (std.mem.eql(u8, name, "base-sepolia") or std.mem.eql(u8, name, "84532")) {
+        return presets.base_sepolia.chain_id;
+    }
+    return error.InvalidArguments;
+}
 
 pub fn read_window(init: std.process.Init, dir: Io.Dir) !Window {
     const raw = try dir.readFileAlloc(init.io, "window.json", init.gpa, .limited(4096));
     defer init.gpa.free(raw);
-    const Parsed = struct { first: u64, count: u32 };
-    const parsed = try std.json.parseFromSlice(Parsed, init.gpa, raw, .{});
+    const Parsed = struct { first: u64, count: u32, chain_id: ?u64 = null };
+    const parsed = try std.json.parseFromSlice(Parsed, init.gpa, raw, .{
+        .ignore_unknown_fields = true,
+    });
     defer parsed.deinit();
     if (parsed.value.count == 0 or parsed.value.count > replay.archive.blocks_max) {
         return error.InvalidArguments;
     }
-    return .{ .first = parsed.value.first, .count = parsed.value.count };
+    return .{
+        .first = parsed.value.first,
+        .count = parsed.value.count,
+        .chain_id = parsed.value.chain_id orelse
+            base.execution.chainspec.ChainSpec.presets.base_mainnet.chain_id,
+    };
 }
 
 pub fn import_blocks(init: std.process.Init, dir: Io.Dir, archive: *Archive, window: Window) !void {
@@ -176,7 +247,7 @@ pub fn import_blocks(init: std.process.Init, dir: Io.Dir, archive: *Archive, win
     const headers = try dir.readFileAlloc(init.io, "headers.json", gpa, .limited(file_bytes_max));
     defer gpa.free(headers);
     try replay.import.add_ancestors(arena_state.allocator(), archive, headers, window.first);
-    archive.chain_id = base.execution.chainspec.ChainSpec.presets.base_mainnet.chain_id;
+    archive.chain_id = window.chain_id;
     var seen: replay.import.Seen = .{};
     defer seen.deinit(gpa);
     var pre_state_root = archive.parent_state_root;
@@ -260,7 +331,7 @@ fn run_main(init: std.process.Init, args: []const []const u8) !u8 {
     };
     const first = base.execution.db.witness.header_number(archive.block_header(0)) catch
         return error.InvalidArchive;
-    try view.header(first, file.len);
+    try view.header(chain_label(archive.chain_id), archive.chain_id, first, file.len);
     return run_archive(init, &archive, &view, recovery_threads);
 }
 
@@ -271,7 +342,7 @@ fn run_archive(
     recovery_threads: u32,
 ) !u8 {
     const gpa = init.gpa;
-    const spec = &base.execution.chainspec.ChainSpec.presets.base_mainnet;
+    const spec = try spec_for_chain(archive.chain_id);
     const replayer = try gpa.create(replay.Replayer);
     defer gpa.destroy(replayer);
     try replayer.init(gpa, spec, archive, replayer_config(archive, recovery_threads));
@@ -378,7 +449,7 @@ pub fn check_archive(
     arena: std.mem.Allocator,
     archive: *const Archive,
 ) !?[]const GapReport {
-    const spec = &base.execution.chainspec.ChainSpec.presets.base_mainnet;
+    const spec = try spec_for_chain(archive.chain_id);
     const replayer = try gpa.create(replay.Replayer);
     defer gpa.destroy(replayer);
     const config = replayer_config(archive, recovery_threads_default());

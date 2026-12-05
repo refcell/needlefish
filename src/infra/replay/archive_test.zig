@@ -65,6 +65,12 @@ fn build(archive: *Archive, chain: *HeaderChain, header_count: u32, blocks: u32)
         try archive.add_account(.{ .address = @splat(1), .info = .{ .nonce = block } });
         try archive.add_account(.{ .address = @splat(2), .info = null });
         try archive.add_slot(.{ .address = @splat(1), .slot = 3, .value = block + 9 });
+        try archive.add_withdrawal(.{
+            .index = block * 2,
+            .validator_index = block + 100,
+            .address = .{ .bytes = @splat(@intCast(block + 3)) },
+            .amount_gwei = 1_000_000 * (block + 1),
+        });
     }
 }
 
@@ -104,6 +110,8 @@ test "replay archive: round trip through body and frame" {
     try testing.expectEqual(@as(u64, 42_000), decoded.block_receipts(1)[1].cumulative_gas_used);
     try testing.expectEqual(@as(?db.AccountInfo, null), decoded.block_accounts(2)[1].info);
     try testing.expectEqual(@as(u256, 11), decoded.block_slots(2)[0].value);
+    try testing.expectEqual(@as(usize, 1), decoded.block_withdrawals(2).len);
+    try testing.expectEqual(@as(u64, 3_000_000), decoded.block_withdrawals(2)[0].amount_gwei);
 
     // Canonical: the decoded archive encodes to the same body.
     const again = try encode_file(allocator, &decoded);
@@ -133,7 +141,7 @@ test "replay archive: the frame rejects corruption and truncation" {
     flipped[20] ^= 1; // Digest.
     try testing.expectError(error.Corrupt, archive_module.decode(allocator, flipped, &out));
     flipped[20] ^= 1;
-    flipped[4] = 3; // Version.
+    flipped[4] = 4; // Version.
     const unsupported = archive_module.decode(allocator, flipped, &out);
     try testing.expectError(error.UnsupportedVersion, unsupported);
     try testing.expectEqual(@as(u32, 0), out.block_count);
@@ -242,35 +250,54 @@ test "replay archive: fuzz decode" {
     try fuzz.run_bytes(&context, fuzz_decode, .{ .iterations = 512, .corpus = &.{valid} });
 }
 
-test "replay archive: version 1 (deflate) frames still decode; version 2 is exact" {
+test "replay archive: v1 (deflate) and v2 (raw) frames still decode; v3 is exact" {
     const allocator = testing.allocator;
     var archive = try Archive.init(allocator, config);
     defer archive.deinit(allocator);
     var chain: HeaderChain = .{};
     try build(&archive, &chain, 4, 2);
-    const body = try archive_module.encode_body(allocator, &archive, witness_config);
-    defer allocator.free(body);
+    const body_v1 = try archive_module.encode_body_version(
+        allocator,
+        &archive,
+        witness_config,
+        archive_module.version_deflate,
+    );
+    defer allocator.free(body_v1);
     var v1: std.Io.Writer.Allocating = .init(allocator);
     defer v1.deinit();
     var prefix: [archive_module.frame_bytes]u8 = undefined;
     @memcpy(prefix[0..4], &archive_module.magic);
     std.mem.writeInt(u32, prefix[4..8], archive_module.version_deflate, .little);
-    std.mem.writeInt(u64, prefix[8..16], body.len, .little);
-    prefix[16..48].* = keccak256(body);
+    std.mem.writeInt(u64, prefix[8..16], body_v1.len, .little);
+    prefix[16..48].* = keccak256(body_v1);
     try v1.writer.writeAll(&prefix);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var compress = try std.compress.flate.Compress.init(&v1.writer, &window, .raw, .level_6);
-    try compress.writer.writeAll(body);
+    try compress.writer.writeAll(body_v1);
     try compress.finish();
     var out = try Archive.init(allocator, config);
     defer out.deinit(allocator);
     try archive_module.decode(allocator, v1.written(), &out);
     try testing.expectEqual(@as(u32, 2), out.block_count);
+    try testing.expectEqual(@as(usize, 0), out.block_withdrawals(0).len);
 
-    const v2 = try encode_file(allocator, &archive);
-    defer allocator.free(v2);
-    try testing.expectEqual(archive_module.frame_bytes + body.len, v2.len);
-    const longer = try std.mem.concat(allocator, u8, &.{ v2, "x" });
+    // Version 2 (raw, no withdrawals).
+    var v2: std.Io.Writer.Allocating = .init(allocator);
+    defer v2.deinit();
+    std.mem.writeInt(u32, prefix[4..8], archive_module.version_raw_v2, .little);
+    try v2.writer.writeAll(&prefix);
+    try v2.writer.writeAll(body_v1);
+    try archive_module.decode(allocator, v2.written(), &out);
+    try testing.expectEqual(@as(u32, 2), out.block_count);
+    try testing.expectEqual(@as(usize, 0), out.block_withdrawals(0).len);
+
+    // Version 3 (raw, with withdrawals).
+    const body_v3 = try archive_module.encode_body(allocator, &archive, witness_config);
+    defer allocator.free(body_v3);
+    const v3 = try encode_file(allocator, &archive);
+    defer allocator.free(v3);
+    try testing.expectEqual(archive_module.frame_bytes + body_v3.len, v3.len);
+    const longer = try std.mem.concat(allocator, u8, &.{ v3, "x" });
     defer allocator.free(longer);
     var rejected = try Archive.init(allocator, config);
     defer rejected.deinit(allocator);
