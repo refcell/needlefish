@@ -1357,6 +1357,37 @@ pub const State = struct {
         return null;
     }
 
+    /// Leaf fast path for Berlin+ warm SSTORE (noop or already-journaled dirty non-zero
+    /// overwrite, 100 gas, 0 refund). Never calls `record` and never fails.
+    pub inline fn warm_sstore_leaf(
+        state: *State,
+        account: *Account,
+        slot_key: u256,
+        value: u256,
+    ) bool {
+        const hot = &state.hot_slots[hot_slot_index(account, slot_key)];
+        if (hot.epoch != state.hot_epoch or hot.account != @intFromPtr(account) or
+            @as(u256, @bitCast(hot.key)) != slot_key)
+        {
+            return false;
+        }
+        const cached = hot.slot.?;
+        assert(cached.epoch == account.storage_epoch);
+        assert(cached.warm_tx == state.tx_id);
+        assert(cached.original_tx == state.tx_id);
+        if (cached.present == value) return true;
+        if (cached.present == cached.original or cached.present == 0 or
+            value == 0 or value == cached.original or
+            cached.journal_epoch != state.checkpoint_epoch)
+        {
+            return false;
+        }
+        cached.present = value;
+        cached.dirty = true;
+        account.dirty = true;
+        return true;
+    }
+
     /// Fast path for Berlin+ warm SSTORE (noop or dirty non-zero overwrite, 100 gas, 0 refund).
     /// Checks the direct-mapped hot slot cache so cold writes pay zero extra hash-map probes.
     pub inline fn warm_sstore_dirty(

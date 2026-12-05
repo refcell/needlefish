@@ -232,17 +232,8 @@ fn divide_handler(
         ) callconv(abi.handler_cc) Exit {
             const b = sp[1];
             if (comptime is_signed) {
-                if (try_signed_div_128_by_64(t0, t1, t2, t3, b, is_mod)) |out| {
-                    return abi.dispatch_limbs(
-                        ctx,
-                        cursor + 1,
-                        sp + 1,
-                        gas,
-                        out[0],
-                        out[1],
-                        out[2],
-                        out[3],
-                    );
+                if (try_signed_div_128_by_64(t0, t1, t2, t3, b, is_mod)) |o| {
+                    return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, o[0], o[1], o[2], o[3]);
                 }
                 return @call(
                     abi.tail_mod,
@@ -253,10 +244,11 @@ fn divide_handler(
             const b_hi: u256 = b >> 64;
             if (b_hi != 0) {
                 if (b & (b - 1) == 0) {
-                    const a = abi.from_limbs(t0, t1, t2, t3);
-                    const shift: u8 = @intCast(@ctz(b));
-                    const res = if (is_mod) a & (b - 1) else a >> shift;
-                    return abi.dispatch_word(ctx, cursor + 1, sp + 1, gas, res);
+                    const o = if (is_mod)
+                        abi.to_limbs(abi.from_limbs(t0, t1, t2, t3) & (b - 1))
+                    else
+                        shr_limbs(t0, t1, t2, t3, @intCast(@ctz(b)));
+                    return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, o[0], o[1], o[2], o[3]);
                 }
                 return @call(
                     abi.tail_mod,
@@ -380,6 +372,171 @@ fn h_clz(
 ) callconv(abi.handler_cc) Exit {
     const res: u64 = @clz(abi.from_limbs(t0, t1, t2, t3));
     return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, res, 0, 0, 0);
+}
+
+inline fn shl_limbs(a0: u64, a1: u64, a2: u64, a3: u64, shift: u8) [4]u64 {
+    const r: u6 = @truncate(shift);
+    const inv_m1: u6 = ~r;
+    const s0 = a0 << r;
+    const s1 = (a1 << r) | ((a0 >> 1) >> inv_m1);
+    const s2 = (a2 << r) | ((a1 >> 1) >> inv_m1);
+    const s3 = (a3 << r) | ((a2 >> 1) >> inv_m1);
+    return switch (@as(u2, @truncate(shift >> 6))) {
+        0 => .{ s0, s1, s2, s3 },
+        1 => .{ 0, s0, s1, s2 },
+        2 => .{ 0, 0, s0, s1 },
+        3 => .{ 0, 0, 0, s0 },
+    };
+}
+
+inline fn shr_limbs(a0: u64, a1: u64, a2: u64, a3: u64, shift: u8) [4]u64 {
+    const r: u6 = @truncate(shift);
+    const inv_m1: u6 = ~r;
+    const s3 = a3 >> r;
+    const s2 = (a2 >> r) | ((a3 << 1) << inv_m1);
+    const s1 = (a1 >> r) | ((a2 << 1) << inv_m1);
+    const s0 = (a0 >> r) | ((a1 << 1) << inv_m1);
+    return switch (@as(u2, @truncate(shift >> 6))) {
+        0 => .{ s0, s1, s2, s3 },
+        1 => .{ s1, s2, s3, 0 },
+        2 => .{ s2, s3, 0, 0 },
+        3 => .{ s3, 0, 0, 0 },
+    };
+}
+
+inline fn sar_limbs(a0: u64, a1: u64, a2: u64, a3: u64, shift: u8) [4]u64 {
+    const r: u6 = @truncate(shift);
+    const inv_m1: u6 = ~r;
+    const fill: u64 = @bitCast(@as(i64, @bitCast(a3)) >> 63);
+    const s3: u64 = @bitCast(@as(i64, @bitCast(a3)) >> r);
+    const s2 = (a2 >> r) | ((a3 << 1) << inv_m1);
+    const s1 = (a1 >> r) | ((a2 << 1) << inv_m1);
+    const s0 = (a0 >> r) | ((a1 << 1) << inv_m1);
+    return switch (@as(u2, @truncate(shift >> 6))) {
+        0 => .{ s0, s1, s2, s3 },
+        1 => .{ s1, s2, s3, fill },
+        2 => .{ s2, s3, fill, fill },
+        3 => .{ s3, fill, fill, fill },
+    };
+}
+
+fn h_shl(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const next_sp = sp + 1;
+    if ((t1 | t2 | t3) != 0 or t0 >= 256) {
+        return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, 0, 0, 0, 0);
+    }
+    const v = abi.to_limbs(sp[1]);
+    const out = shl_limbs(v[0], v[1], v[2], v[3], @intCast(t0));
+    return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, out[0], out[1], out[2], out[3]);
+}
+
+fn h_shr(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const next_sp = sp + 1;
+    if ((t1 | t2 | t3) != 0 or t0 >= 256) {
+        return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, 0, 0, 0, 0);
+    }
+    const v = abi.to_limbs(sp[1]);
+    const out = shr_limbs(v[0], v[1], v[2], v[3], @intCast(t0));
+    return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, out[0], out[1], out[2], out[3]);
+}
+
+fn h_sar(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const next_sp = sp + 1;
+    const v = abi.to_limbs(sp[1]);
+    if ((t1 | t2 | t3) != 0 or t0 >= 256) {
+        const fill: u64 = @bitCast(@as(i64, @bitCast(v[3])) >> 63);
+        return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, fill, fill, fill, fill);
+    }
+    const out = sar_limbs(v[0], v[1], v[2], v[3], @intCast(t0));
+    return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, out[0], out[1], out[2], out[3]);
+}
+
+fn h_byte(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const next_sp = sp + 1;
+    if ((t1 | t2 | t3) != 0 or t0 >= 32) {
+        return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, 0, 0, 0, 0);
+    }
+    const v = abi.to_limbs(sp[1]);
+    const idx: u5 = @intCast(t0);
+    const limb = switch (@as(u2, 3 - @as(u2, @truncate(idx >> 3)))) {
+        0 => v[0],
+        1 => v[1],
+        2 => v[2],
+        3 => v[3],
+    };
+    const bit_shift: u6 = @as(u6, 7 - @as(u3, @truncate(idx))) * 8;
+    return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, (limb >> bit_shift) & 0xff, 0, 0, 0);
+}
+
+fn h_signextend(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const next_sp = sp + 1;
+    const v = abi.to_limbs(sp[1]);
+    if ((t1 | t2 | t3) != 0 or t0 >= 31) {
+        return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, v[0], v[1], v[2], v[3]);
+    }
+    const idx: u5 = @intCast(t0);
+    const q: u2 = @truncate(idx >> 3);
+    const shift: u6 = @as(u6, 7 - @as(u3, @truncate(idx))) * 8;
+    const sel = switch (q) {
+        0 => v[0],
+        1 => v[1],
+        2 => v[2],
+        3 => v[3],
+    };
+    const ext: u64 = @bitCast(@as(i64, @bitCast(sel << shift)) >> shift);
+    const fill: u64 = @bitCast(@as(i64, @bitCast(ext)) >> 63);
+    const out: [4]u64 = switch (q) {
+        0 => .{ ext, fill, fill, fill },
+        1 => .{ v[0], ext, fill, fill },
+        2 => .{ v[0], v[1], ext, fill },
+        3 => .{ v[0], v[1], v[2], ext },
+    };
+    return abi.dispatch_limbs(ctx, cursor + 1, next_sp, gas, out[0], out[1], out[2], out[3]);
 }
 
 fn h_pop(
@@ -789,13 +946,36 @@ fn push_or_op(imm: u64, top: u256) u256 {
 fn push_xor_op(imm: u64, top: u256) u256 {
     return top ^ imm;
 }
-fn push_shl_op(imm: u64, top: u256) u256 {
-    if (imm >= 256) return 0;
-    return top << @intCast(imm);
+fn h_push_shl_1(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const imm = cursor[1].imm;
+    if (imm >= 256) return abi.dispatch_limbs(ctx, cursor + 2, sp, gas, 0, 0, 0, 0);
+    const out = shl_limbs(t0, t1, t2, t3, @intCast(imm));
+    return abi.dispatch_limbs(ctx, cursor + 2, sp, gas, out[0], out[1], out[2], out[3]);
 }
-fn push_shr_op(imm: u64, top: u256) u256 {
-    if (imm >= 256) return 0;
-    return top >> @intCast(imm);
+
+fn h_push_shr_1(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const imm = cursor[1].imm;
+    if (imm >= 256) return abi.dispatch_limbs(ctx, cursor + 2, sp, gas, 0, 0, 0, 0);
+    const out = shr_limbs(t0, t1, t2, t3, @intCast(imm));
+    return abi.dispatch_limbs(ctx, cursor + 2, sp, gas, out[0], out[1], out[2], out[3]);
 }
 fn push_eq_op(imm: u64, top: u256) u256 {
     return @intFromBool(top == imm);
@@ -944,7 +1124,7 @@ fn h_mload(
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
     const mem = &ctx.frame.memory;
-    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32) and t0 + 32 <= mem.len) {
+    if ((t1 | t2 | t3) == 0 and mem.len >= 32 and t0 <= mem.len - 32) {
         const val = primitives.word_from_be(mem.word(t0));
         const limbs = abi.to_limbs(val);
         return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
@@ -956,7 +1136,7 @@ fn h_mload(
     );
 }
 
-fn h_push_mload_1(
+fn push_mload_1_slow(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
@@ -966,24 +1146,50 @@ fn h_push_mload_1(
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
     const off = cursor[1].imm;
     const mem = &ctx.frame.memory;
     var gas = gas_in;
-    if (off > std.math.maxInt(u32)) {
-        @branchHint(.cold);
+    if (off > std.math.maxInt(u32) or !expand_memory(mem, &gas, off + 32)) {
         StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
         return .out_of_gas;
-    }
-    if (off + 32 > mem.len) {
-        @branchHint(.cold);
-        if (!expand_memory(mem, &gas, off + 32)) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
     }
     abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
     const limbs = abi.to_limbs(primitives.word_from_be(mem.word(off)));
     return abi.dispatch_limbs(ctx, cursor + 2, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
+}
+
+fn h_push_mload_1(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const off = cursor[1].imm;
+    const mem = &ctx.frame.memory;
+    if (mem.len >= 32 and off <= mem.len - 32) {
+        abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+        const limbs = abi.to_limbs(primitives.word_from_be(mem.word(off)));
+        return abi.dispatch_limbs(
+            ctx,
+            cursor + 2,
+            sp - 1,
+            gas,
+            limbs[0],
+            limbs[1],
+            limbs[2],
+            limbs[3],
+        );
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&push_mload_1_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
 }
 
 fn mstore_slow(
@@ -1023,7 +1229,7 @@ fn h_mstore(
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
     const mem = &ctx.frame.memory;
-    if ((t1 | t2 | t3) == 0 and t0 <= std.math.maxInt(u32) and t0 + 32 <= mem.len) {
+    if ((t1 | t2 | t3) == 0 and mem.len >= 32 and t0 <= mem.len - 32) {
         primitives.word_to_be(mem.word(t0), sp[1]);
         const next_sp = sp + 2;
         return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
@@ -1035,11 +1241,34 @@ fn h_mstore(
     );
 }
 
-fn h_push_mstore_1(
+fn push_mstore_1_slow(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
     gas_in: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
+    const off = cursor[1].imm;
+    const mem = &ctx.frame.memory;
+    var gas = gas_in;
+    if (off > std.math.maxInt(u32) or !expand_memory(mem, &gas, off + 32)) {
+        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    primitives.word_to_be(mem.word(off), abi.from_limbs(t0, t1, t2, t3));
+    const next_sp = sp + 1;
+    return abi.dispatch_word(ctx, cursor + 2, next_sp, gas, next_sp[0]);
+}
+
+fn h_push_mstore_1(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
     t0: u64,
     t1: u64,
     t2: u64,
@@ -1047,55 +1276,69 @@ fn h_push_mstore_1(
 ) callconv(abi.handler_cc) Exit {
     const off = cursor[1].imm;
     const mem = &ctx.frame.memory;
+    if (mem.len >= 32 and off <= mem.len - 32) {
+        primitives.word_to_be(mem.word(off), abi.from_limbs(t0, t1, t2, t3));
+        const next_sp = sp + 1;
+        return abi.dispatch_word(ctx, cursor + 2, next_sp, gas, next_sp[0]);
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&push_mstore_1_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
+}
+
+fn dup2_mstore_slow(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas_in: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
+    const off = sp[1];
+    const mem = &ctx.frame.memory;
     var gas = gas_in;
     if (off > std.math.maxInt(u32)) {
-        @branchHint(.cold);
         StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
         return .out_of_gas;
     }
-    if (off + 32 > mem.len) {
-        @branchHint(.cold);
-        if (!expand_memory(mem, &gas, off + 32)) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
+    const off64: u64 = @intCast(off);
+    if (!expand_memory(mem, &gas, off64 + 32)) {
+        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
+        return .out_of_gas;
     }
-    primitives.word_to_be(mem.word(off), abi.from_limbs(t0, t1, t2, t3));
-    const next_sp = sp + 1;
-    return abi.dispatch_word(ctx, cursor + 2, next_sp, gas, next_sp[0]);
+    primitives.word_to_be(mem.word(off64), abi.from_limbs(t0, t1, t2, t3));
+    return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, off64, 0, 0, 0);
 }
 
 fn h_dup2_mstore(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
-    gas_in: u64,
+    gas: u64,
     t0: u64,
     t1: u64,
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
-    const off = sp[1];
+    const off = abi.to_limbs(sp[1]);
     const mem = &ctx.frame.memory;
-    var gas = gas_in;
-    if (off > std.math.maxInt(u32)) {
-        @branchHint(.cold);
-        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-        return .out_of_gas;
+    if ((off[1] | off[2] | off[3]) == 0 and mem.len >= 32 and off[0] <= mem.len - 32) {
+        primitives.word_to_be(mem.word(off[0]), abi.from_limbs(t0, t1, t2, t3));
+        return abi.dispatch_limbs(ctx, cursor + 1, sp + 1, gas, off[0], 0, 0, 0);
     }
-    const off64: u64 = @intCast(off);
-    if (off64 + 32 > mem.len) {
-        @branchHint(.cold);
-        if (!expand_memory(mem, &gas, off64 + 32)) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-    }
-    primitives.word_to_be(mem.word(off64), abi.from_limbs(t0, t1, t2, t3));
-    return abi.dispatch_word(ctx, cursor + 1, sp + 1, gas, off);
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&dup2_mstore_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
 }
 
-fn h_mstore8(
+fn mstore8_slow(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
@@ -1105,22 +1348,92 @@ fn h_mstore8(
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
     const mem = &ctx.frame.memory;
     var gas = gas_in;
-    if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32)) {
-        @branchHint(.cold);
+    if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or !expand_memory(mem, &gas, t0 + 1)) {
         StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
         return .out_of_gas;
     }
-    if (t0 + 1 > mem.len) {
-        @branchHint(.cold);
-        if (!expand_memory(mem, &gas, t0 + 1)) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-    }
     mem.bytes.ptr[@intCast(t0)] = @truncate(sp[1]);
     const next_sp = sp + 2;
+    return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
+}
+
+fn h_mstore8(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const mem = &ctx.frame.memory;
+    if ((t1 | t2 | t3) == 0 and t0 < mem.len) {
+        mem.bytes.ptr[@intCast(t0)] = @truncate(sp[1]);
+        const next_sp = sp + 2;
+        return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&mstore8_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
+}
+
+fn mcopy_slow(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas_in: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
+    var gas = gas_in;
+    const dst_w = abi.from_limbs(t0, t1, t2, t3);
+    const src_w = sp[1];
+    const size_w = sp[2];
+    const next_sp = sp + 3;
+    if (dst_w > std.math.maxInt(u32) or src_w > std.math.maxInt(u32) or
+        size_w > std.math.maxInt(u32))
+    {
+        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    const dst: u64 = @intCast(dst_w);
+    const src: u64 = @intCast(src_w);
+    const count: u64 = @intCast(size_w);
+    const end = @max(dst, src) + count;
+    if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
+        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    const copy_gas = gas_mod.copy_cost(count);
+    if (gas < copy_gas) {
+        StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    gas -= copy_gas;
+    const bytes = ctx.frame.memory.bytes;
+    const n: usize = @intCast(count);
+    const dst_slice = bytes[@intCast(dst)..][0..n];
+    const src_slice = bytes[@intCast(src)..][0..n];
+    if (dst + count <= src or src + count <= dst) {
+        @memcpy(dst_slice, src_slice);
+    } else if (n <= 64) {
+        var tmp: [64]u8 = undefined;
+        @memcpy(tmp[0..n], src_slice);
+        @memcpy(dst_slice, tmp[0..n]);
+    } else if (dst <= src) {
+        std.mem.copyForwards(u8, dst_slice, src_slice);
+    } else {
+        std.mem.copyBackwards(u8, dst_slice, src_slice);
+    }
     return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
 }
 
@@ -1128,56 +1441,38 @@ fn h_mcopy(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
-    gas_in: u64,
+    gas: u64,
     t0: u64,
     t1: u64,
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
-    var gas = gas_in;
-    const dst_w = abi.from_limbs(t0, t1, t2, t3);
-    const src_w = sp[1];
-    const size_w = sp[2];
-    const next_sp = sp + 3;
-    if (size_w != 0) {
-        if (dst_w > std.math.maxInt(u32) or src_w > std.math.maxInt(u32) or
-            size_w > std.math.maxInt(u32))
-        {
-            @branchHint(.cold);
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        const dst: u64 = @intCast(dst_w);
-        const src: u64 = @intCast(src_w);
-        const count: u64 = @intCast(size_w);
-        const end = @max(dst, src) + count;
-        if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        const copy_gas = gas_mod.copy_cost(count);
-        if (gas < copy_gas) {
-            StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        gas -= copy_gas;
-        const bytes = ctx.frame.memory.bytes;
-        const n: usize = @intCast(count);
-        const dst_slice = bytes[@intCast(dst)..][0..n];
-        const src_slice = bytes[@intCast(src)..][0..n];
-        if (dst + count <= src or src + count <= dst) {
-            @memcpy(dst_slice, src_slice);
-        } else if (n <= 64) {
-            var tmp: [64]u8 = undefined;
-            @memcpy(tmp[0..n], src_slice);
-            @memcpy(dst_slice, tmp[0..n]);
-        } else if (dst <= src) {
-            std.mem.copyForwards(u8, dst_slice, src_slice);
-        } else {
-            std.mem.copyBackwards(u8, dst_slice, src_slice);
-        }
+    if (sp[2] == 0) {
+        const next_sp = sp + 3;
+        return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
     }
-    return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&mcopy_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
+}
+
+fn calldataload_slow(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
+    var word: [32]u8 = undefined;
+    memory_mod.copy_padded(&word, ctx.frame.input, abi.from_limbs(t0, t1, t2, t3));
+    const limbs = abi.to_limbs(primitives.word_from_be(&word));
+    return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
 }
 
 fn h_calldataload(
@@ -1191,20 +1486,21 @@ fn h_calldataload(
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
     const input = ctx.frame.input;
-    const in_bounds = (t1 | t2 | t3) == 0 and t0 < input.len and
-        input.len - @as(usize, @intCast(t0)) >= 32;
-    const val: u256 = if (in_bounds)
-        primitives.word_from_be(input[@intCast(t0)..][0..32])
-    else blk: {
-        var word: [32]u8 = undefined;
-        memory_mod.copy_padded(&word, input, abi.from_limbs(t0, t1, t2, t3));
-        break :blk primitives.word_from_be(&word);
-    };
-    const limbs = abi.to_limbs(val);
-    return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
+    if ((t1 | t2 | t3) == 0 and input.len >= 32 and t0 <= input.len - 32) {
+        const limbs = abi.to_limbs(primitives.word_from_be(input[@intCast(t0)..][0..32]));
+        return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
+    }
+    if ((t1 | t2 | t3) != 0 or t0 >= input.len) {
+        return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, 0, 0, 0, 0);
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&calldataload_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
 }
 
-fn h_keccak256(
+fn keccak256_slow(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
@@ -1214,15 +1510,11 @@ fn h_keccak256(
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
     var gas = gas_in;
     const size_w = sp[1];
     const next_sp = sp + 1;
-    if (size_w == 0) {
-        const empty = primitives.b256_to_u256(crypto.keccak.empty_digest);
-        return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, empty);
-    }
     if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
-        @branchHint(.cold);
         StackView.init(sp, t0, t1, t2, t3).flush(ctx.frame, gas);
         return .out_of_gas;
     }
@@ -1240,23 +1532,61 @@ fn h_keccak256(
     }
     gas -= hash_gas;
     const data = mem.slice(t0, size);
-    const evm = ctx.evm;
-    const word: u256 = if (comptime crypto.keccak.arm64.supported) blk: {
-        if (evm.keccak_memo.entries.len == 0) {
-            if (size == 32) {
-                var out: u256 = undefined;
-                _ = crypto.keccak.arm64.hash_word_32(data[0..32], &out);
-                break :blk out;
+    const word = primitives.b256_to_u256(ctx.evm.keccak_memo.hash(data));
+    return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, word);
+}
+
+fn h_keccak256(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    const size_w = sp[1];
+    const next_sp = sp + 1;
+    if (size_w == 0) {
+        const empty = primitives.b256_to_u256(crypto.keccak.empty_digest);
+        return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, empty);
+    }
+    if (comptime crypto.keccak.arm64.supported) {
+        const mem = &ctx.frame.memory;
+        if ((t1 | t2 | t3) == 0 and ctx.evm.keccak_memo.entries.len == 0) {
+            if (size_w == 32 and mem.len >= 32 and t0 <= mem.len - 32 and
+                gas >= gas_mod.keccak256_word)
+            {
+                _ = crypto.keccak.arm64.hash_word_32(mem.word(t0), &sp[0]);
+                return abi.dispatch_word(
+                    ctx,
+                    cursor + 1,
+                    next_sp,
+                    gas - gas_mod.keccak256_word,
+                    sp[0],
+                );
             }
-            if (size == 64) {
-                var out: u256 = undefined;
-                _ = crypto.keccak.arm64.hash_word_64(data[0..64], &out);
-                break :blk out;
+            if (size_w == 64 and mem.len >= 64 and t0 <= mem.len - 64 and
+                gas >= gas_mod.keccak256_word * 2)
+            {
+                const data: *const [64]u8 = @ptrCast(mem.bytes.ptr + @as(usize, @intCast(t0)));
+                _ = crypto.keccak.arm64.hash_word_64(data, &sp[0]);
+                return abi.dispatch_word(
+                    ctx,
+                    cursor + 1,
+                    next_sp,
+                    gas - gas_mod.keccak256_word * 2,
+                    sp[0],
+                );
             }
         }
-        break :blk primitives.b256_to_u256(evm.keccak_memo.hash(data));
-    } else primitives.b256_to_u256(evm.keccak_memo.hash(data));
-    return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, word);
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&keccak256_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
 }
 
 // ------------------------------------------------------------------ pure env / frame info
@@ -1339,14 +1669,49 @@ fn push_u256_env(comptime getter: fn (*const ExecCtx) u256) HandlerFn {
     }.run;
 }
 
-fn get_address(c: *const ExecCtx) u256 {
-    return primitives.address_to_u256(c.frame.address);
+inline fn address_to_limbs(addr: primitives.Address) [4]u64 {
+    const hi: u64 = std.mem.readInt(u32, addr[0..4], .big);
+    const mid: u64 = std.mem.readInt(u64, addr[4..12], .big);
+    const lo: u64 = std.mem.readInt(u64, addr[12..20], .big);
+    return .{ lo, mid, hi, 0 };
 }
-fn get_origin(c: *const ExecCtx) u256 {
-    return primitives.address_to_u256(c.evm.tx.origin);
+
+fn push_addr_env(comptime getter: fn (*const ExecCtx) primitives.Address) HandlerFn {
+    return &struct {
+        fn run(
+            ctx: *ExecCtx,
+            cursor: [*]const Item,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            const limbs = address_to_limbs(getter(ctx));
+            return abi.dispatch_limbs(
+                ctx,
+                cursor + 1,
+                sp - 1,
+                gas,
+                limbs[0],
+                limbs[1],
+                limbs[2],
+                0,
+            );
+        }
+    }.run;
 }
-fn get_caller(c: *const ExecCtx) u256 {
-    return primitives.address_to_u256(c.frame.caller);
+
+fn get_address(c: *const ExecCtx) primitives.Address {
+    return c.frame.address;
+}
+fn get_origin(c: *const ExecCtx) primitives.Address {
+    return c.evm.tx.origin;
+}
+fn get_caller(c: *const ExecCtx) primitives.Address {
+    return c.frame.caller;
 }
 fn get_callvalue(c: *const ExecCtx) u256 {
     return c.frame.value;
@@ -1363,8 +1728,8 @@ fn get_gasprice(c: *const ExecCtx) u256 {
 fn get_returndatasize(c: *const ExecCtx) u64 {
     return c.evm.return_len;
 }
-fn get_coinbase(c: *const ExecCtx) u256 {
-    return primitives.address_to_u256(c.evm.block.coinbase);
+fn get_coinbase(c: *const ExecCtx) primitives.Address {
+    return c.evm.block.coinbase;
 }
 fn get_timestamp(c: *const ExecCtx) u64 {
     return c.evm.block.timestamp;
@@ -1410,7 +1775,7 @@ fn h_blobhash(
     return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
 }
 
-fn output_handler(comptime exit: Exit) HandlerFn {
+fn output_slow(comptime exit: Exit) HandlerFn {
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1422,16 +1787,11 @@ fn output_handler(comptime exit: Exit) HandlerFn {
             t2: u64,
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
+            @branchHint(.cold);
             var gas = gas_in;
             const size_w = sp[1];
             const next_sp = sp + 2;
             const s = StackView{ .sp = next_sp, .tos = next_sp[0] };
-            if (size_w == 0) {
-                ctx.frame.output_offset = 0;
-                ctx.frame.output_size = 0;
-                s.flush(ctx.frame, gas);
-                return exit;
-            }
             if ((t1 | t2 | t3) != 0 or t0 > std.math.maxInt(u32) or
                 size_w > std.math.maxInt(u32))
             {
@@ -1440,7 +1800,7 @@ fn output_handler(comptime exit: Exit) HandlerFn {
             }
             const size: u64 = @intCast(size_w);
             const end = t0 + size;
-            if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
+            if (!expand_memory(&ctx.frame.memory, &gas, end)) {
                 s.flush(ctx.frame, gas);
                 return .out_of_gas;
             }
@@ -1448,6 +1808,48 @@ fn output_handler(comptime exit: Exit) HandlerFn {
             ctx.frame.output_size = size;
             s.flush(ctx.frame, gas);
             return exit;
+        }
+    }.run;
+}
+
+fn output_handler(comptime exit: Exit) HandlerFn {
+    const slow = output_slow(exit);
+    return &struct {
+        fn run(
+            ctx: *ExecCtx,
+            cursor: [*]const Item,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            const size_w = sp[1];
+            const next_sp = sp + 2;
+            if (size_w == 0) {
+                ctx.frame.output_offset = 0;
+                ctx.frame.output_size = 0;
+                const s = StackView{ .sp = next_sp, .tos = next_sp[0] };
+                s.flush(ctx.frame, gas);
+                return exit;
+            }
+            const sl = abi.to_limbs(size_w);
+            if ((t1 | t2 | t3 | sl[1] | sl[2] | sl[3]) == 0 and
+                t0 <= std.math.maxInt(u32) and sl[0] <= std.math.maxInt(u32) and
+                t0 + sl[0] <= ctx.frame.memory.len)
+            {
+                ctx.frame.output_offset = t0;
+                ctx.frame.output_size = sl[0];
+                const s = StackView{ .sp = next_sp, .tos = next_sp[0] };
+                s.flush(ctx.frame, gas);
+                return exit;
+            }
+            return @call(
+                abi.tail_mod,
+                abi.outlined(slow),
+                .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+            );
         }
     }.run;
 }
@@ -1535,7 +1937,7 @@ fn h_blockhash(
     return abi.dispatch_limbs(ctx, cursor + 1, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3]);
 }
 
-fn copy_source_handler(comptime is_code: bool) HandlerFn {
+fn copy_source_slow(comptime is_code: bool) HandlerFn {
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1547,39 +1949,64 @@ fn copy_source_handler(comptime is_code: bool) HandlerFn {
             t2: u64,
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
+            @branchHint(.cold);
             var gas = gas_in;
             const mem_off = abi.from_limbs(t0, t1, t2, t3);
             const src_off = sp[1];
             const size_w = sp[2];
             const next_sp = sp + 3;
             const s = StackView{ .sp = next_sp, .tos = next_sp[0] };
-            if (size_w != 0) {
-                if (mem_off > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
-                    s.flush(ctx.frame, gas);
-                    return .out_of_gas;
-                }
-                const m_off: u64 = @intCast(mem_off);
-                const size: u64 = @intCast(size_w);
-                const end = m_off + size;
-                if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
-                    s.flush(ctx.frame, gas);
-                    return .out_of_gas;
-                }
-                const copy_gas = gas_mod.copy_cost(size);
-                if (gas < copy_gas) {
-                    s.flush(ctx.frame, gas);
-                    return .out_of_gas;
-                }
-                gas -= copy_gas;
-                const src = if (is_code) ctx.code_ptr[0..ctx.code_len] else ctx.frame.input;
-                memory_mod.copy_padded(ctx.frame.memory.slice(m_off, size), src, src_off);
+            if (mem_off > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
+                s.flush(ctx.frame, gas);
+                return .out_of_gas;
             }
+            const m_off: u64 = @intCast(mem_off);
+            const size: u64 = @intCast(size_w);
+            const end = m_off + size;
+            if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
+                s.flush(ctx.frame, gas);
+                return .out_of_gas;
+            }
+            const copy_gas = gas_mod.copy_cost(size);
+            if (gas < copy_gas) {
+                s.flush(ctx.frame, gas);
+                return .out_of_gas;
+            }
+            gas -= copy_gas;
+            const src = if (is_code) ctx.code_ptr[0..ctx.code_len] else ctx.frame.input;
+            memory_mod.copy_padded(ctx.frame.memory.slice(m_off, size), src, src_off);
             return abi.dispatch_next(ctx, cursor + 1, s, gas);
         }
     }.run;
 }
 
-fn h_returndatacopy(
+fn copy_source_handler(comptime is_code: bool) HandlerFn {
+    const slow = copy_source_slow(is_code);
+    return &struct {
+        fn run(
+            ctx: *ExecCtx,
+            cursor: [*]const Item,
+            sp: [*]u256,
+            gas: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (sp[2] == 0) {
+                const next_sp = sp + 3;
+                return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
+            }
+            return @call(
+                abi.tail_mod,
+                abi.outlined(slow),
+                .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+            );
+        }
+    }.run;
+}
+
+fn returndatacopy_slow(
     ctx: *ExecCtx,
     cursor: [*]const Item,
     sp: [*]u256,
@@ -1589,6 +2016,7 @@ fn h_returndatacopy(
     t2: u64,
     t3: u64,
 ) callconv(abi.handler_cc) Exit {
+    @branchHint(.cold);
     var gas = gas_in;
     const mem_off = abi.from_limbs(t0, t1, t2, t3);
     const src_off = sp[1];
@@ -1600,28 +2028,47 @@ fn h_returndatacopy(
         s.flush(ctx.frame, gas);
         return .return_data_out_of_bounds;
     }
-    if (size_w != 0) {
-        if (mem_off > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
-            s.flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        const m_off: u64 = @intCast(mem_off);
-        const size: u64 = @intCast(size_w);
-        const end = m_off + size;
-        if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
-            s.flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        const copy_gas = gas_mod.copy_cost(size);
-        if (gas < copy_gas) {
-            s.flush(ctx.frame, gas);
-            return .out_of_gas;
-        }
-        gas -= copy_gas;
-        const start: usize = @intCast(src_off);
-        @memcpy(ctx.frame.memory.slice(m_off, size), data[start..][0..@intCast(size)]);
+    if (mem_off > std.math.maxInt(u32) or size_w > std.math.maxInt(u32)) {
+        s.flush(ctx.frame, gas);
+        return .out_of_gas;
     }
+    const m_off: u64 = @intCast(mem_off);
+    const size: u64 = @intCast(size_w);
+    const end = m_off + size;
+    if (end > ctx.frame.memory.len and !expand_memory(&ctx.frame.memory, &gas, end)) {
+        s.flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    const copy_gas = gas_mod.copy_cost(size);
+    if (gas < copy_gas) {
+        s.flush(ctx.frame, gas);
+        return .out_of_gas;
+    }
+    gas -= copy_gas;
+    const start: usize = @intCast(src_off);
+    @memcpy(ctx.frame.memory.slice(m_off, size), data[start..][0..@intCast(size)]);
     return abi.dispatch_next(ctx, cursor + 1, s, gas);
+}
+
+fn h_returndatacopy(
+    ctx: *ExecCtx,
+    cursor: [*]const Item,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(abi.handler_cc) Exit {
+    if (sp[2] == 0 and sp[1] <= ctx.evm.return_len) {
+        const next_sp = sp + 3;
+        return abi.dispatch_word(ctx, cursor + 1, next_sp, gas, next_sp[0]);
+    }
+    return @call(
+        abi.tail_mod,
+        abi.outlined(&returndatacopy_slow),
+        .{ ctx, cursor, sp, gas, t0, t1, t2, t3 },
+    );
 }
 
 fn log_handler(comptime topics_count: u8) HandlerFn {
@@ -1803,7 +2250,7 @@ fn fill_arith_env(comptime fork: Fork, ops: *[256]HandlerFn) void {
     ops[op.ADDMOD] = ternary_handler(interpreter.addmod);
     ops[op.MULMOD] = ternary_handler(interpreter.mulmod);
     ops[op.EXP] = bridge_sync(fork, op.EXP);
-    ops[op.SIGNEXTEND] = binary_handler(interpreter.signextend);
+    ops[op.SIGNEXTEND] = h_signextend;
     ops[op.LT] = binary_handler(interpreter.lt);
     ops[op.GT] = binary_handler(interpreter.gt);
     ops[op.SLT] = binary_handler(interpreter.slt);
@@ -1814,16 +2261,16 @@ fn fill_arith_env(comptime fork: Fork, ops: *[256]HandlerFn) void {
     ops[op.OR] = binary_handler(interpreter.bit_or);
     ops[op.XOR] = binary_handler(interpreter.bit_xor);
     ops[op.NOT] = h_not;
-    ops[op.BYTE] = binary_handler(interpreter.byte);
-    ops[op.SHL] = binary_handler(interpreter.shl);
-    ops[op.SHR] = binary_handler(interpreter.shr);
-    ops[op.SAR] = binary_handler(interpreter.sar);
+    ops[op.BYTE] = h_byte;
+    ops[op.SHL] = h_shl;
+    ops[op.SHR] = h_shr;
+    ops[op.SAR] = h_sar;
     ops[op.CLZ] = h_clz;
     ops[op.KECCAK256] = h_keccak256;
-    ops[op.ADDRESS] = push_u256_env(get_address);
+    ops[op.ADDRESS] = push_addr_env(get_address);
     ops[op.BALANCE] = bridge_sync(fork, op.BALANCE);
-    ops[op.ORIGIN] = push_u256_env(get_origin);
-    ops[op.CALLER] = push_u256_env(get_caller);
+    ops[op.ORIGIN] = push_addr_env(get_origin);
+    ops[op.CALLER] = push_addr_env(get_caller);
     ops[op.CALLVALUE] = push_u256_env(get_callvalue);
     ops[op.CALLDATALOAD] = h_calldataload;
     ops[op.CALLDATASIZE] = push_u64_env(get_calldatasize);
@@ -1837,7 +2284,7 @@ fn fill_arith_env(comptime fork: Fork, ops: *[256]HandlerFn) void {
     ops[op.RETURNDATACOPY] = h_returndatacopy;
     ops[op.EXTCODEHASH] = bridge_sync(fork, op.EXTCODEHASH);
     ops[op.BLOCKHASH] = h_blockhash;
-    ops[op.COINBASE] = push_u256_env(get_coinbase);
+    ops[op.COINBASE] = push_addr_env(get_coinbase);
     ops[op.TIMESTAMP] = push_u64_env(get_timestamp);
     ops[op.NUMBER] = push_u64_env(get_number);
     const randao = if (fork.at_least(.merge)) get_prevrandao else get_difficulty;
@@ -1850,9 +2297,9 @@ fn fill_arith_env(comptime fork: Fork, ops: *[256]HandlerFn) void {
     ops[op.BLOBBASEFEE] = push_u256_env(get_blobbasefee);
 }
 
-/// Fast native SSTORE for Berlin+ (handles warm noop and dirty non-zero overwrites inline).
-fn sstore_handler(comptime fork: Fork) HandlerFn {
-    if (comptime !fork.at_least(.berlin)) return bridge_sync(fork, op.SSTORE);
+/// Outlined Berlin+ SSTORE slow path: handles first-checkpoint dirty journal or full sync.
+fn sstore_slow(comptime fork: Fork) HandlerFn {
+    const sync = bridge_sync(fork, op.SSTORE);
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1864,43 +2311,66 @@ fn sstore_handler(comptime fork: Fork) HandlerFn {
             t2: u64,
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
+            @branchHint(.cold);
             if (!ctx.frame.is_static and gas_in > gas_mod.call_stipend) {
                 const key = abi.from_limbs(t0, t1, t2, t3);
-                const val = sp[1];
-                const done = ctx.evm.state.warm_sstore_dirty(ctx.frame.account, key, val) catch
+                const done = ctx.evm.state.warm_sstore_dirty(ctx.frame.account, key, sp[1]) catch
                     return .fatal;
                 if (done) {
                     const next_sp = sp + 2;
-                    const limbs = abi.to_limbs(next_sp[0]);
-                    return abi.dispatch_limbs(
+                    return abi.dispatch_word(
                         ctx,
                         cursor + 1,
                         next_sp,
                         gas_in - gas_mod.warm_storage_read,
-                        limbs[0],
-                        limbs[1],
-                        limbs[2],
-                        limbs[3],
+                        next_sp[0],
                     );
                 }
             }
-            const s = StackView.init(sp, t0, t1, t2, t3);
-            s.flush(ctx.frame, gas_in);
-            ctx.frame.tco_cursor = cursor + 1;
-            if (interpreter.execute_downward(fork, op.SSTORE, ctx.frame, ctx.evm)) |halt| {
-                return halt;
+            return @call(
+                abi.tail_mod,
+                abi.outlined(sync),
+                .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
+            );
+        }
+    }.run;
+}
+
+/// Fast native SSTORE for Berlin+ (leaf warm noop / already-journaled dirty overwrite).
+fn sstore_handler(comptime fork: Fork) HandlerFn {
+    if (comptime !fork.at_least(.berlin)) return bridge_sync(fork, op.SSTORE);
+    const slow = sstore_slow(fork);
+    return &struct {
+        fn run(
+            ctx: *ExecCtx,
+            cursor: [*]const Item,
+            sp: [*]u256,
+            gas_in: u64,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(abi.handler_cc) Exit {
+            if (!ctx.frame.is_static and gas_in > gas_mod.call_stipend and
+                ctx.evm.state.warm_sstore_leaf(
+                    ctx.frame.account,
+                    abi.from_limbs(t0, t1, t2, t3),
+                    sp[1],
+                ))
+            {
+                const next_sp = sp + 2;
+                return abi.dispatch_word(
+                    ctx,
+                    cursor + 1,
+                    next_sp,
+                    gas_in - gas_mod.warm_storage_read,
+                    next_sp[0],
+                );
             }
-            const next_sp = ctx.frame.fast_sp;
-            const limbs = abi.to_limbs(next_sp[0]);
-            return abi.dispatch_limbs(
-                ctx,
-                cursor + 1,
-                next_sp,
-                ctx.frame.gas,
-                limbs[0],
-                limbs[1],
-                limbs[2],
-                limbs[3],
+            return @call(
+                abi.tail_mod,
+                abi.outlined(slow),
+                .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
             );
         }
     }.run;
@@ -1909,6 +2379,7 @@ fn sstore_handler(comptime fork: Fork) HandlerFn {
 /// Fast inline leaf STATICCALL for Berlin+ (skips frame loop on warm leaf callees).
 fn staticcall_handler(comptime fork: Fork) HandlerFn {
     if (comptime !fork.at_least(.berlin)) return bridge_sync(fork, op.STATICCALL);
+    const sync = bridge_sync(fork, op.STATICCALL);
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1937,14 +2408,11 @@ fn staticcall_handler(comptime fork: Fork) HandlerFn {
                     0,
                 );
             }
-            const s = StackView.init(sp, t0, t1, t2, t3);
-            s.flush(ctx.frame, gas_in);
-            ctx.frame.tco_cursor = cursor + 1;
-            if (interpreter.execute_downward(fork, op.STATICCALL, ctx.frame, ctx.evm)) |halt| {
-                return halt;
-            }
-            const next_sp = ctx.frame.fast_sp;
-            return abi.dispatch_word(ctx, cursor + 1, next_sp, ctx.frame.gas, next_sp[0]);
+            return @call(
+                abi.tail_mod,
+                abi.outlined(sync),
+                .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
+            );
         }
     }.run;
 }
@@ -1952,6 +2420,7 @@ fn staticcall_handler(comptime fork: Fork) HandlerFn {
 /// Fast inline empty-target DELEGATECALL for Berlin+ (skips frame suspend/resume).
 fn delegatecall_handler(comptime fork: Fork) HandlerFn {
     if (comptime !fork.at_least(.berlin)) return bridge_sync(fork, op.DELEGATECALL);
+    const sync = bridge_sync(fork, op.DELEGATECALL);
     return &struct {
         fn run(
             ctx: *ExecCtx,
@@ -1979,14 +2448,11 @@ fn delegatecall_handler(comptime fork: Fork) HandlerFn {
                     0,
                 );
             }
-            const s = StackView.init(sp, t0, t1, t2, t3);
-            s.flush(ctx.frame, gas_in);
-            ctx.frame.tco_cursor = cursor + 1;
-            if (interpreter.execute_downward(fork, op.DELEGATECALL, ctx.frame, ctx.evm)) |halt| {
-                return halt;
-            }
-            const next_sp = ctx.frame.fast_sp;
-            return abi.dispatch_word(ctx, cursor + 1, next_sp, ctx.frame.gas, next_sp[0]);
+            return @call(
+                abi.tail_mod,
+                abi.outlined(sync),
+                .{ ctx, cursor, sp, gas_in, t0, t1, t2, t3 },
+            );
         }
     }.run;
 }
@@ -2060,8 +2526,8 @@ pub fn table_for(comptime fork: Fork) HandlerTable {
         .push_and_1 = push_binop_1(push_and_op),
         .push_or_1 = push_binop_1(push_or_op),
         .push_xor_1 = push_binop_1(push_xor_op),
-        .push_shl_1 = push_binop_1(push_shl_op),
-        .push_shr_1 = push_binop_1(push_shr_op),
+        .push_shl_1 = h_push_shl_1,
+        .push_shr_1 = h_push_shr_1,
         .push_eq_1 = push_binop_1(push_eq_op),
         .push_lt_1 = push_binop_1(push_lt_op),
         .push_gt_1 = push_binop_1(push_gt_op),
@@ -2078,4 +2544,40 @@ pub fn table_for(comptime fork: Fork) HandlerTable {
         .swap1_jump = h_swap1_jump,
         .swap2_swap1 = h_swap2_swap1,
     };
+}
+
+test "tco_handlers: limb shifts, byte, signextend, and address_to_limbs match reference" {
+    var prng = std.Random.DefaultPrng.init(0x51a7_7e57);
+    const rng = prng.random();
+    const edge_shifts = [_]u8{
+        0, 1, 7, 8, 31, 32, 63, 64, 65, 96, 127, 128, 160, 191, 192, 224, 255,
+    };
+    for (0..64) |_| {
+        const val = rng.int(u256);
+        const l = abi.to_limbs(val);
+        for (edge_shifts) |sh| {
+            const s_shl = shl_limbs(l[0], l[1], l[2], l[3], sh);
+            const s_shr = shr_limbs(l[0], l[1], l[2], l[3], sh);
+            const s_sar = sar_limbs(l[0], l[1], l[2], l[3], sh);
+            try std.testing.expectEqual(
+                interpreter.shl(sh, val),
+                abi.from_limbs(s_shl[0], s_shl[1], s_shl[2], s_shl[3]),
+            );
+            try std.testing.expectEqual(
+                interpreter.shr(sh, val),
+                abi.from_limbs(s_shr[0], s_shr[1], s_shr[2], s_shr[3]),
+            );
+            try std.testing.expectEqual(
+                interpreter.sar(sh, val),
+                abi.from_limbs(s_sar[0], s_sar[1], s_sar[2], s_sar[3]),
+            );
+        }
+        var addr: primitives.Address = undefined;
+        rng.bytes(&addr);
+        const al = address_to_limbs(addr);
+        try std.testing.expectEqual(
+            primitives.address_to_u256(addr),
+            abi.from_limbs(al[0], al[1], al[2], al[3]),
+        );
+    }
 }
