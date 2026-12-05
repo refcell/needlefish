@@ -7,10 +7,12 @@ const mem_mod = @import("mem.zig");
 const ctx_mod = @import("context.zig");
 const analysis = @import("analysis.zig");
 const arm64_codegen = @import("arm64_codegen.zig");
+const x86_64_codegen = @import("x86_64_codegen.zig");
 const gas_mod = @import("../gas.zig");
 const Fork = @import("../fork.zig").Fork;
 
-pub const native_supported = mem_mod.supported and builtin.cpu.arch == .aarch64;
+pub const native_supported = mem_mod.supported and
+    (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64);
 
 pub const Program = struct {
     mem: mem_mod.ExecMemory,
@@ -47,7 +49,8 @@ pub fn compile_program_with_slab(
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
     if (!try analysis.analyze(allocator, code, shapes, &an)) return null;
-    var cg = arm64_codegen.Codegen.init(
+    const Backend = if (builtin.cpu.arch == .aarch64) arm64_codegen else x86_64_codegen;
+    var cg = Backend.Codegen.init(
         allocator,
         code,
         shapes,

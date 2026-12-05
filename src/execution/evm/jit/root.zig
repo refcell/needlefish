@@ -11,6 +11,12 @@ pub const arm64_lower = @import("arm64_lower.zig");
 pub const arm64_ops = @import("arm64_ops.zig");
 pub const arm64_fast = @import("arm64_fast.zig");
 pub const arm64_codegen = @import("arm64_codegen.zig");
+pub const x86_64_emit = @import("x86_64_emit.zig");
+pub const x86_64_vstack = @import("x86_64_vstack.zig");
+pub const x86_64_lower = @import("x86_64_lower.zig");
+pub const x86_64_ops = @import("x86_64_ops.zig");
+pub const x86_64_fast = @import("x86_64_fast.zig");
+pub const x86_64_codegen = @import("x86_64_codegen.zig");
 pub const helpers = @import("helpers.zig");
 pub const cache = @import("cache.zig");
 

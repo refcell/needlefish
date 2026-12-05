@@ -422,10 +422,12 @@ fn h_keccak256(ctx: *JitContext) callconv(.c) u32 {
     ctx.gas_remaining -= @intCast(word_gas);
     const data = ctx.memory_ptr[@intCast(off)..][0..@intCast(size)];
     const evm = host_of(ctx).evm;
-    if (comptime crypto.keccak.arm64.supported) {
+    const has_fast_keccak = comptime (crypto.keccak.arm64.supported or
+        crypto.keccak.x86_64.supported);
+    if (comptime has_fast_keccak) {
         if (evm.keccak_memo.entries.len == 0) {
-            if (size == 32) return crypto.keccak.arm64.hash_word_32(data[0..32], &ctx.stack_ptr[0]);
-            if (size == 64) return crypto.keccak.arm64.hash_word_64(data[0..64], &ctx.stack_ptr[0]);
+            if (size == 32) return h_keccak_word_32(data.ptr, &ctx.stack_ptr[0]);
+            if (size == 64) return h_keccak_word_64(data.ptr, &ctx.stack_ptr[0]);
         }
     }
     ctx.stack_ptr[0] = primitives.b256_to_u256(evm.keccak_memo.hash(data));
@@ -433,11 +435,23 @@ fn h_keccak256(ctx: *JitContext) callconv(.c) u32 {
 }
 
 fn h_keccak_word_32(input: [*]const u8, out: *u256) callconv(.c) u32 {
-    return crypto.keccak.arm64.hash_word_32(input[0..32], out);
+    if (comptime crypto.keccak.arm64.supported) {
+        return crypto.keccak.arm64.hash_word_32(input[0..32], out);
+    }
+    if (comptime crypto.keccak.x86_64.supported) {
+        return crypto.keccak.x86_64.hash_word_32(input[0..32], out);
+    }
+    unreachable;
 }
 
 fn h_keccak_word_64(input: [*]const u8, out: *u256) callconv(.c) u32 {
-    return crypto.keccak.arm64.hash_word_64(input[0..64], out);
+    if (comptime crypto.keccak.arm64.supported) {
+        return crypto.keccak.arm64.hash_word_64(input[0..64], out);
+    }
+    if (comptime crypto.keccak.x86_64.supported) {
+        return crypto.keccak.x86_64.hash_word_64(input[0..64], out);
+    }
+    unreachable;
 }
 
 // ------------------------------------------------------------------ fork-specific host
@@ -693,8 +707,16 @@ pub fn helpers_for(comptime fork: Fork) RuntimeHelpers {
         .calldataload = &h_calldataload,
         .ret = &h_ret,
         .keccak256 = &h_keccak256,
-        .keccak_word_32 = if (comptime crypto.keccak.arm64.supported) &h_keccak_word_32 else null,
-        .keccak_word_64 = if (comptime crypto.keccak.arm64.supported) &h_keccak_word_64 else null,
+        .keccak_word_32 = if (comptime crypto.keccak.arm64.supported or
+            crypto.keccak.x86_64.supported)
+            &h_keccak_word_32
+        else
+            null,
+        .keccak_word_64 = if (comptime crypto.keccak.arm64.supported or
+            crypto.keccak.x86_64.supported)
+            &h_keccak_word_64
+        else
+            null,
         .sload = sload_fn(fork),
         .sstore = sstore_fn(fork),
         .host_op = host_op_fn(fork),
