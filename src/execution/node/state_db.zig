@@ -144,6 +144,15 @@ pub const StateDb = struct {
         db.* = undefined;
     }
 
+    /// Resets committed state, overlay, changeset, and undo ring while retaining capacity.
+    pub fn clear(db: *StateDb) void {
+        db.state.clear();
+        db.overlay.discard();
+        db.changeset.clear();
+        db.clear_undo();
+        assert(db.undo_depth() == 0);
+    }
+
     /// The evm `Database` over committed state.
     pub fn database(db: *StateDb) evm.state.Database {
         return db_module.evm_backend.database(db.state);

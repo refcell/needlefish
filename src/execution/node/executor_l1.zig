@@ -324,8 +324,8 @@ pub fn validate_block_body(
     if (is_paris and block.body.ommers.count != 0) return error.TooManyOmmers;
     if (block.body.ommers.count > max_ommers) return error.TooManyOmmers;
 
-    const ommers_hash = block.body.ommers.hash();
-    if (!ommers_hash.eql(block.header.ommers_hash)) return error.InvalidOmmersHash;
+    const ommers_digest = hash_ommers(block.body.ommers.payload);
+    if (!ommers_digest.eql(block.header.ommers_hash)) return error.InvalidOmmersHash;
 
     const tx_root = consensus.block.transactions_root(block.body.transactions, scratch);
     if (!tx_root.eql(block.header.transactions_root)) return error.InvalidTransactionsRoot;
@@ -339,6 +339,21 @@ pub fn validate_block_body(
     } else {
         if (block.body.withdrawals != null) return error.InvalidWithdrawalsRoot;
     }
+}
+
+fn hash_ommers(payload: []const u8) B256 {
+    const rlp = @import("../../common/rlp/root.zig");
+    var header_buf: [9]u8 = undefined;
+    var encoder = rlp.Encoder.init(&header_buf);
+    encoder.list_header(payload.len);
+    const prefix = encoder.written();
+    assert(prefix.len >= 1 and prefix.len <= header_buf.len);
+    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    hasher.update(prefix);
+    hasher.update(payload);
+    var out: B256 = undefined;
+    hasher.final(&out.bytes);
+    return out;
 }
 
 const testing = std.testing;

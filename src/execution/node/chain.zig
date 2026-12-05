@@ -1406,6 +1406,7 @@ pub fn env_of(child: *const Header) executor_module.BlockEnv {
         .parent_hash = child.parent_hash.bytes,
         .parent_beacon_block_root = if (child.parent_beacon_block_root) |r| r.bytes else null,
         .excess_blob_gas = child.excess_blob_gas,
+        .difficulty = child.difficulty,
     };
 }
 

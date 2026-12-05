@@ -105,9 +105,9 @@ pub const Upgrade = enum(u8) {
     everest,
 };
 
-const pre_merge_fork_count = @typeInfo(PreMergeFork).@"enum".field_names.len;
-const ethereum_fork_count = @typeInfo(EthereumFork).@"enum".field_names.len;
-const blob_fork_count = @typeInfo(BlobFork).@"enum".field_names.len;
+pub const pre_merge_fork_count = @typeInfo(PreMergeFork).@"enum".field_names.len;
+pub const ethereum_fork_count = @typeInfo(EthereumFork).@"enum".field_names.len;
+pub const blob_fork_count = @typeInfo(BlobFork).@"enum".field_names.len;
 const upgrade_count = @typeInfo(Upgrade).@"enum".field_names.len;
 
 /// Activation block numbers (pre-merge) or timestamps (post-merge); `null` means never.

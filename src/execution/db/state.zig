@@ -350,6 +350,21 @@ pub const State = struct {
         self.* = undefined;
     }
 
+    /// Resets in-memory tables, codes, block hashes, and trie while keeping all allocations.
+    pub fn clear(self: *State) void {
+        assert(self.disk == null);
+        self.account_table.clearRetainingCapacity();
+        self.storage_table.clearRetainingCapacity();
+        self.code_table.clearRetainingCapacity();
+        self.code_arena_len = 0;
+        self.code_bytes_total = 0;
+        self.codes_in_tables = 0;
+        self.block_hashes = @splat(.{ .number = 0, .hash = @splat(0), .valid = false });
+        self.state_trie.clear();
+        self.trie_stale = false;
+        assert(self.account_table.count() == 0 and self.storage_table.count() == 0);
+    }
+
     pub fn basic(self: *const State, address: Address) ?AccountInfo {
         if (self.disk) |disk| {
             const record = disk.account(disk.context, &node.keccak256(&address)) orelse

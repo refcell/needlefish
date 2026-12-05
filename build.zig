@@ -133,6 +133,14 @@ fn add_vector_tools(
         .description = "Run state tests: zig build statetest -- <file-or-dir>",
     });
 
+    // EEST / ethereum/tests BlockchainTests runner (vectors from `just vectors`).
+    _ = add_tool(b, base, target, optimize, .{
+        .name = "blockchaintest",
+        .path = "src/execution/node/blockchain_test_main.zig",
+        .step = "blockchaintest",
+        .description = "Run blockchain tests: zig build blockchaintest -- <file-or-dir>",
+    });
+
     // Real chain blocks, one transaction at a time on its prestateTracer pre-state.
     _ = add_tool(b, base, target, optimize, .{
         .name = "txcheck",
