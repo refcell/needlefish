@@ -18,6 +18,7 @@ const g1 = @import("g1.zig");
 const g2 = @import("g2.zig");
 const G1Affine = g1.G1Affine;
 const G2Affine = g2.G2Affine;
+const arm64_asm = @import("arm64_asm.zig");
 
 /// Signed binary digits of 6x + 2, least significant first.
 const ate_loop_naf = [65]i2{
@@ -82,9 +83,13 @@ fn double_step(state: *Accumulator, degenerate: *bool) Line {
     const h = state.y.add(state.z).square().sub(b.add(c));
     const i = e.sub(b);
     const j = state.x.square();
-    const e_squared = e.square();
     state.x = a.mul(b.sub(f));
-    state.y = g.square().sub(e_squared.double().add(e_squared));
+    state.y = if (comptime arm64_asm.supported)
+        arm64_asm.fp2_sqr_sub_3sqr(g, e)
+    else blk: {
+        const e_squared = e.square();
+        break :blk g.square().sub(e_squared.double().add(e_squared));
+    };
     state.z = b.mul(h);
     if (state.z.is_zero()) degenerate.* = true;
     return .{ .c0 = h.neg(), .c1 = j.double().add(j), .c2 = i };
@@ -101,10 +106,16 @@ fn add_step(state: *Accumulator, q: G2Affine, degenerate: *bool) Line {
     const g = state.x.mul(d);
     const h = e.add(f).sub(g.double());
     state.x = lambda.mul(h);
-    state.y = theta.mul(g.sub(h)).sub(e.mul(state.y));
+    state.y = if (comptime arm64_asm.supported)
+        arm64_asm.fp2_mul_sub(theta, g.sub(h), e, state.y)
+    else
+        theta.mul(g.sub(h)).sub(e.mul(state.y));
     state.z = state.z.mul(e);
     if (state.z.is_zero()) degenerate.* = true;
-    const j = theta.mul(q.x).sub(lambda.mul(q.y));
+    const j = if (comptime arm64_asm.supported)
+        arm64_asm.fp2_mul_sub(theta, q.x, lambda, q.y)
+    else
+        theta.mul(q.x).sub(lambda.mul(q.y));
     return .{ .c0 = lambda, .c1 = theta.neg(), .c2 = j };
 }
 

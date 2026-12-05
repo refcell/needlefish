@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Fp = @import("fp.zig").Fp;
 
 const arm64_u256 = @import("../arm64_u256.zig");
+const arm64_asm = @import("arm64_asm.zig");
 pub const Fp2 = struct {
     c0: Fp,
     c1: Fp,
@@ -60,6 +61,7 @@ pub const Fp2 = struct {
 
         pub inline fn reduce(w: Wide) Fp2 {
             assert(w.c0 < Fp.modulus_wide and w.c1 < Fp.modulus_wide);
+            if (comptime arm64_asm.supported) return arm64_asm.fp2_reduce(&w);
             return .{
                 .c0 = Fp.reduce_wide_u512(w.c0),
                 .c1 = Fp.reduce_wide_u512(w.c1),
@@ -112,17 +114,20 @@ pub const Fp2 = struct {
 
     /// Karatsuba with lazy reduction: three u512 products, two Montgomery reductions.
     pub fn mul(a: Fp2, b: Fp2) Fp2 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp2_mul(a, b);
         return mul_wide(a, b).reduce();
     }
 
     /// Complex squaring: two base-field multiplications.
     pub fn square(a: Fp2) Fp2 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp2_sqr(a);
         const product = Fp.mul_fast4(a.c0, a.c1);
         const c0 = Fp.mul_fast4(Fp.add_fast4(a.c0, a.c1), Fp.sub_fast4(a.c0, a.c1));
         return .{ .c0 = c0, .c1 = Fp.double_fast4(product) };
     }
 
     pub inline fn mul_by_fp(a: Fp2, b: Fp) Fp2 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp2_mul_fp(a, b);
         return .{ .c0 = Fp.mul_fast4(a.c0, b), .c1 = Fp.mul_fast4(a.c1, b) };
     }
 

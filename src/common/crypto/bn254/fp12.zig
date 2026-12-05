@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Fp2 = @import("fp2.zig").Fp2;
 const Fp6 = @import("fp6.zig").Fp6;
+const arm64_asm = @import("arm64_asm.zig");
 
 pub const Fp12 = struct {
     c0: Fp6,
@@ -38,6 +39,7 @@ pub const Fp12 = struct {
     }
 
     pub fn mul(a: Fp12, b: Fp12) Fp12 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul(a, b);
         const t0 = a.c0.mul(b.c0);
         const t1 = a.c1.mul(b.c1);
         const cross = a.c0.add(a.c1).mul(b.c0.add(b.c1));
@@ -46,6 +48,7 @@ pub const Fp12 = struct {
 
     /// Complex squaring: two Fp6 multiplications.
     pub fn square(a: Fp12) Fp12 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_square(a);
         const product = a.c0.mul(a.c1);
         const mixed = a.c0.add(a.c1).mul(a.c0.add(a.c1.mul_by_nonresidue()));
         const c0 = mixed.sub(product).sub(product.mul_by_nonresidue());
@@ -68,6 +71,7 @@ pub const Fp12 = struct {
 
     /// Product with a sparse line d0 + d3 w + d4 v w (a D-type twist line).
     pub fn mul_by_034(a: Fp12, d0: Fp2, d3: Fp2, d4: Fp2) Fp12 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_by_034(a, d0, d3, d4);
         const t0 = a.c0.mul_by_fp2(d0);
         const t1 = a.c1.mul_by_01(d3, d4);
         const cross = a.c0.add(a.c1).mul_by_01(d0.add(d3), d4);
@@ -77,6 +81,7 @@ pub const Fp12 = struct {
     /// Product of two sparse D-type Miller lines: (a0 + (a3 + a4 v) w)(b0 + (b3 + b4 v) w).
     /// Six Fp2 multiplications; the resulting element has `c1.c2 == 0`.
     pub fn mul_lines(a0: Fp2, a3: Fp2, a4: Fp2, b0: Fp2, b3: Fp2, b4: Fp2) Fp12 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_lines(a0, a3, a4, b0, b3, b4);
         const t0 = a0.mul(b0);
         const t3 = a3.mul(b3);
         const t4 = a4.mul(b4);
@@ -92,6 +97,7 @@ pub const Fp12 = struct {
     /// Product with a line pair whose `b.c1.c2 == 0` (17 Fp2 multiplications vs 18 full).
     pub fn mul_by_01234(a: Fp12, b: Fp12) Fp12 {
         assert(b.c1.c2.is_zero());
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_by_01234(a, b);
         const t0 = a.c0.mul(b.c0);
         const t1 = a.c1.mul_by_01(b.c1.c0, b.c1.c1);
         const b_sum: Fp6 = .{
@@ -120,6 +126,7 @@ pub const Fp12 = struct {
 
     /// Granger-Scott squaring, valid only in the cyclotomic subgroup.
     pub fn cyclotomic_square(a: Fp12) Fp12 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp12_cyclotomic_square(a);
         const z0 = a.c0.c0;
         const z4 = a.c0.c1;
         const z3 = a.c0.c2;

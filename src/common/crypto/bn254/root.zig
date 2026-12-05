@@ -15,6 +15,7 @@ pub const g2 = @import("g2.zig");
 pub const pairing = @import("pairing.zig");
 pub const precompile = @import("precompile.zig");
 pub const vectors = @import("vectors.zig");
+pub const arm64_asm = @import("arm64_asm.zig");
 
 pub const Error = precompile.Error;
 pub const precompile_bn254_add = precompile.precompile_bn254_add;

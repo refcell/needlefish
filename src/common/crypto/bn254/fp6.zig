@@ -4,6 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Fp = @import("fp.zig").Fp;
 const Fp2 = @import("fp2.zig").Fp2;
+const arm64_asm = @import("arm64_asm.zig");
 
 pub const Fp6 = struct {
     c0: Fp2,
@@ -73,6 +74,7 @@ pub const Fp6 = struct {
 
     /// Karatsuba over three coefficients: six lazy Fp2 products, six Fp Montgomery reductions.
     pub fn mul(a: Fp6, b: Fp6) Fp6 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul(a, b);
         const t0 = Fp2.mul_wide(a.c0, b.c0);
         const t1 = Fp2.mul_wide(a.c1, b.c1);
         const t2 = Fp2.mul_wide(a.c2, b.c2);
@@ -110,6 +112,7 @@ pub const Fp6 = struct {
     /// Product with the sparse element b0 + b1 v using lazy Fp2 accumulation
     /// (five Fp2 Karatsuba products, only six base-field Montgomery reductions).
     pub fn mul_by_01(a: Fp6, b0: Fp2, b1: Fp2) Fp6 {
+        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul_by_01(a, b0, b1);
         const t0 = Fp2.mul_wide(a.c0, b0);
         const t1 = Fp2.mul_wide(a.c1, b1);
         const c0 = t0.add(Fp2.mul_wide(a.c2, b1.mul_by_nonresidue())).reduce();
