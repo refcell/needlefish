@@ -247,6 +247,7 @@ fn validate_env(comptime fork: Fork, evm: *const Evm, tx: *const TxEnv) EnvValid
         return .{ .invalid = .gas_cap_exceeded };
     }
     if (tx.chain_id) |chain_id| {
+        if (fork.before(.spurious_dragon)) return .{ .invalid = .chain_id_mismatch };
         if (chain_id != evm.config.chain_id) return .{ .invalid = .chain_id_mismatch };
     }
     if (!tx.disable_block_gas_limit and tx.gas_limit > evm.block.gas_limit) {

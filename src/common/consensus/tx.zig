@@ -444,6 +444,16 @@ pub const Envelope = union(TxType) {
 
     /// The sender. Rejects high-s signatures (EIP-2). Deposits report `from`.
     pub fn recover_sender(envelope: Envelope, recoverer: Recoverer) ?Address {
+        return envelope.recover_sender_for_fork(recoverer, false);
+    }
+
+    /// The sender. When `allow_high_s` is true (Frontier, pre-EIP-2), high-s legacy
+    /// signatures are accepted; typed transactions and Homestead+ always enforce low-s.
+    pub fn recover_sender_for_fork(
+        envelope: Envelope,
+        recoverer: Recoverer,
+        allow_high_s: bool,
+    ) ?Address {
         switch (envelope) {
             .deposit => |tx| return tx.from,
             .eip8130 => |signed| return signed.recover_sender(recoverer),
@@ -451,7 +461,8 @@ pub const Envelope = union(TxType) {
             else => {},
         }
         const sig = envelope.signature().?;
-        if (!sig.is_low_s()) return null;
+        const permit_high_s = allow_high_s and envelope == .legacy;
+        if (!permit_high_s and !sig.is_low_s()) return null;
         return recoverer(envelope.signing_hash().?, sig);
     }
 

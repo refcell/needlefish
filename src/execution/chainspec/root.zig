@@ -149,6 +149,11 @@ pub const ChainSpec = struct {
     /// Activation timestamp for post-quantum transactions (0x7a) and EIP-8355 precompiles
     /// (0x12..0x14); `null` means disabled.
     post_quantum_time: ?u64 = null,
+    /// EIP-6110 deposit contract address (L1 Prague+). Mainnet and Hoodi share the canonical
+    /// address; Sepolia overrides it.
+    deposit_contract_address: [20]u8 = presets.mainnet_deposit_contract_address,
+    /// Require EIP-7002/7251 system contracts to be deployed in Prague+ blocks (real L1 chains).
+    require_system_contracts: bool = false,
 
     pub const presets = @import("presets.zig");
 

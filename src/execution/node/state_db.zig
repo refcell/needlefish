@@ -213,6 +213,22 @@ pub const StateDb = struct {
         evm_state.code_store_len = 0;
     }
 
+    /// Computes the state root of `evm_state` applied on top of committed state without
+    /// mutating `evm_state` or pushing undo history. Used for pre-Byzantium receipt roots.
+    pub fn intermediate_root(db: *StateDb, evm_state: *const evm.State) Error!Hash {
+        assert(db.overlay.base == db.state);
+        assert(db.overlay.accounts.count() == 0);
+        errdefer db.overlay.discard();
+        try db_module.evm_backend.commit_evm(evm_state, &db.overlay);
+        _ = try db.overlay.commit(&db.changeset);
+        const computed = db.root() catch |err| {
+            db.state.unwind(&db.changeset) catch {};
+            return err;
+        };
+        try db.state.unwind(&db.changeset);
+        return computed;
+    }
+
     /// `commit` for a block given as writes in hashed key space (no preimages), on a
     /// disk-mode state: the writes become a hashed changeset (old values read by trie key,
     /// `overlay.build_hashed_changeset`), which is applied (`State.apply`) and saved for
@@ -516,6 +532,25 @@ const Prng = @import("../../testing/prng.zig").Prng;
 test "state_db: rollback restores previous roots" {
     var prng = Prng.init(0x5d);
     for (0..32) |_| try rollback_scenario(&prng);
+}
+
+test "state_db: intermediate_root matches committed root without mutating db" {
+    var db = try StateDb.init(testing.allocator, small_config());
+    defer db.deinit(testing.allocator);
+    const before = try db.root();
+    var state = try evm.State.init(testing.allocator, db.database(), small_limits);
+    defer state.deinit(testing.allocator);
+    state.begin_transaction();
+    const account = try state.load(test_address(1));
+    try state.set_balance(account, 42);
+    try state.touch(account);
+    state.finalize_transaction(.frontier);
+    const intermediate = try db.intermediate_root(&state);
+    try testing.expect(!std.mem.eql(u8, &before, &intermediate));
+    try testing.expectEqualSlices(u8, &before, &(try db.root()));
+    try testing.expectEqual(@as(u32, 0), db.undo_depth());
+    try db.commit(&state);
+    try testing.expectEqualSlices(u8, &intermediate, &(try db.root()));
 }
 
 fn fuzz_rollback(_: void, smith: *testing.Smith) anyerror!void {

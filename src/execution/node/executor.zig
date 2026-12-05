@@ -23,6 +23,7 @@ const chainspec = @import("../chainspec/root.zig");
 const payload = @import("../payload/root.zig");
 const StateDb = @import("state_db.zig").StateDb;
 const op_rules = @import("executor_op.zig");
+const l1_rules = @import("executor_l1.zig");
 const base_time = @import("base_time.zig");
 const senders_module = @import("senders.zig");
 
@@ -31,6 +32,7 @@ const Hash = [32]u8;
 const Envelope = consensus.Envelope;
 const Receipt = consensus.Receipt;
 const TxEnv = evm.transaction.TxEnv;
+pub const Ommer = l1_rules.Ommer;
 
 pub const system_address: Address = hex20("fffffffffffffffffffffffffffffffffffffffe");
 pub const beacon_roots_address: Address = hex20("000f3df6d732807ef1319fb7b8bb8522d0beac02");
@@ -105,6 +107,10 @@ pub const BlockEnv = struct {
     /// An RPC block override of the blob base fee (BLOBBASEFEE), else derived from
     /// `excess_blob_gas`.
     blob_base_fee: ?u256 = null,
+    /// Pre-merge block difficulty (DIFFICULTY opcode prior to Paris/Merge).
+    difficulty: u256 = 0,
+    /// Pre-merge ommer headers (beneficiary + number) for mining rewards.
+    ommers: []const Ommer = &.{},
 };
 
 /// A stateless backend could not read or update state (details stay in the backend).
@@ -119,6 +125,9 @@ pub const Backend = struct {
     commit: *const fn (context: *anyopaque, state: *evm.State) BackendError!void,
     /// The state root after the last commit.
     root: *const fn (context: *anyopaque) BackendError!Hash,
+    /// Optional pre-Byzantium intermediate state root (does not commit or mutate `state`).
+    intermediate_root: ?*const fn (context: *anyopaque, state: *const evm.State) BackendError!Hash =
+        null,
 
     pub fn of_state_db(db: *StateDb) Backend {
         return .{
@@ -126,6 +135,7 @@ pub const Backend = struct {
             .database = db.database(),
             .commit = state_db_commit,
             .root = state_db_root,
+            .intermediate_root = state_db_intermediate_root,
         };
     }
 
@@ -137,6 +147,11 @@ pub const Backend = struct {
     fn state_db_root(context: *anyopaque) BackendError!Hash {
         const db: *StateDb = @ptrCast(@alignCast(context));
         return db.root();
+    }
+
+    fn state_db_intermediate_root(context: *anyopaque, state: *const evm.State) BackendError!Hash {
+        const db: *StateDb = @ptrCast(@alignCast(context));
+        return db.intermediate_root(state);
     }
 };
 
@@ -150,6 +165,8 @@ pub const Error = evm.evm.Error || BackendError || base_time.TransitionError || 
     BlobGasExceeded,
     TxTypeNotSupported,
     SystemCallFailed,
+    SystemContractEmpty,
+    InvalidDepositLog,
 };
 
 pub const Executed = struct {
@@ -416,7 +433,7 @@ pub const Executor = struct {
         const given = executor.given_senders;
         if (given) |senders| assert(senders.len == transactions.len);
         const recovered = given == null and executor.recovery_pool != null and
-            transactions.len > 1;
+            transactions.len > 1 and building.fork != .frontier;
         // The pool runs one job: a prefetch for other transactions retires first.
         if (!recovered) executor.cancel_prefetch();
         const pipeline = if (recovered) executor.pipeline_for(transactions) else undefined;
@@ -456,7 +473,7 @@ pub const Executor = struct {
     pub fn begin_block(executor: *Executor, block: *const BlockEnv) Error!Building {
         try executor.fit_state(block.gas_limit);
         executor.arena.reset();
-        const fork = evm_fork(executor.spec.spec_at(block.timestamp));
+        const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         errdefer executor.abort_block();
         executor.set_block_env(block);
         try executor.pre_block_calls(fork, block);
@@ -485,6 +502,13 @@ pub const Executor = struct {
         building.fees += result.fees;
         var receipt = result.receipt;
         receipt.cumulative_gas_used = building.gas_used;
+        if (building.fork.before(.byzantium)) {
+            if (executor.backend.intermediate_root) |compute| {
+                receipt.post_state = .{
+                    .bytes = try compute(executor.backend.context, executor.state),
+                };
+            }
+        }
         bloom_or(&building.logs_bloom, &receipt.logs_bloom);
         building.receipts[building.count] = receipt;
         building.senders[building.count] = result.sender;
@@ -501,9 +525,14 @@ pub const Executor = struct {
         errdefer executor.abort_block();
         const phases = &executor.last_phases;
         const start_ns = executor.phase_now();
-        const requests = try executor.finish_changes(building.fork, withdrawals);
-        const post_ns = executor.phase_now();
         const receipts = building.receipts[0..building.count];
+        const requests = try executor.finish_changes(
+            building.block,
+            building.fork,
+            receipts,
+            withdrawals,
+        );
+        const post_ns = executor.phase_now();
         const receipts_root_hash = try executor.receipts_root(receipts);
         const receipts_ns = executor.phase_now();
         try executor.backend.commit(executor.backend.context, executor.state);
@@ -529,12 +558,23 @@ pub const Executor = struct {
     /// The post-transaction state changes of a block: withdrawals and (L1) requests.
     fn finish_changes(
         executor: *Executor,
+        block: *const BlockEnv,
         fork: evm.Fork,
+        receipts: []const Receipt,
         withdrawals: ?[]const payload.Withdrawal,
     ) Error![]const []const u8 {
+        if (executor.spec.mode == .l1 and fork.before(.merge)) {
+            try l1_rules.apply_block_rewards(
+                executor.state,
+                fork,
+                block.number,
+                block.beneficiary,
+                block.ommers,
+            );
+        }
         if (withdrawals) |list| try executor.apply_withdrawals(fork, list);
         if (executor.spec.mode != .l1) return &.{};
-        return executor.post_block_requests(fork);
+        return executor.post_block_requests(fork, receipts);
     }
 
     /// Runs a block like `execute_block` but commits nothing: the block's changes stay in
@@ -557,7 +597,12 @@ pub const Executor = struct {
             try executor.apply(&building, raw);
         }
         executor.invalid_index = null;
-        _ = try executor.finish_changes(building.fork, withdrawals);
+        _ = try executor.finish_changes(
+            building.block,
+            building.fork,
+            building.receipts[0..building.count],
+            withdrawals,
+        );
         assert(building.count == transactions.len);
     }
 
@@ -810,7 +855,7 @@ pub const Executor = struct {
     /// EIP-7825 per-transaction cap (as reth caps its RPC call gas), so a call without
     /// `gas` is never rejected as `gas_cap_exceeded`.
     pub fn default_call_gas(executor: *const Executor, block: *const BlockEnv) u64 {
-        const fork = evm_fork(executor.spec.spec_at(block.timestamp));
+        const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         const cap = evm.transaction.tx_gas_limit_cap;
         const result = if (fork.at_least(.osaka)) @min(block.gas_limit, cap) else block.gas_limit;
         assert(result <= block.gas_limit);
@@ -826,7 +871,7 @@ pub const Executor = struct {
     /// Runs `call` in `block` without discarding its changes: fee-free unless `validate`.
     pub fn session_call(executor: *Executor, block: *const BlockEnv, call: Call) Error!SessionCall {
         executor.set_block_env(block);
-        const fork = evm_fork(executor.spec.spec_at(block.timestamp));
+        const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         const caller = try executor.state.load(call.from);
         const tx: TxEnv = .{
             .tx_type = call_type(&call),
@@ -889,7 +934,7 @@ pub const Executor = struct {
         executor.set_block_env(&free_block);
         var call = call_in;
         if (call.prepare) |prepare| prepare.run(prepare.context, executor.state, &call);
-        const fork = evm_fork(executor.spec.spec_at(block.timestamp));
+        const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         const caller = try executor.state.load(call.from);
         const tx: TxEnv = .{
             .tx_type = call_type(&call),
@@ -964,7 +1009,7 @@ pub const Executor = struct {
         defer executor.state.database = saved;
         defer executor.abort_block();
         executor.set_block_env(block);
-        const fork = evm_fork(executor.spec.spec_at(block.timestamp));
+        const fork = evm_fork(executor.spec.spec_at_block(block.number, block.timestamp));
         const tx = eip8130_env(call.signed, call.envelope);
         const request: evm.eip8130_simulate.Request = .{ .from = call.from, .mode = call.mode };
         const simulated = switch (fork) {
@@ -1033,6 +1078,7 @@ pub const Executor = struct {
             .timestamp = block.timestamp,
             .gas_limit = block.gas_limit,
             .base_fee = block.base_fee_override orelse block.base_fee,
+            .difficulty = block.difficulty,
             .prevrandao = block.prev_randao,
             .blob_base_fee = blob_base_fee,
             .op = op_rules.context(executor.spec, block.timestamp),
@@ -1075,7 +1121,7 @@ pub const Executor = struct {
         var tx = if (envelope == .eip8130)
             eip8130_env(&envelope.eip8130, raw)
         else
-            try executor.tx_env(envelope, raw);
+            try executor.tx_env(fork, envelope, raw);
         // One FastLZ pass serves the Fjord L1 data fee and the Jovian DA footprint.
         if (op) |context| {
             if (envelope != .deposit and context.upgrade.at_least(.fjord)) {
@@ -1084,7 +1130,7 @@ pub const Executor = struct {
             }
         }
         const deposit_gas_exempt = envelope == .deposit and !op.?.upgrade.at_least(.regolith);
-        if (gas_used + tx.gas_limit > block.gas_limit and !deposit_gas_exempt) {
+        if (gas_used +| tx.gas_limit > block.gas_limit and !deposit_gas_exempt) {
             return error.BlockGasExceeded;
         }
         const blob_gas = try executor.blob_gas_of(block, &tx, raw, blob_gas_used);
@@ -1133,11 +1179,12 @@ pub const Executor = struct {
             if (blob_gas_used +| footprint > block.gas_limit) return error.BlobGasExceeded;
             return footprint;
         }
-        const blob_gas = @as(u64, tx.blob_hashes.len) * gas_per_blob;
+        const blob_gas = std.math.mul(u64, tx.blob_hashes.len, gas_per_blob) catch
+            return error.BlobGasExceeded;
         if (blob_gas == 0) return 0;
         const params = executor.spec.blob_params_at(block.timestamp) orelse
             return error.TxTypeNotSupported;
-        if (blob_gas_used + blob_gas > params.max_blob_gas()) return error.BlobGasExceeded;
+        if (blob_gas_used +| blob_gas > params.max_blob_gas()) return error.BlobGasExceeded;
         return blob_gas;
     }
 
@@ -1159,10 +1206,14 @@ pub const Executor = struct {
     }
 
     /// Inline sender recovery, timed into `last_phases` under a `phase_clock`.
-    fn recover_sender(executor: *Executor, envelope: Envelope) ?primitives.Address {
+    fn recover_sender(
+        executor: *Executor,
+        envelope: Envelope,
+        allow_high_s: bool,
+    ) ?primitives.Address {
         assert(envelope != .deposit);
         const start_ns = executor.phase_now();
-        const sender = envelope.recover_sender(executor.recoverer);
+        const sender = envelope.recover_sender_for_fork(executor.recoverer, allow_high_s);
         executor.last_phases.recovery_ns += executor.phase_now() -| start_ns;
         return sender;
     }
@@ -1174,10 +1225,16 @@ pub const Executor = struct {
     }
 
     /// Converts a decoded envelope into the evm's transaction environment.
-    fn tx_env(executor: *Executor, envelope: Envelope, raw: []const u8) Error!TxEnv {
+    fn tx_env(
+        executor: *Executor,
+        fork: evm.Fork,
+        envelope: Envelope,
+        raw: []const u8,
+    ) Error!TxEnv {
         if (envelope == .deposit) return executor.deposit_env(envelope.deposit);
         const sender = executor.known_sender orelse
-            executor.recover_sender(envelope) orelse return error.InvalidTransaction;
+            executor.recover_sender(envelope, fork == .frontier) orelse
+            return error.InvalidTransaction;
         var tx: TxEnv = .{
             .tx_type = @fromBackingInt(@intCast(@backingInt(envelope.tx_type()))),
             .caller = sender.bytes,
@@ -1328,27 +1385,44 @@ pub const Executor = struct {
     ) Error!void {
         executor.state.begin_transaction();
         for (withdrawals) |w| {
-            if (w.amount_gwei == 0) continue;
             const account = try executor.state.load(w.address.bytes);
-            const amount = @as(u256, w.amount_gwei) * 1_000_000_000;
-            try executor.state.set_balance(account, account.info.balance + amount);
+            if (w.amount_gwei != 0) {
+                const amount = @as(u256, w.amount_gwei) * 1_000_000_000;
+                try executor.state.set_balance(account, account.info.balance + amount);
+            }
             try executor.state.touch(account);
         }
         finalize(executor.state, fork);
     }
 
-    /// EIP-7002 withdrawal and EIP-7251 consolidation requests (Prague+). Deposit
-    /// requests (EIP-6110) need a deposit contract, which the dev chain does not have.
-    fn post_block_requests(executor: *Executor, fork: evm.Fork) Error![]const []const u8 {
+    /// Prague+ EIP-7685 execution requests: EIP-6110 deposit logs (`0x00`), EIP-7002
+    /// withdrawal requests (`0x01`), and EIP-7251 consolidation requests (`0x02`).
+    fn post_block_requests(
+        executor: *Executor,
+        fork: evm.Fork,
+        receipts: []const Receipt,
+    ) Error![]const []const u8 {
         if (!fork.at_least(.prague)) return &.{};
-        const out = try executor.alloc([]const u8, 2);
+        const out = try executor.alloc([]const u8, 3);
         var count: usize = 0;
+        const deposits = try l1_rules.extract_deposit_requests(
+            executor.arena.allocator(),
+            receipts,
+            executor.spec.deposit_contract_address,
+        );
+        if (deposits) |deposit_request| {
+            out[count] = deposit_request;
+            count += 1;
+        }
         const sources = [_]struct { u8, Address }{
             .{ 0x01, withdrawal_request_address },
             .{ 0x02, consolidation_request_address },
         };
         for (sources) |source| {
-            const data = try executor.system_call(fork, source[1], &.{}) orelse continue;
+            const data = try executor.system_call(fork, source[1], &.{}) orelse {
+                if (executor.spec.require_system_contracts) return error.SystemContractEmpty;
+                continue;
+            };
             if (data.len == 0) continue;
             const request = try executor.alloc(u8, data.len + 1);
             request[0] = source[0];
@@ -1489,4 +1563,5 @@ pub fn evm_fork(spec: chainspec.Spec) evm.Fork {
 
 test {
     _ = @import("executor_test.zig");
+    _ = l1_rules;
 }

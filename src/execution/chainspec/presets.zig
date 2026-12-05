@@ -138,6 +138,7 @@ pub const ethereum_mainnet: ChainSpec = .{
     .base_fee_params = BaseFeeParams.ethereum,
     .base_fee_params_canyon = BaseFeeParams.ethereum,
     .gas_limit = 36_000_000,
+    .require_system_contracts = true,
 };
 
 /// Ethereum Sepolia testnet (chain id 11155111).
@@ -174,6 +175,8 @@ pub const ethereum_sepolia: ChainSpec = .{
     .base_fee_params = BaseFeeParams.ethereum,
     .base_fee_params_canyon = BaseFeeParams.ethereum,
     .gas_limit = 36_000_000,
+    .deposit_contract_address = sepolia_deposit_contract_address,
+    .require_system_contracts = true,
 };
 
 /// Ethereum Hoodi testnet (chain id 560048): Cancun active at genesis.
@@ -194,4 +197,15 @@ pub const ethereum_hoodi: ChainSpec = .{
     .base_fee_params = BaseFeeParams.ethereum,
     .base_fee_params_canyon = BaseFeeParams.ethereum,
     .gas_limit = 36_000_000,
+    .require_system_contracts = true,
+};
+
+pub const mainnet_deposit_contract_address: [20]u8 = .{
+    0x00, 0x00, 0x00, 0x00, 0x21, 0x9a, 0xb5, 0x40, 0x35, 0x6c,
+    0xbb, 0x83, 0x9c, 0xbe, 0x05, 0x30, 0x3d, 0x77, 0x05, 0xfa,
+};
+
+pub const sepolia_deposit_contract_address: [20]u8 = .{
+    0x7f, 0x02, 0xc3, 0xe3, 0xc9, 0x8b, 0x13, 0x30, 0x55, 0xb8,
+    0xb3, 0x48, 0xb2, 0xac, 0x62, 0x56, 0x69, 0xed, 0x29, 0x5d,
 };

@@ -89,6 +89,9 @@ pub const Receipt = struct {
     tx_type: TxType = .legacy,
     /// EIP-658 status: true on success.
     status: bool,
+    /// Pre-Byzantium (pre-EIP-658) intermediate post-state root; when set, replaces `status`
+    /// in RLP encoding (legacy receipts only).
+    post_state: ?B256 = null,
     cumulative_gas_used: u64,
     logs_bloom: Bloom = .zero,
     logs: Logs = .empty,
@@ -118,7 +121,8 @@ pub const Receipt = struct {
     }
 
     fn payload_length(receipt: Receipt) usize {
-        var total = 1 + rlp.int_length(receipt.cumulative_gas_used) +
+        const status_len: usize = if (receipt.post_state != null) 33 else 1;
+        var total = status_len + rlp.int_length(receipt.cumulative_gas_used) +
             rlp.length(receipt.logs_bloom) + rlp.length(receipt.logs);
         if (receipt.deposit_nonce) |nonce| total += rlp.int_length(nonce);
         if (receipt.deposit_receipt_version) |version| total += rlp.int_length(version);
@@ -128,6 +132,7 @@ pub const Receipt = struct {
 
     fn assert_valid(receipt: Receipt) void {
         if (receipt.tx_type != .deposit) assert(receipt.deposit_nonce == null);
+        if (receipt.post_state != null) assert(receipt.tx_type == .legacy);
         if (receipt.deposit_receipt_version != null) assert(receipt.deposit_nonce != null);
         assert((receipt.tx_type == .eip8130) == (receipt.committed_phases != null));
     }
@@ -143,7 +148,11 @@ pub const Receipt = struct {
         const start = encoder.position;
         if (receipt.tx_type != .legacy) encoder.raw(&.{@backingInt(receipt.tx_type)});
         encoder.list_header(receipt.payload_length());
-        encoder.boolean(receipt.status);
+        if (receipt.post_state) |root| {
+            rlp.encode(encoder, root);
+        } else {
+            encoder.boolean(receipt.status);
+        }
         encoder.int(receipt.cumulative_gas_used);
         rlp.encode(encoder, receipt.logs_bloom);
         rlp.encode(encoder, receipt.logs);
@@ -172,9 +181,17 @@ pub const Receipt = struct {
         var decoder = rlp.Decoder.init(body);
         var items = try decoder.list();
         try decoder.finish();
+        const first = try items.peek_header();
+        const post_state: ?B256 =
+            if (tx_type == .legacy and !first.list and first.payload_length == 32)
+                try rlp.decode(B256, &items)
+            else
+                null;
+        const status = if (post_state != null) true else try items.boolean();
         var receipt: Receipt = .{
             .tx_type = tx_type,
-            .status = try items.boolean(),
+            .status = status,
+            .post_state = post_state,
             .cumulative_gas_used = try items.int(u64),
             .logs_bloom = try rlp.decode(Bloom, &items),
             .logs = try rlp.decode(Logs, &items),
@@ -238,6 +255,25 @@ test "receipt: EIP-2481 legacy receipt vector" {
     try testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0xff }, log.data);
     var again: [400]u8 = undefined;
     try testing.expectEqualSlices(u8, encoded, receipt.encode_to(&again));
+}
+
+test "receipt: pre-Byzantium post-state root round trip" {
+    const root = B256.comptime_hex(
+        "deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c",
+    );
+    const receipt: Receipt = .{
+        .tx_type = .legacy,
+        .status = true,
+        .post_state = root,
+        .cumulative_gas_used = 21_000,
+    };
+    var buffer: [512]u8 = undefined;
+    const encoded = receipt.encode_to(&buffer);
+    const decoded = try Receipt.decode(encoded);
+    try testing.expectEqual(TxType.legacy, decoded.tx_type);
+    try testing.expect(decoded.post_state != null);
+    try testing.expect(decoded.post_state.?.eql(root));
+    try testing.expectEqual(@as(u64, 21_000), decoded.cumulative_gas_used);
 }
 
 test "receipt: OP deposit receipt vectors (Regolith, Canyon)" {
