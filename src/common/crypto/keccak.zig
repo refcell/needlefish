@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
 pub const arm64 = @import("keccak_arm64.zig");
+pub const x86_64 = @import("keccak_x86_64.zig");
 
 pub const digest_length = 32;
 pub const Digest = [digest_length]u8;
@@ -158,6 +159,7 @@ inline fn xor3(a: Spread, b: Spread, c: Spread) Spread {
 
 fn permute_one(state: *[25]u64) void {
     if (comptime arm64.supported) return arm64.permute(state);
+    if (!@inComptime() and x86_64.supported and !spread_lanes) return x86_64.permute(state);
     if (comptime !spread_lanes) return permute(u64, state);
     var lanes: [25]Spread = undefined;
     inline for (0..25) |lane| lanes[lane] = .{ state[lane], 0 };
@@ -254,6 +256,10 @@ pub fn keccak256(data: []const u8) Digest {
     }
     if (comptime spread_lanes) {
         if (data.len < rate_bytes) return keccak256_short(data);
+    }
+    if (!@inComptime() and x86_64.supported) {
+        if (data.len == 32) return x86_64.hash_32(data[0..32]);
+        if (data.len == 64) return x86_64.hash_64(data[0..64]);
     }
     var state: [25]u64 = @splat(0);
     var remaining = data;

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const arm64_u256 = @import("arm64_u256.zig");
+const x86_64_u256 = @import("x86_64_u256.zig");
 const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
 const safegcd = @import("safegcd.zig");
@@ -26,6 +27,7 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         pub const modulus_limbs: [limbs]u64 = int_to_limbs(modulus);
         /// -p^-1 mod 2^64.
         const inverse_word: u64 = compute_inverse_word(modulus_limbs[0]);
+        const x86_params: [limbs + 1]u64 = modulus_limbs ++ .{inverse_word};
         const r_mod: Wide = (@as(Wide, 1) << bits) % modulus;
         const r_squared: Int = @intCast((r_mod * r_mod) % modulus);
         const r_cubed: Int = @intCast((r_mod * r_squared) % modulus);
@@ -245,6 +247,15 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
 
         /// Montgomery product a * b * R^-1 mod p (CIOS, row-wise carry chains).
         pub fn mul(a: Self, b: Self) Self {
+            if (!@inComptime() and limbs == 6 and lazy_supported and x86_64_u256.supported) {
+                const res: Self = .{ .limbs_value = x86_64_u256.mont_mul_6(
+                    a.limbs_value,
+                    b.limbs_value,
+                    x86_params,
+                ) };
+                assert(res.is_canonical());
+                return res;
+            }
             if (comptime limbs == 4 and lazy_supported) {
                 if (comptime arm64_u256.supported) {
                     const params = [5]u64{
@@ -256,6 +267,12 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
                     };
                     assert(result.is_canonical());
                     return result;
+                }
+                if (!@inComptime() and x86_64_u256.has_bmi2_adx()) {
+                    const out = x86_64_u256.mont_mul_4(a.limbs_value, b.limbs_value, x86_params);
+                    const res: Self = .{ .limbs_value = out };
+                    assert(res.is_canonical());
+                    return res;
                 }
                 // 4-limb no-extra-carry CIOS (4p < R => high + carry < 2^64).
                 var t: [4]u64 = @splat(0);
@@ -333,6 +350,17 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// The full product a * b (inputs below 2p), as 2 * limbs words.
         pub fn mul_wide(a: Self, b: Self) WideLimbs {
             comptime assert(lazy_supported);
+            if (!@inComptime() and limbs == 4 and x86_64_u256.has_bmi2_adx()) {
+                return @bitCast(x86_64_u256.mul_u512(
+                    @bitCast(a.limbs_value),
+                    @bitCast(b.limbs_value),
+                ));
+            }
+            if (!@inComptime() and limbs == 6 and x86_64_u256.supported) {
+                const t = x86_64_u256.mul_wide_6(a.limbs_value, b.limbs_value);
+                assert(t[2 * limbs - 1] >> 62 == 0);
+                return t;
+            }
             if (comptime limbs == 4) {
                 const prod = @as(Wide, limbs_to_int(a.limbs_value)) *
                     @as(Wide, limbs_to_int(b.limbs_value));
@@ -399,6 +427,20 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
         /// Montgomery reduction t * R^-1 mod p for t < p * R.
         pub fn reduce_wide(value: WideLimbs) Self {
             comptime assert(lazy_supported);
+            if (!@inComptime() and limbs == 4 and x86_64_u256.has_bmi2_adx()) {
+                const res: Self = .{
+                    .limbs_value = x86_64_u256.mont_reduce_4(@bitCast(value), x86_params),
+                };
+                assert(res.is_canonical());
+                return res;
+            }
+            if (!@inComptime() and limbs == 6 and x86_64_u256.supported) {
+                const res: Self = .{
+                    .limbs_value = x86_64_u256.mont_reduce_6(value, x86_params),
+                };
+                assert(res.is_canonical());
+                return res;
+            }
             if (comptime limbs == 4) {
                 var t = value;
                 var carry_top: u64 = 0;
@@ -531,6 +573,17 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
                 assert(result.is_canonical());
                 return result;
             }
+            if (!@inComptime() and x86_64_u256.supported and x86_64_u256.has_bmi2_adx()) {
+                const params = [5]u64{
+                    modulus_limbs[0], modulus_limbs[1], modulus_limbs[2], modulus_limbs[3],
+                    inverse_word,
+                };
+                const result: Self = .{
+                    .limbs_value = x86_64_u256.mont_mul_4(a.limbs_value, b.limbs_value, params),
+                };
+                assert(result.is_canonical());
+                return result;
+            }
             var t: [4]u64 = @splat(0);
             inline for (0..4) |i| {
                 var product: u128 = @as(u128, a.limbs_value[0]) * b.limbs_value[i] + t[0];
@@ -608,6 +661,15 @@ pub fn Field(comptime limb_count: comptime_int, comptime modulus_int: anytype) t
                     inverse_word,
                 };
                 const result: Self = .{ .limbs_value = arm64_u256.mont_reduce_4(wide, params) };
+                assert(result.is_canonical());
+                return result;
+            }
+            if (!@inComptime() and x86_64_u256.supported and x86_64_u256.has_bmi2_adx()) {
+                const params = [5]u64{
+                    modulus_limbs[0], modulus_limbs[1], modulus_limbs[2], modulus_limbs[3],
+                    inverse_word,
+                };
+                const result: Self = .{ .limbs_value = x86_64_u256.mont_reduce_4(wide, params) };
                 assert(result.is_canonical());
                 return result;
             }

@@ -7,6 +7,7 @@
 //! All operations are branch-free so they also serve the constant-time signing path.
 
 const arm64_u256 = @import("../arm64_u256.zig");
+const x86_64_u256 = @import("../x86_64_u256.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -185,11 +186,21 @@ pub const Fe = struct {
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_mul(a.limbs, b.limbs) };
         }
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_mul(a.limbs, b.limbs) };
+            }
+        }
         return reduce_wide_u512(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr(a: Fe) Fe {
         if (comptime arm64_u256.supported) return .{ .limbs = arm64_u256.secp256k1_sqr(a.limbs) };
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_sqr(a.limbs) };
+            }
+        }
         return reduce_wide_u512(a.sqr_wide());
     }
 
@@ -225,12 +236,22 @@ pub const Fe = struct {
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_mul_fast(a.limbs, b.limbs) };
         }
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_mul(a.limbs, b.limbs) };
+            }
+        }
         return reduce_wide_u512(@as(u512, a.word()) * b.word());
     }
 
     pub inline fn sqr_fast(a: Fe) Fe {
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_sqr_fast(a.limbs) };
+        }
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_sqr(a.limbs) };
+            }
         }
         return reduce_wide_u512(a.sqr_wide());
     }
@@ -239,6 +260,11 @@ pub const Fe = struct {
         assert(count > 0);
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_sqr_n(a.limbs, count) };
+        }
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_sqr_n(a.limbs, count) };
+            }
         }
         var result = a;
         for (0..count) |_| result = result.sqr();
@@ -249,6 +275,11 @@ pub const Fe = struct {
         assert(count > 0);
         if (comptime arm64_u256.supported) {
             return .{ .limbs = arm64_u256.secp256k1_sqr_n_fast(a.limbs, count) };
+        }
+        if (!@inComptime() and x86_64_u256.supported) {
+            if (x86_64_u256.has_bmi2_adx()) {
+                return .{ .limbs = x86_64_u256.secp256k1_sqr_n_fast(a.limbs, count) };
+            }
         }
         var result = a;
         for (0..count) |_| result = result.sqr_fast();
