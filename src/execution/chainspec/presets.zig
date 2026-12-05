@@ -19,6 +19,16 @@ fn upgrades(values: [15]?u64) root.UpgradeSchedule {
     return values;
 }
 
+/// Pre-merge Ethereum block-number forks in `root.PreMergeFork` order.
+fn pre_merge_forks(values: [13]?u64) root.PreMergeSchedule {
+    return values;
+}
+
+/// Post-merge Ethereum timestamp forks in `root.EthereumFork` order.
+fn ethereum_forks(values: [9]?u64) root.EthereumSchedule {
+    return values;
+}
+
 pub const base_mainnet: ChainSpec = .{
     .chain_id = 8453,
     .mode = .l2,
@@ -87,8 +97,101 @@ pub const base_devnet: ChainSpec = .{
 pub const l1_dev: ChainSpec = .{
     .chain_id = 1337,
     .mode = .l1,
-    .ethereum_forks = .{ 0, 0, 0, null, null, null },
+    .ethereum_forks = ethereum_forks(.{ 0, 0, 0, null, null, null, null, null, null }),
     .base_fee_params = BaseFeeParams.ethereum,
     .base_fee_params_canyon = BaseFeeParams.ethereum,
     .gas_limit = 30_000_000,
+};
+
+/// Ethereum Mainnet (chain id 1): full Frontier-through-Osaka + BPO1/BPO2 schedule.
+pub const ethereum_mainnet: ChainSpec = .{
+    .chain_id = 1,
+    .mode = .l1,
+    .pre_merge_forks = pre_merge_forks(.{
+        1_150_000, // homestead
+        2_463_000, // tangerine (EIP-150)
+        2_675_000, // spurious_dragon (EIP-158)
+        4_370_000, // byzantium
+        7_280_000, // constantinople
+        7_280_000, // petersburg
+        9_069_000, // istanbul
+        9_200_000, // muir_glacier
+        12_244_000, // berlin
+        12_965_000, // london
+        13_773_000, // arrow_glacier
+        15_050_000, // gray_glacier
+        15_537_394, // paris
+    }),
+    .dao_fork_block = 1_920_000,
+    .terminal_total_difficulty = 58_750_000_000_000_000_000_000,
+    .ethereum_forks = ethereum_forks(.{
+        1_681_338_455, // shanghai
+        1_710_338_135, // cancun
+        1_746_612_311, // prague
+        1_764_798_551, // osaka
+        1_765_290_071, // bpo1
+        1_767_747_671, // bpo2
+        null, // bpo3
+        null, // bpo4
+        null, // bpo5
+    }),
+    .base_fee_params = BaseFeeParams.ethereum,
+    .base_fee_params_canyon = BaseFeeParams.ethereum,
+    .gas_limit = 36_000_000,
+};
+
+/// Ethereum Sepolia testnet (chain id 11155111).
+pub const ethereum_sepolia: ChainSpec = .{
+    .chain_id = 11_155_111,
+    .mode = .l1,
+    .pre_merge_forks = pre_merge_forks(.{
+        0, // homestead
+        0, // tangerine
+        0, // spurious_dragon
+        0, // byzantium
+        0, // constantinople
+        0, // petersburg
+        0, // istanbul
+        0, // muir_glacier
+        0, // berlin
+        0, // london
+        null, // arrow_glacier
+        null, // gray_glacier
+        1_450_409, // paris
+    }),
+    .terminal_total_difficulty = 17_000_000_000_000_000,
+    .ethereum_forks = ethereum_forks(.{
+        1_677_557_088, // shanghai
+        1_706_655_072, // cancun
+        1_741_159_776, // prague
+        1_760_427_360, // osaka
+        1_761_017_184, // bpo1
+        1_761_607_008, // bpo2
+        null, // bpo3
+        null, // bpo4
+        null, // bpo5
+    }),
+    .base_fee_params = BaseFeeParams.ethereum,
+    .base_fee_params_canyon = BaseFeeParams.ethereum,
+    .gas_limit = 36_000_000,
+};
+
+/// Ethereum Hoodi testnet (chain id 560048): Cancun active at genesis.
+pub const ethereum_hoodi: ChainSpec = .{
+    .chain_id = 560_048,
+    .mode = .l1,
+    .ethereum_forks = ethereum_forks(.{
+        0, // shanghai
+        0, // cancun
+        1_742_999_832, // prague
+        1_761_677_592, // osaka
+        1_762_365_720, // bpo1
+        1_762_955_544, // bpo2
+        null, // bpo3
+        null, // bpo4
+        null, // bpo5
+    }),
+    .base_fee_params = BaseFeeParams.ethereum,
+    .base_fee_params_canyon = BaseFeeParams.ethereum,
+    .gas_limit = 36_000_000,
 };

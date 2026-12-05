@@ -17,11 +17,74 @@ pub const from_genesis = from_genesis_module.from_genesis;
 
 pub const Mode = enum { l1, l2 };
 
-/// EVM rule set. Every chain this node runs starts at the merge (Paris).
-pub const Spec = enum(u8) { paris, shanghai, cancun, prague, osaka };
+/// EVM rule set in activation order (Frontier through Osaka).
+pub const Spec = enum(u8) {
+    frontier,
+    homestead,
+    tangerine,
+    spurious_dragon,
+    byzantium,
+    constantinople,
+    petersburg,
+    istanbul,
+    berlin,
+    london,
+    paris,
+    shanghai,
+    cancun,
+    prague,
+    osaka,
 
-/// Ethereum forks after the merge, plus the blob-parameter-only forks.
-pub const EthereumFork = enum(u8) { shanghai, cancun, prague, osaka, bpo1, bpo2 };
+    pub fn at_least(spec: Spec, other: Spec) bool {
+        return @backingInt(spec) >= @backingInt(other);
+    }
+
+    pub fn before(spec: Spec, other: Spec) bool {
+        return @backingInt(spec) < @backingInt(other);
+    }
+};
+
+/// Pre-merge Ethereum forks activated by block number, in activation order.
+pub const PreMergeFork = enum(u8) {
+    homestead,
+    tangerine,
+    spurious_dragon,
+    byzantium,
+    constantinople,
+    petersburg,
+    istanbul,
+    muir_glacier,
+    berlin,
+    london,
+    arrow_glacier,
+    gray_glacier,
+    paris,
+};
+
+/// Ethereum forks after the merge, plus the blob-parameter-only forks (timestamps).
+pub const EthereumFork = enum(u8) {
+    shanghai,
+    cancun,
+    prague,
+    osaka,
+    bpo1,
+    bpo2,
+    bpo3,
+    bpo4,
+    bpo5,
+};
+
+/// Forks that carry EIP-4844+ blob parameters.
+pub const BlobFork = enum(u8) {
+    cancun,
+    prague,
+    osaka,
+    bpo1,
+    bpo2,
+    bpo3,
+    bpo4,
+    bpo5,
+};
 
 /// Base upgrades in activation order. Bedrock is genesis for every chain we run.
 pub const Upgrade = enum(u8) {
@@ -42,11 +105,15 @@ pub const Upgrade = enum(u8) {
     everest,
 };
 
+const pre_merge_fork_count = @typeInfo(PreMergeFork).@"enum".field_names.len;
 const ethereum_fork_count = @typeInfo(EthereumFork).@"enum".field_names.len;
+const blob_fork_count = @typeInfo(BlobFork).@"enum".field_names.len;
 const upgrade_count = @typeInfo(Upgrade).@"enum".field_names.len;
 
-/// Activation timestamps; `null` means never.
+/// Activation block numbers (pre-merge) or timestamps (post-merge); `null` means never.
+pub const PreMergeSchedule = [pre_merge_fork_count]?u64;
 pub const EthereumSchedule = [ethereum_fork_count]?u64;
+pub const BlobSchedule = [blob_fork_count]?BlobParams;
 pub const UpgradeSchedule = [upgrade_count]?u64;
 
 pub const ChainSpec = struct {
@@ -54,6 +121,14 @@ pub const ChainSpec = struct {
     mode: Mode,
     /// L1 mode only.
     ethereum_forks: EthereumSchedule = @splat(null),
+    /// Pre-merge block-number forks. Defaults to all active at block 0 (post-merge genesis).
+    pre_merge_forks: PreMergeSchedule = @splat(0),
+    /// Mainnet DAO irregular state transition block (block 1_920_000); `null` disables it.
+    dao_fork_block: ?u64 = null,
+    /// Merge terminal total difficulty (informational / PoW transition); `null` if post-merge.
+    terminal_total_difficulty: ?u128 = null,
+    /// Optional per-fork EIP-4844/7691/7918/BPO blob parameter overrides.
+    blob_schedule: BlobSchedule = @splat(null),
     /// L2 mode only.
     upgrades: UpgradeSchedule = @splat(null),
     /// L1 params, and L2 params before Canyon.
@@ -81,6 +156,7 @@ pub const ChainSpec = struct {
     pub fn validate(spec: *const ChainSpec) error{InvalidForkOrder}!void {
         assert(spec.gas_limit > 0);
         try check_order(&spec.ethereum_forks);
+        try check_order(&spec.pre_merge_forks);
         try check_order(&spec.upgrades);
         if (spec.mode == .l1) assert(std.mem.allEqual(?u64, &spec.upgrades, null));
         if (spec.mode == .l2) assert(std.mem.allEqual(?u64, &spec.ethereum_forks, null));
@@ -118,17 +194,45 @@ pub const ChainSpec = struct {
                 .prague => spec.is_upgrade_active(.isthmus, timestamp),
                 .osaka => spec.is_upgrade_active(.azul, timestamp),
                 // BPO forks only change blob params; L2 has no blob transactions.
-                .bpo1, .bpo2 => false,
+                .bpo1, .bpo2, .bpo3, .bpo4, .bpo5 => false,
             },
         };
     }
 
-    pub fn spec_at(spec: *const ChainSpec, timestamp: u64) Spec {
+    pub fn is_pre_merge_fork_active(
+        spec: *const ChainSpec,
+        fork: PreMergeFork,
+        block_number: u64,
+    ) bool {
+        const at = spec.pre_merge_forks[@backingInt(fork)] orelse return false;
+        return block_number >= at;
+    }
+
+    pub fn is_dao_fork_block(spec: *const ChainSpec, block_number: u64) bool {
+        const at = spec.dao_fork_block orelse return false;
+        return block_number == at;
+    }
+
+    pub fn spec_at_block(spec: *const ChainSpec, block_number: u64, timestamp: u64) Spec {
         if (spec.is_ethereum_fork_active(.osaka, timestamp)) return .osaka;
         if (spec.is_ethereum_fork_active(.prague, timestamp)) return .prague;
         if (spec.is_ethereum_fork_active(.cancun, timestamp)) return .cancun;
         if (spec.is_ethereum_fork_active(.shanghai, timestamp)) return .shanghai;
-        return .paris;
+        if (spec.is_pre_merge_fork_active(.paris, block_number)) return .paris;
+        if (spec.is_pre_merge_fork_active(.london, block_number)) return .london;
+        if (spec.is_pre_merge_fork_active(.berlin, block_number)) return .berlin;
+        if (spec.is_pre_merge_fork_active(.istanbul, block_number)) return .istanbul;
+        if (spec.is_pre_merge_fork_active(.petersburg, block_number)) return .petersburg;
+        if (spec.is_pre_merge_fork_active(.constantinople, block_number)) return .constantinople;
+        if (spec.is_pre_merge_fork_active(.byzantium, block_number)) return .byzantium;
+        if (spec.is_pre_merge_fork_active(.spurious_dragon, block_number)) return .spurious_dragon;
+        if (spec.is_pre_merge_fork_active(.tangerine, block_number)) return .tangerine;
+        if (spec.is_pre_merge_fork_active(.homestead, block_number)) return .homestead;
+        return .frontier;
+    }
+
+    pub fn spec_at(spec: *const ChainSpec, timestamp: u64) Spec {
+        return spec.spec_at_block(std.math.maxInt(u64), timestamp);
     }
 
     pub fn base_fee_params_at(spec: *const ChainSpec, timestamp: u64) BaseFeeParams {
@@ -146,11 +250,22 @@ pub const ChainSpec = struct {
     /// The Ethereum blob schedule at `timestamp`, on L2 too: base/base's RPC prices blob
     /// gas from it (eth_blobBaseFee, eth_feeHistory) although OP blocks carry no blobs.
     pub fn blob_schedule_at(spec: *const ChainSpec, timestamp: u64) ?BlobParams {
-        if (spec.is_ethereum_fork_active(.bpo2, timestamp)) return BlobParams.bpo2;
-        if (spec.is_ethereum_fork_active(.bpo1, timestamp)) return BlobParams.bpo1;
-        if (spec.is_ethereum_fork_active(.osaka, timestamp)) return BlobParams.osaka;
-        if (spec.is_ethereum_fork_active(.prague, timestamp)) return BlobParams.prague;
-        if (spec.is_ethereum_fork_active(.cancun, timestamp)) return BlobParams.cancun;
+        const entries = [_]struct { EthereumFork, BlobFork, ?BlobParams }{
+            .{ .bpo5, .bpo5, null },
+            .{ .bpo4, .bpo4, null },
+            .{ .bpo3, .bpo3, null },
+            .{ .bpo2, .bpo2, BlobParams.bpo2 },
+            .{ .bpo1, .bpo1, BlobParams.bpo1 },
+            .{ .osaka, .osaka, BlobParams.osaka },
+            .{ .prague, .prague, BlobParams.prague },
+            .{ .cancun, .cancun, BlobParams.cancun },
+        };
+        inline for (entries) |entry| {
+            if (spec.is_ethereum_fork_active(entry[0], timestamp)) {
+                if (spec.blob_schedule[@backingInt(entry[1])]) |custom| return custom;
+                if (entry[2]) |default_params| return default_params;
+            }
+        }
         return null;
     }
 
@@ -222,6 +337,62 @@ test "chainspec: base mainnet fork schedule" {
     try testing.expect(!spec.is_upgrade_active(.jovian, 1_764_691_200));
     try testing.expect(!spec.is_upgrade_active(.everest, std.math.maxInt(u64)));
     try testing.expectEqual(@as(?BlobParams, null), spec.blob_params_at(std.math.maxInt(u64)));
+}
+
+test "chainspec: ethereum mainnet, sepolia and hoodi schedules" {
+    const mainnet = ChainSpec.presets.ethereum_mainnet;
+    try mainnet.validate();
+    try testing.expectEqual(Spec.frontier, mainnet.spec_at_block(0, 0));
+    try testing.expectEqual(Spec.frontier, mainnet.spec_at_block(1_149_999, 0));
+    try testing.expectEqual(Spec.homestead, mainnet.spec_at_block(1_150_000, 0));
+    try testing.expect(mainnet.is_dao_fork_block(1_920_000));
+    try testing.expect(!mainnet.is_dao_fork_block(1_920_001));
+    try testing.expectEqual(Spec.tangerine, mainnet.spec_at_block(2_463_000, 0));
+    try testing.expectEqual(Spec.spurious_dragon, mainnet.spec_at_block(2_675_000, 0));
+    try testing.expectEqual(Spec.byzantium, mainnet.spec_at_block(4_370_000, 0));
+    try testing.expectEqual(Spec.petersburg, mainnet.spec_at_block(7_280_000, 0));
+    try testing.expectEqual(Spec.istanbul, mainnet.spec_at_block(9_069_000, 0));
+    try testing.expectEqual(Spec.berlin, mainnet.spec_at_block(12_244_000, 0));
+    try testing.expectEqual(Spec.london, mainnet.spec_at_block(12_965_000, 0));
+    try testing.expectEqual(Spec.paris, mainnet.spec_at_block(15_537_394, 1_663_224_162));
+    try testing.expectEqual(Spec.shanghai, mainnet.spec_at_block(17_034_870, 1_681_338_455));
+    try testing.expectEqual(Spec.cancun, mainnet.spec_at_block(19_426_587, 1_710_338_135));
+    try testing.expectEqual(Spec.prague, mainnet.spec_at_block(22_431_084, 1_746_612_311));
+    try testing.expectEqual(Spec.osaka, mainnet.spec_at_block(24_000_000, 1_764_798_551));
+    try testing.expectEqual(@as(?BlobParams, null), mainnet.blob_params_at(1_710_338_134));
+    try testing.expectEqual(BlobParams.cancun, mainnet.blob_params_at(1_710_338_135).?);
+    try testing.expectEqual(BlobParams.prague, mainnet.blob_params_at(1_746_612_311).?);
+    try testing.expectEqual(BlobParams.osaka, mainnet.blob_params_at(1_764_798_551).?);
+    try testing.expectEqual(BlobParams.bpo1, mainnet.blob_params_at(1_765_290_071).?);
+    try testing.expectEqual(BlobParams.bpo2, mainnet.blob_params_at(1_767_747_671).?);
+
+    const sepolia = ChainSpec.presets.ethereum_sepolia;
+    try sepolia.validate();
+    try testing.expectEqual(Spec.london, sepolia.spec_at_block(0, 0));
+    try testing.expectEqual(Spec.paris, sepolia.spec_at_block(1_450_409, 1_660_000_000));
+    try testing.expectEqual(Spec.osaka, sepolia.spec_at_block(10_000_000, 1_760_427_360));
+    try testing.expectEqual(BlobParams.bpo2, sepolia.blob_params_at(1_761_607_008).?);
+
+    const hoodi = ChainSpec.presets.ethereum_hoodi;
+    try hoodi.validate();
+    try testing.expectEqual(Spec.cancun, hoodi.spec_at_block(0, 0));
+    try testing.expectEqual(Spec.prague, hoodi.spec_at_block(60_412, 1_742_999_832));
+    try testing.expectEqual(BlobParams.bpo1, hoodi.blob_params_at(1_762_365_720).?);
+}
+
+test "chainspec: custom blob schedule overrides bpo forks" {
+    var spec = ChainSpec.presets.ethereum_mainnet;
+    spec.ethereum_forks[@backingInt(EthereumFork.bpo3)] = 1_800_000_000;
+    const custom: BlobParams = .{
+        .target_blob_count = 21,
+        .max_blob_count = 32,
+        .update_fraction = 17_527_006,
+        .reserve_price = true,
+    };
+    spec.blob_schedule[@backingInt(BlobFork.bpo3)] = custom;
+    try spec.validate();
+    try testing.expectEqual(BlobParams.bpo2, spec.blob_params_at(1_799_999_999).?);
+    try testing.expectEqual(custom, spec.blob_params_at(1_800_000_000).?);
 }
 
 test "chainspec: canyon switches base fee denominator" {

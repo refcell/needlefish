@@ -1469,6 +1469,16 @@ fn bloom_or(into: *primitives.Bloom, from: *const primitives.Bloom) void {
 
 pub fn evm_fork(spec: chainspec.Spec) evm.Fork {
     return switch (spec) {
+        .frontier => .frontier,
+        .homestead => .homestead,
+        .tangerine => .tangerine,
+        .spurious_dragon => .spurious_dragon,
+        .byzantium => .byzantium,
+        .constantinople => .constantinople,
+        .petersburg => .petersburg,
+        .istanbul => .istanbul,
+        .berlin => .berlin,
+        .london => .london,
         .paris => .merge,
         .shanghai => .shanghai,
         .cancun => .cancun,
