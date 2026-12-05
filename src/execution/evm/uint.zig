@@ -282,32 +282,93 @@ inline fn mul_u64_u128_gt_u192(q: u64, b0: u64, b1: u64, a0: u64, a1: u64, a2: u
     return @as(u64, @truncate(p0)) > a0;
 }
 
+/// Single base-2^32 division step for `(hi * 2^32 + lo32) / dn` where `hi < dn` and `dn >= 2^63`.
+inline fn div_step_32(hi: u64, lo32: u32, dn: u64, d_hi: u64, d_lo: u64) QuotientRemainder {
+    assert(hi < dn);
+    assert(d_hi >= (@as(u64, 1) << 31));
+    var q = hi / d_hi;
+    if (q < (@as(u64, 1) << 32)) {
+        var r = ((hi -% q *% d_hi) << 32) | lo32;
+        const p = q *% d_lo;
+        if (r < p) {
+            q -= 1;
+            const add1 = @addWithOverflow(r -% p, dn);
+            r = add1[0];
+            if (add1[1] == 0) {
+                q -= 1;
+                r +%= dn;
+            }
+        } else {
+            r -= p;
+        }
+        return .{ .quotient = q, .remainder = r };
+    } else {
+        @branchHint(.unlikely);
+        q = (@as(u64, 1) << 32) - 1;
+        const num: u128 = (@as(u128, hi) << 32) | lo32;
+        var prod: u128 = @as(u128, q) * dn;
+        if (prod > num) {
+            q -= 1;
+            prod -= dn;
+        }
+        return .{ .quotient = q, .remainder = @intCast(num - prod) };
+    }
+}
+
+/// Exact quotient of `(un_hi * 2^64 + un_lo) / dn` for normalized `dn >= 2^63`, `un_hi < dn`.
+/// Uses 1 hardware `udiv` when `q < 2^32`, else 2 hardware `udiv`s (faster than MG on ARM64).
+inline fn div_2by1_udiv_norm(un_hi: u64, un_lo: u64, dn: u64) u64 {
+    assert(dn >> 63 == 1);
+    assert(un_hi < dn);
+    const d_hi = dn >> 32;
+    const d_lo: u64 = @as(u32, @truncate(dn));
+    const lo32: u32 = @truncate(un_lo);
+    if (un_hi < d_hi) {
+        const r1 = (un_hi << 32) | (un_lo >> 32);
+        return div_step_32(r1, lo32, dn, d_hi, d_lo).quotient;
+    }
+    const s1 = div_step_32(un_hi, @truncate(un_lo >> 32), dn, d_hi, d_lo);
+    const s0 = div_step_32(s1.remainder, lo32, dn, d_hi, d_lo);
+    return (s1.quotient << 32) | s0.quotient;
+}
+
 /// Quotient of `(hi:lo) / d` when `0 < hi < d` and `d > maxInt(u32)`.
-/// Uses a single hardware `udiv` when `q < 2^32`, else Möller-Granlund 2-by-1.
 inline fn div_u128_lt_by_u64_wide(hi: u64, lo: u64, d: u64) u64 {
     assert(hi != 0 and hi < d);
     assert(d > std.math.maxInt(u32));
-    const sa: u6 = @intCast(@clz(hi));
-    const ka: u7 = 64 - @as(u7, sa);
-    if (ka <= 31) {
-        const k: u6 = @intCast(ka);
-        const b_hi = d >> k;
-        if (b_hi >= (@as(u64, 1) << 32)) {
-            const a_hi = (hi << sa) | (lo >> k);
-            const q_hat = a_hi / b_hi;
-            const prod: u128 = @as(u128, q_hat) * d;
-            const full: u128 = (@as(u128, hi) << 64) | lo;
-            return if (prod > full) q_hat - 1 else q_hat;
-        }
-    }
     const shift: u6 = @intCast(@clz(d));
     const dn = d << shift;
-    const v = reciprocal_inline(dn);
     const nh = if (shift == 0)
         hi
     else
         (hi << shift) | (lo >> @intCast(@as(u7, 64) - shift));
-    return div_2by1(nh, lo << shift, dn, v).quotient;
+    return div_2by1_udiv_norm(nh, lo << shift, dn);
+}
+
+/// Pure-leaf quotient of `(hi:lo) / d` when `hi < d` (zero non-inline calls).
+pub inline fn div_u128_lt_by_u64(hi: u64, lo: u64, d: u64) u64 {
+    assert(d != 0 and hi < d);
+    if (hi == 0) return lo / d;
+    var a_hi = hi;
+    var a_lo = lo;
+    var d_cur = d;
+    if ((d_cur & 1) == 0) {
+        const tz: u6 = @intCast(@ctz(d_cur));
+        d_cur >>= tz;
+        const rs: u6 = @intCast(@as(u7, 64) - tz);
+        a_lo = (a_hi << rs) | (a_lo >> tz);
+        a_hi >>= tz;
+        if (d_cur == 1) return a_lo;
+        if (a_hi == 0) return a_lo / d_cur;
+    }
+    if (d_cur <= std.math.maxInt(u32)) {
+        const t1 = (a_hi << 32) | (a_lo >> 32);
+        const q_hi = t1 / d_cur;
+        const r1 = t1 - q_hi * d_cur;
+        const t0 = (r1 << 32) | (a_lo & 0xFFFF_FFFF);
+        return (q_hi << 32) | (t0 / d_cur);
+    }
+    return div_u128_lt_by_u64_wide(a_hi, a_lo, d_cur);
 }
 
 noinline fn div_u128_ge_by_u64_wide(hi: u64, lo: u64, d: u64) Div128 {
@@ -354,25 +415,17 @@ pub inline fn div_u128_by_u64(hi: u64, lo: u64, d: u64) Div128 {
     return @call(.never_inline, div_u128_ge_by_u64_wide, .{ a_hi, a_lo, d_cur });
 }
 
-/// Quotient-only `u128 / u128` for `b1 != 0`, staying entirely in registers.
-pub fn div_u128_by_u128(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
+/// Pure-leaf quotient-only `u128 / u128` for `b1 != 0`, staying entirely in registers.
+pub inline fn div_u128_by_u128_leaf(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
     assert(b1 != 0);
     if (a1 < b1 or (a1 == b1 and a0 < b0)) return 0;
     assert(a1 >= b1);
-    const sa: u6 = @intCast(@clz(a1));
-    const ra: u6 = if (sa == 0) 0 else @intCast(@as(u7, 64) - sa);
-    const b_hi: u64 = if (sa == 0) b1 else (b1 << sa) | (b0 >> ra);
-    if (b_hi >= (@as(u64, 1) << 32)) {
-        const a_hi: u64 = if (sa == 0) a1 else (a1 << sa) | (a0 >> ra);
-        const q = a_hi / b_hi;
-        return if (mul_u64_u128_gt(q, b0, b1, a0, a1)) q - 1 else q;
-    }
     const sb: u6 = @intCast(@clz(b1));
     const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
     const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
     const un2: u64 = if (sb == 0) 0 else a1 >> rb;
     const un1: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
-    var q = div_2by1(un2, un1, vn1, reciprocal_inline(vn1)).quotient;
+    var q = div_2by1_udiv_norm(un2, un1, vn1);
     if (mul_u64_u128_gt(q, b0, b1, a0, a1)) {
         q -= 1;
         if (mul_u64_u128_gt(q, b0, b1, a0, a1)) q -= 1;
@@ -380,22 +433,16 @@ pub fn div_u128_by_u128(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
     return q;
 }
 
-/// Quotient of `(a2:a1:a0) / (b1:b0)` when `b1 != 0` and `(a2:a1) < (b1:b0)` (`q < 2^64`).
-fn div_u192_lt_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) u64 {
+/// Quotient-only `u128 / u128` for `b1 != 0`, staying entirely in registers.
+pub fn div_u128_by_u128(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
+    return div_u128_by_u128_leaf(a0, a1, b0, b1);
+}
+
+/// Pure-leaf quotient of `(a2:a1:a0) / (b1:b0)` when `b1 != 0` and `(a2:a1) < (b1:b0)`.
+pub inline fn div_u192_lt_by_u128_leaf(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) u64 {
     assert(b1 != 0);
     assert(a2 < b1 or (a2 == b1 and a1 < b0));
-    if (a2 == 0) return div_u128_by_u128(a0, a1, b0, b1);
-    const sa: u6 = @intCast(@clz(a2));
-    const ka: u7 = 64 - @as(u7, sa);
-    if (ka <= 31) {
-        const k: u6 = @intCast(ka);
-        const b_hi = b1 >> k;
-        if (b_hi >= (@as(u64, 1) << 32)) {
-            const a_hi = (a2 << sa) | (a1 >> k);
-            const q = a_hi / b_hi;
-            return if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) q - 1 else q;
-        }
-    }
+    if (a2 == 0) return div_u128_by_u128_leaf(a0, a1, b0, b1);
     const sb: u6 = @intCast(@clz(b1));
     const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
     const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
@@ -404,7 +451,7 @@ fn div_u192_lt_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) u64 {
     var q: u64 = if (un3 == vn1)
         std.math.maxInt(u64)
     else
-        div_2by1(un3, un2, vn1, reciprocal_inline(vn1)).quotient;
+        div_2by1_udiv_norm(un3, un2, vn1);
     if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) {
         q -= 1;
         if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) q -= 1;
@@ -412,19 +459,24 @@ fn div_u192_lt_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) u64 {
     return q;
 }
 
-/// Quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
-pub fn div_u192_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) Div128 {
+/// Pure-leaf quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
+pub inline fn div_u192_by_u128_leaf(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) Div128 {
     assert(b1 != 0);
     if (a2 < b1 or (a2 == b1 and a1 < b0)) {
-        return .{ .q1 = 0, .q0 = div_u192_lt_by_u128(a0, a1, a2, b0, b1) };
+        return .{ .q1 = 0, .q0 = div_u192_lt_by_u128_leaf(a0, a1, a2, b0, b1) };
     }
-    const q1 = div_u128_by_u128(a1, a2, b0, b1);
+    const q1 = div_u128_by_u128_leaf(a1, a2, b0, b1);
     const hi_a: u128 = (@as(u128, a2) << 64) | a1;
     const b_128: u128 = (@as(u128, b1) << 64) | b0;
     const hi_rem = hi_a - @as(u128, q1) * b_128;
     assert(hi_rem < b_128);
-    const q0 = div_u192_lt_by_u128(a0, @truncate(hi_rem), @truncate(hi_rem >> 64), b0, b1);
+    const q0 = div_u192_lt_by_u128_leaf(a0, @truncate(hi_rem), @truncate(hi_rem >> 64), b0, b1);
     return .{ .q1 = q1, .q0 = q0 };
+}
+
+/// Quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
+pub fn div_u192_by_u128(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) Div128 {
+    return div_u192_by_u128_leaf(a0, a1, a2, b0, b1);
 }
 
 /// Quotient-only `u256 / u64`, stripping trailing zeros of `d` and skipping zero top limbs.

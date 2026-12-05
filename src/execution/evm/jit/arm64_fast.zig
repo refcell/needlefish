@@ -2040,6 +2040,132 @@ fn emit_sdiv_by_2_fast(cg: *Codegen, a: Limbs, d: Limbs, dest: Limbs, done: Labe
     cg.bind(fallback);
 }
 
+fn emit_sdiv_i128_setup(cg: *Codegen, a: Limbs, d: Limbs, dest: Limbs, fallback: Label) Error!void {
+    const e = &cg.e;
+    std.debug.assert(d[0] != zr);
+    std.debug.assert(dest[0] != zr and dest[3] != zr);
+    if (a[1] == zr) {
+        try e.movz(T.a, 0, 0);
+        if (a[2] != zr) try cg.cbnz(a[2], fallback);
+        if (a[3] != zr) try cg.cbnz(a[3], fallback);
+    } else {
+        try e.asr_imm(T.a, a[1], 63);
+        if (a[2] == zr) {
+            try cg.cbnz(T.a, fallback);
+        } else {
+            try e.cmp(a[2], T.a);
+            try cg.bcond(.ne, fallback);
+        }
+        if (a[3] == zr) {
+            try cg.cbnz(T.a, fallback);
+        } else {
+            try e.cmp(a[3], T.a);
+            try cg.bcond(.ne, fallback);
+        }
+    }
+    try e.asr_imm(T.b, d[0], 63);
+    var checked_d_zero = false;
+    inline for (.{ 1, 2, 3 }) |k| {
+        if (d[k] == zr) {
+            if (!checked_d_zero) {
+                try cg.cbnz(T.b, fallback);
+                checked_d_zero = true;
+            }
+        } else {
+            try e.cmp(d[k], T.b);
+            try cg.bcond(.ne, fallback);
+        }
+    }
+    try e.eor(dest[3], T.a, T.b);
+    try e.eor(T.c, d[0], T.b);
+    try e.sub(T.c, T.c, T.b);
+    try e.cmp(T.c, zr);
+    try cg.bcond(.le, fallback);
+    try e.eor(dest[2], a[0], T.a);
+    try e.eor(dest[1], a[1], T.a);
+    try e.subs(dest[2], dest[2], T.a);
+    try e.sbc(dest[1], dest[1], T.a);
+    try e.cmp(dest[1], T.c);
+    try cg.bcond(.hs, fallback);
+}
+
+fn emit_sdiv_q0_finish(cg: *Codegen, dest: Limbs, done: Label, fallback: Label) Error!void {
+    const e = &cg.e;
+    const done_q0 = try cg.new_label();
+    try e.lsr_imm(T.d, dest[1], 32);
+    try e.cmp(T.d, T.a);
+    try cg.bcond(.hs, fallback);
+    try e.udiv(T.d, dest[1], T.a);
+    try e.msub(dest[1], T.d, T.a, dest[1]);
+    try e.lsl_imm(dest[1], dest[1], 32);
+    try e.ubfx(T.a, dest[2], 0, 32);
+    try e.orr(dest[1], dest[1], T.a);
+    try e.mul(T.a, T.d, T.b);
+    try e.subs(dest[1], dest[1], T.a);
+    try cg.bcond(.hs, done_q0);
+    try e.sub_imm(T.d, T.d, 1);
+    try e.adds(dest[1], dest[1], dest[0]);
+    try cg.bcond(.hs, done_q0);
+    try e.sub_imm(T.d, T.d, 1);
+    cg.bind(done_q0);
+    try e.add_lsl(T.a, T.d, T.c, 32);
+    try e.eor(dest[0], T.a, dest[3]);
+    try e.subs(dest[0], dest[0], dest[3]);
+    try e.sbc(dest[1], dest[3], dest[3]);
+    try e.mov(dest[2], dest[1]);
+    try e.mov(dest[3], dest[1]);
+    try cg.b(done);
+}
+
+fn emit_sdiv_i128_by_i64_fast(
+    cg: *Codegen,
+    a: Limbs,
+    d: Limbs,
+    dest: Limbs,
+    done: Label,
+) Error!void {
+    const e = &cg.e;
+    if (d[0] == zr) return;
+    const fallback = try cg.new_label();
+    const two_udiv = try cg.new_label();
+    const do_q0 = try cg.new_label();
+    try emit_sdiv_i128_setup(cg, a, d, dest, fallback);
+    try e.clz(T.a, T.c);
+    try e.sub(T.b, zr, T.a);
+    try e.lslv(dest[0], T.c, T.a);
+    try e.lslv(dest[1], dest[1], T.a);
+    try e.lsrv(T.d, dest[2], T.b);
+    try e.orr(dest[1], dest[1], T.d);
+    try e.lslv(dest[2], dest[2], T.a);
+    try e.lsr_imm(T.a, dest[0], 32);
+    try e.ubfx(T.b, dest[0], 0, 32);
+    try e.cmp(dest[1], T.a);
+    try cg.bcond(.hs, two_udiv);
+    try e.lsl_imm(dest[1], dest[1], 32);
+    try e.add_lsr(dest[1], dest[1], dest[2], 32);
+    try e.movz(T.c, 0, 0);
+    try cg.b(do_q0);
+    cg.bind(two_udiv);
+    try e.lsr_imm(T.c, dest[1], 32);
+    try e.cmp(T.c, T.a);
+    try cg.bcond(.hs, fallback);
+    try e.udiv(T.c, dest[1], T.a);
+    try e.msub(dest[1], T.c, T.a, dest[1]);
+    try e.lsl_imm(dest[1], dest[1], 32);
+    try e.add_lsr(dest[1], dest[1], dest[2], 32);
+    try e.mul(T.d, T.c, T.b);
+    try e.subs(dest[1], dest[1], T.d);
+    try cg.bcond(.hs, do_q0);
+    try e.sub_imm(T.c, T.c, 1);
+    try e.adds(dest[1], dest[1], dest[0]);
+    try cg.bcond(.hs, do_q0);
+    try e.sub_imm(T.c, T.c, 1);
+    try e.add(dest[1], dest[1], dest[0]);
+    cg.bind(do_q0);
+    try emit_sdiv_q0_finish(cg, dest, done, fallback);
+    cg.bind(fallback);
+}
+
 pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
     const vs = &cg.vs;
     cg.bind(slow.entry);
@@ -2050,6 +2176,13 @@ pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
     }
     if (slow.is_sdiv and slow.operands[0] == .limbs and slow.operands[1] == .limbs) {
         try emit_sdiv_by_2_fast(
+            cg,
+            slow.operands[0].limbs,
+            slow.operands[1].limbs,
+            slow.dest,
+            slow.done,
+        );
+        try emit_sdiv_i128_by_i64_fast(
             cg,
             slow.operands[0].limbs,
             slow.operands[1].limbs,

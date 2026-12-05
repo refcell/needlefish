@@ -5,6 +5,7 @@
 //! SSTORE, and fork-accurate stateful host opcodes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const ctx_mod = @import("context.zig");
 const op = @import("../opcode.zig");
@@ -81,18 +82,48 @@ pub fn code_to_exit(code: ExitCode) evm_module.Exit {
 }
 
 // ------------------------------------------------------------------ pure math
+const tail_call: std.builtin.CallModifier = if (builtin.zig_backend == .stage2_llvm)
+    .always_tail
+else
+    .never_inline;
 
-noinline fn div_wide_slow(a: u256, b: u256, out: *u256) void {
-    out.* = uint.div(a, b);
+fn div_wide_tail(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
+    const av = a.*;
+    const bv = b.*;
+    const al: [4]u64 = @bitCast(av);
+    const bl: [4]u64 = @bitCast(bv);
+    if ((bl[1] | bl[2] | bl[3]) == 0) {
+        out.* = @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]));
+        return;
+    }
+    if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
+        const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
+        out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+        return;
+    }
+    out.* = uint.div(av, bv);
 }
 
 noinline fn mod_wide_slow(a: u256, b: u256, out: *u256) void {
     out.* = uint.rem(a, b);
 }
 
-noinline fn sdiv_wide_slow(abs_a: u256, abs_b: u256, neg: bool, out: *u256) void {
-    const q = uint.div(abs_a, abs_b);
-    out.* = if (neg) 0 -% q else q;
+fn sdiv_wide_tail(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
+    const av = a.*;
+    const bv = b.*;
+    const neg_a = @as(i256, @bitCast(av)) < 0;
+    const neg_b = @as(i256, @bitCast(bv)) < 0;
+    const abs_a: u256 = if (neg_a) 0 -% av else av;
+    const abs_b: u256 = if (neg_b) 0 -% bv else bv;
+    const al: [4]u64 = @bitCast(abs_a);
+    const bl: [4]u64 = @bitCast(abs_b);
+    const q: u256 = if ((bl[1] | bl[2] | bl[3]) == 0)
+        @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]))
+    else if ((bl[2] | bl[3]) == 0 and al[3] == 0) blk: {
+        const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
+        break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+    } else uint.div(abs_a, abs_b);
+    out.* = if (neg_a != neg_b) 0 -% q else q;
 }
 
 noinline fn smod_wide_slow(abs_a: u256, abs_b: u256, neg_a: bool, out: *u256) void {
@@ -110,24 +141,23 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const al: [4]u64 = @bitCast(av);
     const bl: [4]u64 = @bitCast(bv);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
-        if ((al[2] | al[3]) == 0) {
-            const res = uint.div_u128_by_u64(al[1], al[0], bl[0]);
-            out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
-        } else {
-            out.* = @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]));
+        if ((al[2] | al[3]) == 0 and al[1] < bl[0]) {
+            out.* = uint.div_u128_lt_by_u64(al[1], al[0], bl[0]);
+            return;
         }
-        return;
+        return @call(tail_call, div_wide_tail, .{ a, b, out });
     }
     if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
         if (al[2] == 0) {
-            out.* = uint.div_u128_by_u128(al[0], al[1], bl[0], bl[1]);
-        } else {
-            const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
-            out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+            out.* = uint.div_u128_by_u128_leaf(al[0], al[1], bl[0], bl[1]);
+            return;
         }
-        return;
+        if (al[2] < bl[1] or (al[2] == bl[1] and al[1] < bl[0])) {
+            out.* = uint.div_u192_lt_by_u128_leaf(al[0], al[1], al[2], bl[0], bl[1]);
+            return;
+        }
     }
-    return @call(.never_inline, div_wide_slow, .{ av, bv, out });
+    return @call(tail_call, div_wide_tail, .{ a, b, out });
 }
 
 fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
@@ -144,24 +174,26 @@ fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const al: [4]u64 = @bitCast(abs_a);
     const bl: [4]u64 = @bitCast(abs_b);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
-        const q: u256 = if ((al[2] | al[3]) == 0) blk: {
-            const res = uint.div_u128_by_u64(al[1], al[0], bl[0]);
-            break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
-        } else @bitCast(uint.div_u256_by_u64_quotient(al, bl[0]));
-        out.* = if (neg_a != neg_b) 0 -% q else q;
-        return;
+        if ((al[2] | al[3]) == 0 and al[1] < bl[0]) {
+            const q: u256 = uint.div_u128_lt_by_u64(al[1], al[0], bl[0]);
+            out.* = if (neg_a != neg_b) 0 -% q else q;
+            return;
+        }
+        return @call(tail_call, sdiv_wide_tail, .{ a, b, out });
     }
     if ((bl[2] | bl[3]) == 0 and al[3] == 0) {
-        const q: u256 = if (al[2] == 0)
-            uint.div_u128_by_u128(al[0], al[1], bl[0], bl[1])
-        else blk: {
-            const res = uint.div_u192_by_u128(al[0], al[1], al[2], bl[0], bl[1]);
-            break :blk @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
-        };
-        out.* = if (neg_a != neg_b) 0 -% q else q;
-        return;
+        if (al[2] == 0) {
+            const q: u256 = uint.div_u128_by_u128_leaf(al[0], al[1], bl[0], bl[1]);
+            out.* = if (neg_a != neg_b) 0 -% q else q;
+            return;
+        }
+        if (al[2] < bl[1] or (al[2] == bl[1] and al[1] < bl[0])) {
+            const q: u256 = uint.div_u192_lt_by_u128_leaf(al[0], al[1], al[2], bl[0], bl[1]);
+            out.* = if (neg_a != neg_b) 0 -% q else q;
+            return;
+        }
     }
-    return @call(.never_inline, sdiv_wide_slow, .{ abs_a, abs_b, neg_a != neg_b, out });
+    return @call(tail_call, sdiv_wide_tail, .{ a, b, out });
 }
 
 fn h_mod(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
