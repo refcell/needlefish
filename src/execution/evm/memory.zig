@@ -89,6 +89,7 @@ pub const Memory = struct {
 /// Copy `source[offset..offset+destination.len]` into `destination`, zero-filling
 /// past the end of `source` (CALLDATACOPY, CODECOPY, EXTCODECOPY semantics).
 pub fn copy_padded(destination: []u8, source: []const u8, offset: u256) void {
+    if (destination.len == 0) return;
     if (offset >= source.len) {
         @memset(destination, 0);
         return;
@@ -97,7 +98,7 @@ pub fn copy_padded(destination: []u8, source: []const u8, offset: u256) void {
     const available = source.len - start;
     const count = @min(available, destination.len);
     @memcpy(destination[0..count], source[start..][0..count]);
-    @memset(destination[count..], 0);
+    if (count < destination.len) @memset(destination[count..], 0);
     assert(count <= destination.len);
 }
 

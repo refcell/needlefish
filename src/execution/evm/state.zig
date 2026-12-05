@@ -29,13 +29,13 @@ pub const AccountInfo = struct {
     /// empty root). Needed for the EIP-7610 creation collision rule.
     has_storage: bool = false,
 
-    pub fn is_empty(info: *const AccountInfo) bool {
+    pub inline fn is_empty(info: *const AccountInfo) bool {
         return info.nonce == 0 and info.balance == 0 and
-            std.mem.eql(u8, &info.code_hash, &primitives.keccak_empty);
+            b256_eql(&info.code_hash, &primitives.keccak_empty);
     }
 
-    pub fn has_code(info: *const AccountInfo) bool {
-        return !std.mem.eql(u8, &info.code_hash, &primitives.keccak_empty);
+    pub inline fn has_code(info: *const AccountInfo) bool {
+        return !b256_eql(&info.code_hash, &primitives.keccak_empty);
     }
 };
 
@@ -127,6 +127,28 @@ const AddressWords = struct {
     }
 };
 
+/// Word-wise equality for 20-byte addresses; avoids out-of-line `_mem.eqlBytes` calls.
+pub inline fn address_eql(a: *const Address, b: *const Address) bool {
+    return AddressWords.of(a).eql(AddressWords.of(b));
+}
+
+/// Whether bytes 0..18 of an address are all zero (necessary for every Ethereum precompile).
+pub inline fn address_top18_zero(address: *const Address) bool {
+    const low = std.mem.readInt(u64, address[0..8], .little);
+    const middle = std.mem.readInt(u64, address[8..16], .little);
+    const tail = std.mem.readInt(u16, address[16..18], .little);
+    return (low | middle | tail) == 0;
+}
+
+/// Branchless word-wise equality for 32-byte hashes; avoids out-of-line `_mem.eqlBytes` calls.
+pub inline fn b256_eql(a: *const B256, b: *const B256) bool {
+    const d0 = std.mem.readInt(u64, a[0..8], .little) ^ std.mem.readInt(u64, b[0..8], .little);
+    const d1 = std.mem.readInt(u64, a[8..16], .little) ^ std.mem.readInt(u64, b[8..16], .little);
+    const d2 = std.mem.readInt(u64, a[16..24], .little) ^ std.mem.readInt(u64, b[16..24], .little);
+    const d3 = std.mem.readInt(u64, a[24..32], .little) ^ std.mem.readInt(u64, b[24..32], .little);
+    return (d0 | d1 | d2 | d3) == 0;
+}
+
 /// Storage-slot map context. `AutoContext` streams the key's fields through wyhash and
 /// compares bytes element-wise; together that was ~40% of an SSTORE/SLOAD loop. This
 /// folds the key's 64-bit limbs and finishes with the murmur3 `fmix64` avalanche, and
@@ -159,6 +181,14 @@ pub const StorageKeyContext = struct {
         return x;
     }
 };
+
+pub inline fn u256_to_address_fast(value: u256) Address {
+    var out: Address = undefined;
+    std.mem.writeInt(u32, out[0..4], @truncate(value >> 128), .big);
+    std.mem.writeInt(u64, out[4..12], @truncate(value >> 64), .big);
+    std.mem.writeInt(u64, out[12..20], @truncate(value), .big);
+    return out;
+}
 
 /// Account map context: the 20-byte address folded into one 64-bit word and avalanched,
 /// compared as words. `AutoContext` hashes the bytes through wyhash and compares them
@@ -323,24 +353,38 @@ pub const StaticWarm = struct {
     coinbase: ?Address = null,
 
     /// Whether `address` is a precompile or native contract (excludes EIP-3651 coinbase).
-    pub fn is_builtin(warm: *const StaticWarm, address: Address) bool {
-        if (std.mem.allEqual(u8, address[0..18], 0)) {
+    pub inline fn is_builtin(warm: *const StaticWarm, address: Address) bool {
+        return warm.is_builtin_ptr(&address);
+    }
+
+    pub inline fn is_builtin_ptr(warm: *const StaticWarm, address: *const Address) bool {
+        if (address_top18_zero(address)) {
             const number = std.mem.readInt(u16, address[18..20], .big);
             if (number < 32) return (warm.precompiles >> @intCast(number)) & 1 == 1;
             if (number == 0x100) return warm.p256;
         }
+        if (warm.natives.len == 0) return false;
+        return warm.contains_native(address);
+    }
+
+    noinline fn contains_native(warm: *const StaticWarm, address: *const Address) bool {
+        @branchHint(.cold);
         assert(warm.natives.len <= 16);
-        for (warm.natives) |native| {
-            if (std.mem.eql(u8, &native, &address)) return true;
+        for (warm.natives) |*native| {
+            if (address_eql(native, address)) return true;
         }
         return false;
     }
 
-    pub fn contains(warm: *const StaticWarm, address: Address) bool {
-        if (warm.coinbase) |coinbase| {
-            if (std.mem.eql(u8, &coinbase, &address)) return true;
+    pub inline fn contains(warm: *const StaticWarm, address: Address) bool {
+        return warm.contains_ptr(&address);
+    }
+
+    pub inline fn contains_ptr(warm: *const StaticWarm, address: *const Address) bool {
+        if (warm.coinbase) |*coinbase| {
+            if (address_eql(coinbase, address)) return true;
         }
-        return warm.is_builtin(address);
+        return warm.is_builtin_ptr(address);
     }
 };
 
@@ -379,6 +423,11 @@ pub const State = struct {
     listed_accounts: AddressMap(void) = .empty,
     journal: []Entry,
     journal_len: u32 = 0,
+    /// Exclusive end index in `journal` of the last `.account_touched` or `.self_destructed`.
+    finalize_end: u32 = 0,
+    /// Non-empty sender/callee touched without a 64-byte journal entry; cleared on finalize.
+    tx_sender_touched: ?*Account = null,
+    top_callee_touched: ?*Account = null,
     logs: []Log,
     logs_len: u32 = 0,
     log_data: []u8,
@@ -472,10 +521,16 @@ pub const State = struct {
         assert(state.is_ordinary(address));
     }
 
-    pub fn is_ordinary(state: *const State, address: Address) bool {
+    pub inline fn is_ordinary(state: *const State, address: Address) bool {
+        if (state.ordinary_count == 0) return false;
+        return state.is_ordinary_slow(&address);
+    }
+
+    noinline fn is_ordinary_slow(state: *const State, address: *const Address) bool {
+        @branchHint(.cold);
         assert(state.ordinary_count <= ordinary_max);
-        for (state.ordinary[0..state.ordinary_count]) |other| {
-            if (std.mem.eql(u8, &other, &address)) return true;
+        for (state.ordinary[0..state.ordinary_count]) |*other| {
+            if (address_eql(other, address)) return true;
         }
         return false;
     }
@@ -525,6 +580,9 @@ pub const State = struct {
         if (state.listed_slots.count() > 0) state.listed_slots.clearRetainingCapacity();
         if (state.listed_accounts.count() > 0) state.listed_accounts.clearRetainingCapacity();
         state.journal_len = 0;
+        state.finalize_end = 0;
+        state.tx_sender_touched = null;
+        state.top_callee_touched = null;
         state.logs_len = 0;
         state.log_data_len = 0;
         state.code_store_len = 0;
@@ -536,13 +594,13 @@ pub const State = struct {
         assert(state.accounts.count() == 0);
     }
 
-    fn clear_hot_slots(state: *State) void {
+    noinline fn clear_hot_slots(state: *State) void {
         @branchHint(.cold);
         state.hot_epoch = 1;
         state.hot_slots = @splat(.{});
     }
 
-    fn bump_hot_epoch(state: *State) void {
+    inline fn bump_hot_epoch(state: *State) void {
         state.hot_epoch +%= 1;
         if (state.hot_epoch == 0) state.clear_hot_slots();
     }
@@ -564,14 +622,26 @@ pub const State = struct {
         state.unborn_count = 0;
         state.unborn_overflow = false;
         state.journal_len = 0;
+        state.finalize_end = 0;
+        state.tx_sender_touched = null;
+        state.top_callee_touched = null;
         state.logs_len = 0;
         state.log_data_len = 0;
-        state.clear_transient();
+        if (state.transient.count() | state.listed_slots.count() |
+            state.listed_accounts.count() != 0)
+        {
+            state.clear_tx_maps();
+        }
         assert(state.transient.count() == 0);
-        if (state.listed_slots.count() > 0) state.listed_slots.clearRetainingCapacity();
         assert(state.listed_slots.count() == 0);
-        if (state.listed_accounts.count() > 0) state.listed_accounts.clearRetainingCapacity();
         assert(state.listed_accounts.count() == 0);
+    }
+
+    noinline fn clear_tx_maps(state: *State) void {
+        @branchHint(.cold);
+        state.clear_transient();
+        if (state.listed_slots.count() > 0) state.listed_slots.clearRetainingCapacity();
+        if (state.listed_accounts.count() > 0) state.listed_accounts.clearRetainingCapacity();
     }
 
     /// Empties transient storage. Entries are removed only here (reverts restore values in
@@ -622,6 +692,7 @@ pub const State = struct {
             state.journal_len -= 1;
             undo(state, state.journal[state.journal_len]);
         }
+        state.finalize_end = @min(state.finalize_end, state.journal_len);
         state.logs_len = point.logs_len;
         state.log_data_len = point.log_data_len;
         state.checkpoint_epoch +%= 1;
@@ -720,20 +791,39 @@ pub const State = struct {
     /// `load` for system reads, which leave the account unseen by the transaction (an
     /// account the transaction already read stays seen).
     pub fn load_unseen(state: *State, address: Address) Error!*Account {
-        if (state.accounts.getPtr(address)) |account| return account;
-        if (state.accounts.count() >= state.limits.accounts_max) return error.StateFull;
-        const info = try state.database.basic(address);
-        const index = state.accounts.count();
-        const entry = state.accounts.getOrPutAssumeCapacity(address);
-        assert(!entry.found_existing);
-        assert(state.accounts.count() == index + 1);
-        state.account_list[index] = entry.value_ptr;
-        entry.value_ptr.* = .{
+        if (state.accounts.count() < state.limits.accounts_max) {
+            const entry = state.accounts.getOrPutAssumeCapacity(address);
+            if (entry.found_existing) return entry.value_ptr;
+            return state.populate_new_account(address, entry.value_ptr);
+        }
+        return state.load_unseen_full(address);
+    }
+
+    noinline fn populate_new_account(
+        state: *State,
+        address: Address,
+        slot: *Account,
+    ) Error!*Account {
+        const info = state.database.basic(address) catch |err| {
+            @branchHint(.cold);
+            _ = state.accounts.remove(address);
+            return err;
+        };
+        const index = state.accounts.count() - 1;
+        assert(index < state.account_list.len);
+        state.account_list[index] = slot;
+        slot.* = .{
             .address = address,
             .info = info orelse .{},
             .in_database = info != null,
         };
-        return entry.value_ptr;
+        return slot;
+    }
+
+    noinline fn load_unseen_full(state: *State, address: Address) Error!*Account {
+        @branchHint(.cold);
+        assert(state.accounts.count() >= state.limits.accounts_max);
+        return state.accounts.getPtr(address) orelse error.StateFull;
     }
 
     pub const Access = struct {
@@ -777,10 +867,12 @@ pub const State = struct {
                 return result;
             }
             const info = state.database.basic(address) catch |err| {
+                @branchHint(.cold);
                 _ = state.accounts.remove(address);
                 return err;
             };
             const index = state.accounts.count() - 1;
+            assert(index < state.account_list.len);
             state.account_list[index] = entry.value_ptr;
             const has_code = info != null and info.?.has_code();
             entry.value_ptr.* = .{
@@ -790,10 +882,20 @@ pub const State = struct {
                 .seen_tx = if (has_code) 0 else state.tx_id,
             };
             if (has_code) return null;
-            var result = try state.warm(entry.value_ptr);
-            result.seen = false;
-            return result;
+            const is_cold = !state.static_warm.contains_ptr(&address) and
+                !state.is_listed_account(address);
+            if (is_cold) {
+                try state.record(.account_warmed, @intFromPtr(entry.value_ptr), 0, 0);
+                entry.value_ptr.warm_tx = state.tx_id;
+            }
+            return .{ .account = entry.value_ptr, .is_cold = is_cold, .seen = false };
         }
+        return state.access_if_no_code_full(address);
+    }
+
+    noinline fn access_if_no_code_full(state: *State, address: Address) Error!?Access {
+        @branchHint(.cold);
+        assert(state.accounts.count() >= state.limits.accounts_max);
         const account = state.accounts.getPtr(address) orelse return error.StateFull;
         if (account.info.has_code()) return null;
         const seen = account.seen_tx == state.tx_id;
@@ -832,10 +934,15 @@ pub const State = struct {
         return state.listed_accounts.contains(address);
     }
 
-    fn warm(state: *State, account: *Account) Error!Access {
-        const address = account.address;
-        const is_cold = account.warm_tx != state.tx_id and
-            !state.static_warm.contains(address) and !state.is_listed_account(address);
+    inline fn warm(state: *State, account: *Account) Error!Access {
+        if (account.warm_tx == state.tx_id) return .{ .account = account, .is_cold = false };
+        return state.warm_cold(account);
+    }
+
+    noinline fn warm_cold(state: *State, account: *Account) Error!Access {
+        assert(account.warm_tx != state.tx_id);
+        const is_cold = !state.static_warm.contains_ptr(&account.address) and
+            !state.is_listed_account(account.address);
         if (is_cold) {
             try state.record(.account_warmed, @intFromPtr(account), 0, 0);
             account.warm_tx = state.tx_id;
@@ -843,8 +950,49 @@ pub const State = struct {
         return .{ .account = account, .is_cold = is_cold };
     }
 
+    /// Mark an account seen and warm for the whole transaction without a journal entry.
+    /// Valid only for transaction-level warmings (sender, callee) that no frame revert can undo.
+    pub inline fn warm_tx_account(state: *State, account: *Account) void {
+        assert(state.journal_len <= state.journal.len);
+        account.seen_tx = state.tx_id;
+        account.warm_tx = state.tx_id;
+    }
+
+    /// Update balance outside any revertible frame (tx upfront gas buy and post-exec fee payouts).
+    pub inline fn set_balance_unjournaled(account: *Account, balance: u256) void {
+        account.info.balance = balance;
+        account.dirty = true;
+    }
+
+    /// Update nonce outside any revertible frame (tx sender nonce increment).
+    pub inline fn set_nonce_unjournaled(account: *Account, nonce: u64) void {
+        account.info.nonce = nonce;
+        account.dirty = true;
+    }
+
+    /// Apply EIP-161 / pre-Spurious Dragon touch finalization immediately after execution.
+    /// Equivalent to `touch(account)` followed by `finalize_transaction`, without a journal write.
+    pub fn finalize_touch_immediate(
+        state: *State,
+        comptime fork: Fork,
+        account: *Account,
+    ) Error!void {
+        if (account.self_destructed) {
+            @branchHint(.cold);
+            try state.touch(account);
+            return;
+        }
+        if (account.touched) return;
+        if (fork.at_least(.spurious_dragon) and account.info.is_empty()) {
+            if (account.in_database or account.dirty) state.destroy(account);
+        } else {
+            account.in_database = true;
+            account.dirty = true;
+        }
+    }
+
     pub fn is_warm(state: *State, address: Address) bool {
-        if (state.static_warm.contains(address)) return true;
+        if (state.static_warm.contains_ptr(&address)) return true;
         if (state.is_listed_account(address)) return true;
         const account = state.accounts.getPtr(address) orelse return false;
         return account.warm_tx == state.tx_id;
@@ -868,10 +1016,37 @@ pub const State = struct {
         return bytes;
     }
 
-    pub fn touch(state: *State, account: *Account) Error!void {
+    pub inline fn touch(state: *State, account: *Account) Error!void {
         if (account.touched) return;
         try state.record(.account_touched, @intFromPtr(account), 0, 0);
+        state.finalize_end = state.journal_len;
         account.touched = true;
+    }
+
+    /// Touch a guaranteed non-empty sender before checkpoint 0 without a journal entry.
+    pub inline fn touch_tx_sender(state: *State, account: *Account) void {
+        assert(!account.touched);
+        assert(!account.info.is_empty());
+        assert(state.tx_sender_touched == null);
+        account.touched = true;
+        state.tx_sender_touched = account;
+    }
+
+    /// Touch a guaranteed non-empty, in-database top-level callee without a journal entry.
+    pub inline fn touch_top_callee(state: *State, account: *Account) void {
+        assert(!account.touched);
+        assert(account.in_database);
+        assert(!account.info.is_empty());
+        assert(state.top_callee_touched == null);
+        account.touched = true;
+        state.top_callee_touched = account;
+    }
+
+    pub inline fn clear_top_callee_touched(state: *State) void {
+        if (state.top_callee_touched) |callee| {
+            callee.touched = false;
+            state.top_callee_touched = null;
+        }
     }
 
     pub fn set_balance(state: *State, account: *Account, balance: u256) Error!void {
@@ -888,10 +1063,15 @@ pub const State = struct {
 
     /// Move `value` wei. Returns false (and changes nothing) if `from` cannot pay.
     pub fn transfer(state: *State, from: *Account, to: *Account, value: u256) Error!bool {
+        if (value == 0) {
+            try state.touch(from);
+            try state.touch(to);
+            return true;
+        }
         if (from.info.balance < value) return false;
         try state.touch(from);
         try state.touch(to);
-        if (value == 0 or from == to) return true;
+        if (from == to) return true;
         try state.set_balance(from, from.info.balance - value);
         // Total supply is far below 2^256, so the receiving balance cannot overflow.
         try state.set_balance(to, to.info.balance + value);
@@ -999,6 +1179,7 @@ pub const State = struct {
         if (destroys or account != target_account) try state.set_balance(account, 0);
         if (destroys and !account.self_destructed) {
             try state.record(.self_destructed, @intFromPtr(account), 0, 0);
+            state.finalize_end = state.journal_len;
             account.self_destructed = true;
         }
         try state.touch(account);
@@ -1291,9 +1472,34 @@ pub const State = struct {
     /// End-of-transaction rules: destroy self-destructed accounts, clear touched empty
     /// accounts (EIP-161) or persist touched ones (pre-Spurious Dragon).
     pub fn finalize_transaction(state: *State, comptime fork: Fork) void {
-        for (state.journal[0..state.journal_len]) |entry| {
+        assert(state.finalize_end <= state.journal_len);
+        if (state.tx_sender_touched) |sender| {
+            sender.touched = false;
+            if (!sender.self_destructed) {
+                sender.in_database = true;
+                sender.dirty = true;
+            }
+            state.tx_sender_touched = null;
+        }
+        if (state.top_callee_touched) |callee| {
+            callee.touched = false;
+            if (!callee.self_destructed) {
+                callee.in_database = true;
+                callee.dirty = true;
+            }
+            state.top_callee_touched = null;
+        }
+        if (state.finalize_end != 0) state.finalize_journal(fork);
+        state.journal_len = 0;
+        state.finalize_end = 0;
+    }
+
+    noinline fn finalize_journal(state: *State, comptime fork: Fork) void {
+        @branchHint(.cold);
+        for (state.journal[0..state.finalize_end]) |entry| {
             switch (entry.kind) {
                 .self_destructed => {
+                    @branchHint(.cold);
                     account_at(entry).destroyed_tx = state.tx_id;
                     state.destroy(account_at(entry));
                 },
@@ -1311,10 +1517,10 @@ pub const State = struct {
                 else => {},
             }
         }
-        state.journal_len = 0;
     }
 
-    fn destroy(state: *State, account: *Account) void {
+    noinline fn destroy(state: *State, account: *Account) void {
+        @branchHint(.cold);
         account.info = .{ .code = &.{} };
         account.self_destructed = false;
         account.touched = false;

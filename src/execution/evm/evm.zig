@@ -394,48 +394,23 @@ pub const Evm = struct {
     }
 
     pub fn execute_fork(evm: *Evm, comptime fork: Fork, message: Message) Error!Outcome {
+        return evm.execute_fork_ptr(fork, &message);
+    }
+
+    pub fn execute_fork_ptr(evm: *Evm, comptime fork: Fork, message: *const Message) Error!Outcome {
         assert(evm.frames_len == 0);
         evm.return_len = 0;
         evm.fatal_error = null;
         // No frame is live, so the cache's analyses can be dropped once it has filled.
-        if (evm.code_cache.full) evm.code_cache.reset();
-        if (evm.schedules.full) evm.schedules.reset();
+        if (evm.code_cache.full or evm.schedules.full) evm.reset_full_caches();
         errdefer {
             evm.frames_len = 0;
             evm.arena.release(0);
         }
-        var step: Step = switch (message.kind) {
-            .call => call: {
-                const code_address = if (message.target_account) |target_acc|
-                    try evm.resolve_code_address_account(fork, target_acc)
-                else
-                    try evm.resolve_code_address(fork, message.target);
-                // A delegate goes in loaded, so the frame does not stamp it as read.
-                const delegated = !std.mem.eql(u8, &code_address, &message.target);
-                break :call try evm.traced_call(fork, .{
-                    .kind = if (message.is_static) .staticcall else .call,
-                    .target = message.target,
-                    .code_address = code_address,
-                    .value = message.value,
-                    .input = message.input,
-                    .gas_limit = message.gas_limit,
-                    .target_account = message.target_account,
-                    .caller_account = message.caller_account,
-                    .code_account = if (delegated)
-                        (try evm.state.access_unseen(code_address)).account
-                    else
-                        message.target_account,
-                }, null, message.caller);
-            },
-            .create => try evm.traced_create(fork, .{
-                .is_create2 = false,
-                .caller = message.caller,
-                .value = message.value,
-                .init_code = message.input,
-                .salt = 0,
-                .gas_limit = message.gas_limit,
-            }, null),
-        };
+        var step: Step = if (message.kind == .call)
+            try evm.start_top_call(fork, message)
+        else
+            try evm.start_top_create(fork, message);
         while (true) {
             switch (step) {
                 .done => |outcome| {
@@ -446,18 +421,184 @@ pub const Evm = struct {
                 .frame => {},
             }
             const frame = &evm.frames[evm.frames_len - 1];
-            const stepping = evm.tracer != null and evm.tracer.?.step != null;
-            const exit = if (stepping)
-                interpreter.run(fork, true, evm, frame)
+            const exit = if (evm.tracer != null and evm.tracer.?.step != null)
+                evm.run_stepping(fork, frame)
             else
                 evm.run_fast_frame(fork, frame);
             step = switch (exit) {
                 .fatal => return evm.fatal_error.?,
-                .call => try evm.traced_call(fork, evm.pending.call, frame, frame.address),
+                .call => try evm.traced_call(fork, &evm.pending.call, frame, frame.address),
                 .create => try evm.traced_create(fork, evm.pending.create, frame),
                 else => .{ .done = try evm.finish_frame(fork, exit) },
             };
         }
+    }
+
+    noinline fn reset_full_caches(evm: *Evm) void {
+        @branchHint(.cold);
+        if (evm.code_cache.full) evm.code_cache.reset();
+        if (evm.schedules.full) evm.schedules.reset();
+    }
+
+    noinline fn run_stepping(evm: *Evm, comptime fork: Fork, frame: *Frame) Exit {
+        @branchHint(.cold);
+        assert(evm.tracer != null and evm.tracer.?.step != null);
+        return interpreter.run(fork, true, evm, frame);
+    }
+
+    const ResolvedCode = struct {
+        code_account: ?*Account,
+        code: ?[]const u8 = null,
+    };
+
+    fn resolve_code_target(
+        evm: *Evm,
+        comptime fork: Fork,
+        target: Address,
+        target_account: ?*Account,
+    ) Error!ResolvedCode {
+        if (!fork.at_least(.prague)) {
+            return .{ .code_account = target_account };
+        }
+        const account = target_account orelse try evm.state.load(target);
+        const code = try evm.state.code(account);
+        if (code.len == bytecode.delegation_len) {
+            @branchHint(.unlikely);
+            if (bytecode.delegation_target(code)) |delegate| {
+                const accessed = try evm.state.access_unseen(delegate);
+                return .{ .code_account = accessed.account };
+            }
+        }
+        return .{ .code_account = account, .code = code };
+    }
+
+    fn start_top_call(evm: *Evm, comptime fork: Fork, message: *const Message) Error!Step {
+        assert(evm.frames_len == 0);
+        assert(message.kind == .call);
+        const resolved = try evm.resolve_code_target(fork, message.target, message.target_account);
+        const kind: CallKind = if (message.is_static) .staticcall else .call;
+        if (evm.tracer) |t| evm.trace_top_enter(fork, t, kind, message);
+        const checkpoint = evm.state.checkpoint();
+        const account = message.target_account orelse try evm.state.load(message.target);
+        const from = message.caller_account orelse try evm.state.load(message.caller);
+        const is_maybe_builtin = state_module.address_top18_zero(&message.target) or
+            evm.block.op != null;
+        if (message.value == 0 and from.touched and !is_maybe_builtin and
+            account.in_database and (account.info.nonce != 0 or account.info.has_code()))
+        {
+            if (!account.touched) evm.state.touch_top_callee(account);
+        } else if (!try evm.state.transfer(from, account, message.value)) {
+            evm.state.revert(checkpoint);
+            return failed(message.gas_limit, .revert);
+        }
+        if (is_maybe_builtin) {
+            if (try evm.run_top_builtin(
+                fork,
+                message,
+                kind,
+                resolved,
+                account,
+                from,
+                checkpoint,
+            )) |step| return step;
+        }
+        const code_account = resolved.code_account orelse account;
+        const code = resolved.code orelse try evm.state.code(code_account);
+        const stepping = evm.tracer != null and evm.tracer.?.step != null;
+        if (code.len == 0 or (!stepping and code.len == 1 and code[0] == 0x00)) {
+            return .{ .done = .{
+                .status = .success,
+                .exit = .stop,
+                .gas_remaining = message.gas_limit,
+                .gas_refund = 0,
+                .output = &.{},
+            } };
+        }
+        try evm.push_frame(&.{
+            .kind = .call,
+            .code = code,
+            .code_hash = code_account.info.code_hash,
+            .gas = message.gas_limit,
+            .input = message.input,
+            .address = message.target,
+            .account = account,
+            .caller = message.caller,
+            .value = message.value,
+            .is_static = message.is_static,
+            .depth = 0,
+            .checkpoint = checkpoint,
+        }, null);
+        return .frame;
+    }
+
+    noinline fn trace_top_enter(
+        evm: *Evm,
+        comptime fork: Fork,
+        tracer: *const Tracer,
+        kind: CallKind,
+        message: *const Message,
+    ) void {
+        @branchHint(.cold);
+        evm.trace_call_enter(
+            fork,
+            tracer,
+            kind,
+            message.caller,
+            message.target,
+            message.value,
+            message.gas_limit,
+            message.input,
+            0,
+        );
+    }
+
+    noinline fn run_top_builtin(
+        evm: *Evm,
+        comptime fork: Fork,
+        message: *const Message,
+        kind: CallKind,
+        resolved: ResolvedCode,
+        account: *Account,
+        from: *Account,
+        checkpoint: state_module.Checkpoint,
+    ) Error!?Step {
+        @branchHint(.cold);
+        assert(message.kind == .call);
+        const code_address = if (resolved.code_account) |ca| ca.address else message.target;
+        const req = CallRequest{
+            .kind = kind,
+            .target = message.target,
+            .code_address = code_address,
+            .value = message.value,
+            .input = message.input,
+            .gas_limit = message.gas_limit,
+            .target_account = account,
+            .caller_account = from,
+            .code_account = resolved.code_account,
+        };
+        const call = NativeCall{
+            .caller = message.caller,
+            .value = message.value,
+            .is_static = message.is_static,
+        };
+        return evm.run_builtin_slow(fork, &req, checkpoint, call);
+    }
+
+    noinline fn start_top_create(
+        evm: *Evm,
+        comptime fork: Fork,
+        message: *const Message,
+    ) Error!Step {
+        @branchHint(.cold);
+        assert(message.kind == .create);
+        return evm.traced_create(fork, .{
+            .is_create2 = false,
+            .caller = message.caller,
+            .value = message.value,
+            .init_code = message.input,
+            .salt = 0,
+            .gas_limit = message.gas_limit,
+        }, null);
     }
 
     /// Run one untraced frame through the adaptive Tier 0 -> Tier 1 -> Tier 2 JIT engine.
@@ -476,28 +617,38 @@ pub const Evm = struct {
         if (mode == .cold_only or frame.code_hash == null) {
             return evm.run_tier0(fork, frame, false);
         }
-        const hash = frame.code_hash.?;
+        const hash_ptr = &(frame.code_hash.?);
         const jit_allowed = (mode == .adaptive or mode == .jit_eager) and
             frame.gas <= std.math.maxInt(i64) and evm.tracer == null;
         if (jit_allowed) {
             const allow_evict = frame.depth == 0;
             const eager = mode == .jit_eager;
-            if (evm.jit_cache.lookup(&hash, fork, frame.raw_code, eager, allow_evict)) |prog| {
+            if (evm.jit_cache.lookup(hash_ptr, fork, frame.raw_code, eager, allow_evict)) |prog| {
                 return jit.execute_frame(fork, evm, frame, prog);
             }
         }
-        if (evm.schedules.get(&hash, fork)) |sched| {
+        if (evm.schedules.get(hash_ptr, fork)) |sched| {
             return evm.run_tier1(fork, frame, sched, sched.items.ptr);
         }
-        if (evm.schedules.mark_seen_code(&hash, frame.raw_code.len)) {
-            if (evm.schedules.put(&hash, fork, frame.raw_code)) |sched| {
+        return evm.run_tier1_compile_or_tier0(fork, frame, hash_ptr);
+    }
+
+    noinline fn run_tier1_compile_or_tier0(
+        evm: *Evm,
+        comptime fork: Fork,
+        frame: *Frame,
+        hash: *const B256,
+    ) Exit {
+        @branchHint(.cold);
+        if (evm.schedules.mark_seen_code(hash, frame.raw_code.len)) {
+            if (evm.schedules.put(hash, fork, frame.raw_code)) |sched| {
                 return evm.run_tier1(fork, frame, sched, sched.items.ptr);
             }
         }
         return evm.run_tier0(fork, frame, true);
     }
 
-    fn run_tier0(evm: *Evm, comptime fork: Fork, frame: *Frame, allow_osr: bool) Exit {
+    noinline fn run_tier0(evm: *Evm, comptime fork: Fork, frame: *Frame, allow_osr: bool) Exit {
         return switch (tco_cold.run(fork, evm, frame, allow_osr)) {
             .exit => |ex| ex,
             .osr_promote => |target_pc| blk: {
@@ -514,7 +665,7 @@ pub const Evm = struct {
         };
     }
 
-    fn run_tier1(
+    noinline fn run_tier1(
         evm: *Evm,
         comptime fork: Fork,
         frame: *Frame,
@@ -537,6 +688,9 @@ pub const Evm = struct {
             .fork_index = @backingInt(fork),
         };
         const sp = frame.fast_sp;
+        if (sp == frame.fast_base) {
+            return cursor[0].handler(&ctx, cursor, sp, frame.gas, 0, 0, 0, 0);
+        }
         const tos = tco_abi.to_limbs(sp[0]);
         return cursor[0].handler(&ctx, cursor, sp, frame.gas, tos[0], tos[1], tos[2], tos[3]);
     }
@@ -550,15 +704,18 @@ pub const Evm = struct {
         const epoch = evm.state.reset_epoch;
         if (evm.last_static_sched) |cached| {
             if (cached.fork == fork and cached.tx_id == tx_id and cached.reset_epoch == epoch and
-                std.mem.eql(u8, &cached.address, &target) and cached.account.warm_tx == tx_id and
-                std.mem.eql(u8, &cached.account.info.code_hash, &cached.code_hash))
+                state_module.address_eql(&cached.address, &target) and
+                cached.account.warm_tx == tx_id and
+                state_module.b256_eql(&cached.account.info.code_hash, &cached.code_hash))
             {
                 return cached;
             }
         }
         const acc = evm.state.accounts.getPtr(target) orelse return null;
         if (acc.warm_tx != tx_id) return null;
-        if (!evm.state.is_ordinary(target)) {
+        if ((state_module.address_top18_zero(&target) or evm.block.op != null) and
+            !evm.state.is_ordinary(target))
+        {
             if (precompiles.lookup_with_features(
                 fork,
                 evm.op_upgrade(),
@@ -603,7 +760,7 @@ pub const Evm = struct {
         gas_req: u256,
     ) ?InlineStaticOutcome {
         if (evm.tracer != null or parent.depth >= evm.config.depth_max) return null;
-        const target = primitives.u256_to_address(sp[1]);
+        const target = state_module.u256_to_address_fast(sp[1]);
         const cached = evm.lookup_leaf_static_sched(fork, target) orelse return null;
         const in_off_w = sp[2];
         const in_size_w = sp[3];
@@ -653,16 +810,17 @@ pub const Evm = struct {
         gas_in: u64,
     ) ?InlineStaticOutcome {
         if (evm.tracer != null or parent.depth >= evm.config.depth_max) return null;
-        const target = primitives.u256_to_address(sp[1]);
-        if (evm.state.static_warm.precompiles == 0 or evm.state.static_warm.is_builtin(target)) {
+        const target = state_module.u256_to_address_fast(sp[1]);
+        if (evm.state.static_warm.precompiles == 0 or
+            evm.state.static_warm.is_builtin_ptr(&target))
+        {
             return null;
         }
         const in_off_w = sp[2];
         const in_size_w = sp[3];
         const out_off_w = sp[4];
         const out_size_w = sp[5];
-        if (in_off_w > std.math.maxInt(u32) or in_size_w > std.math.maxInt(u32) or
-            out_off_w > std.math.maxInt(u32) or out_size_w > std.math.maxInt(u32)) return null;
+        if ((in_off_w | in_size_w | out_off_w | out_size_w) > std.math.maxInt(u32)) return null;
         const accessed = (evm.state.access_if_no_code(target) catch return null) orelse return null;
         var g = gas_in;
         if (accessed.is_cold) {
@@ -671,13 +829,15 @@ pub const Evm = struct {
             }
             g -= gas.cold_account_access_extra;
         }
-        const in_end = @as(u64, @intCast(in_off_w)) + @as(u64, @intCast(in_size_w));
-        const out_end = @as(u64, @intCast(out_off_w)) + @as(u64, @intCast(out_size_w));
-        if (in_size_w != 0 and !expand_frame_mem(&parent.memory, &g, in_end)) {
-            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
-        }
-        if (out_size_w != 0 and !expand_frame_mem(&parent.memory, &g, out_end)) {
-            return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+        if ((in_size_w | out_size_w) != 0) {
+            const in_end = @as(u64, @intCast(in_off_w)) + @as(u64, @intCast(in_size_w));
+            const out_end = @as(u64, @intCast(out_off_w)) + @as(u64, @intCast(out_size_w));
+            if (in_size_w != 0 and !expand_frame_mem(&parent.memory, &g, in_end)) {
+                return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+            }
+            if (out_size_w != 0 and !expand_frame_mem(&parent.memory, &g, out_end)) {
+                return .{ .exit = .out_of_gas, .gas_out = 0, .success = 0 };
+            }
         }
         evm.return_len = 0;
         return .{ .exit = null, .gas_out = g, .success = 1 };
@@ -708,32 +868,29 @@ pub const Evm = struct {
         else
             &.{};
         const arena_mark = evm.arena.used;
-        child_frame.* = .{
-            .analyzed = .{
-                .code = cached.code,
-                .ops = cached.code,
-                .len = @intCast(cached.code.len),
-                .jumpdests = &.{},
-            },
-            .raw_code = cached.code,
-            .code_hash = cached.code_hash,
-            .fast_base = c_base,
-            .fast_sp = c_base,
-            .gas = child_gas,
-            .stack = stack_module.Stack.init(child_stack[0..stack_module.limit]),
-            .memory = child_mem,
-            .memory_base = child_base,
-            .input = child_input,
-            .address = cached.address,
-            .account = cached.account,
-            .caller = parent.address,
-            .value = 0,
-            .is_static = true,
-            .depth = child_depth,
-            .kind = .call,
-            .checkpoint = cp,
-            .arena_mark = arena_mark,
-        };
+        child_frame.raw_code = cached.code;
+        child_frame.code_hash = cached.code_hash;
+        child_frame.fast_base = c_base;
+        child_frame.fast_sp = c_base;
+        child_frame.tco_schedule = null;
+        child_frame.tco_cursor = null;
+        child_frame.jit_program = null;
+        child_frame.jit_resume_offset = 0;
+        child_frame.pc = 0;
+        child_frame.gas = child_gas;
+        child_frame.refund = 0;
+        child_frame.memory = child_mem;
+        child_frame.memory_base = child_base;
+        child_frame.input = child_input;
+        child_frame.address = cached.address;
+        child_frame.account = cached.account;
+        child_frame.caller = parent.address;
+        child_frame.value = 0;
+        child_frame.is_static = true;
+        child_frame.depth = child_depth;
+        child_frame.kind = .call;
+        child_frame.checkpoint = cp;
+        child_frame.arena_mark = arena_mark;
         evm.return_len = 0;
         const child_exit = evm.run_tier1(fork, child_frame, sched, sched.items.ptr);
         evm.arena.release(arena_mark);
@@ -787,33 +944,61 @@ pub const Evm = struct {
         };
     }
 
-    fn traced_call(
+    noinline fn traced_call(
         evm: *Evm,
         comptime fork: Fork,
-        request: CallRequest,
+        request: *const CallRequest,
         parent: ?*Frame,
         caller_address: Address,
     ) Error!Step {
         if (evm.tracer) |tracer| {
-            tracer.enter(tracer.context, .{
-                .kind = switch (request.kind) {
-                    inline else => |kind| @field(TraceKind, @tagName(kind)),
-                },
-                .from = caller_address,
-                .to = request.target,
-                .value = request.value,
-                .gas = request.gas_limit,
-                .input = request.input,
-                .depth = if (parent) |p| p.depth + 1 else 0,
-                .precompile = evm.is_precompile(fork, request.target),
-            });
+            @branchHint(.cold);
+            evm.trace_call_enter(
+                fork,
+                tracer,
+                request.kind,
+                caller_address,
+                request.target,
+                request.value,
+                request.gas_limit,
+                request.input,
+                if (parent) |p| p.depth + 1 else 0,
+            );
         }
         return evm.start_call(fork, request, parent, caller_address);
     }
 
+    noinline fn trace_call_enter(
+        evm: *Evm,
+        comptime fork: Fork,
+        tracer: *const Tracer,
+        kind: CallKind,
+        from: Address,
+        to: Address,
+        value: u256,
+        gas_limit: u64,
+        input: []const u8,
+        depth: u16,
+    ) void {
+        @branchHint(.cold);
+        tracer.enter(tracer.context, .{
+            .kind = switch (kind) {
+                inline else => |k| @field(TraceKind, @tagName(k)),
+            },
+            .from = from,
+            .to = to,
+            .value = value,
+            .gas = gas_limit,
+            .input = input,
+            .depth = depth,
+            .precompile = evm.is_precompile(fork, to),
+        });
+    }
+
     /// Reports a frame's outcome to the tracer; a successful creation reports the code it
     /// deposited as its output (geth and revm-inspectors do; the frame itself returns none).
-    fn trace_exit(evm: *Evm, tracer: *const Tracer, outcome: Outcome) Error!void {
+    noinline fn trace_exit(evm: *Evm, tracer: *const Tracer, outcome: Outcome) Error!void {
+        @branchHint(.cold);
         var traced = outcome;
         if (outcome.created) |address| {
             assert(outcome.status == .success);
@@ -823,7 +1008,7 @@ pub const Evm = struct {
         tracer.exit(tracer.context, traced);
     }
 
-    fn traced_create(
+    noinline fn traced_create(
         evm: *Evm,
         comptime fork: Fork,
         request: CreateRequest,
@@ -940,7 +1125,7 @@ pub const Evm = struct {
     fn start_call(
         evm: *Evm,
         comptime fork: Fork,
-        request: CallRequest,
+        request: *const CallRequest,
         parent: ?*Frame,
         caller_address: Address,
     ) Error!Step {
@@ -967,14 +1152,16 @@ pub const Evm = struct {
         }
         // EIP-7702: dispatch keys off the called address, never the delegate, so a delegation
         // to a precompile (or native contract) runs that account's empty code, as in revm.
-        const call = NativeCall{ .caller = caller, .value = value, .is_static = is_static };
-        if (try evm.run_builtin(fork, request, checkpoint, call)) |step| return step;
+        if (state_module.address_top18_zero(&request.target) or evm.block.op != null) {
+            const call = NativeCall{ .caller = caller, .value = value, .is_static = is_static };
+            if (try evm.run_builtin_slow(fork, request, checkpoint, call)) |step| return step;
+        }
         const code_account = request.code_account orelse
-            if (std.mem.eql(u8, &request.code_address, &address))
+            if (state_module.address_eql(&request.code_address, &address))
                 account
             else
                 try evm.state.load(request.code_address);
-        assert(std.mem.eql(u8, &code_account.address, &request.code_address));
+        assert(state_module.address_eql(&code_account.address, &request.code_address));
         const code = try evm.state.code(code_account);
         const stepping = evm.tracer != null and evm.tracer.?.step != null;
         if (code.len == 0 or (!stepping and code.len == 1 and code[0] == 0x00)) {
@@ -986,7 +1173,7 @@ pub const Evm = struct {
                 .output = &.{},
             } };
         }
-        try evm.push_frame(.{
+        try evm.push_frame(&.{
             .kind = .call,
             .code = code,
             .code_hash = code_account.info.code_hash,
@@ -1005,13 +1192,14 @@ pub const Evm = struct {
 
     /// Runs the precompile or native contract at the called address, if any: none at an
     /// address an RPC state override made ordinary, whose code runs (geth, Nethermind).
-    fn run_builtin(
+    noinline fn run_builtin_slow(
         evm: *Evm,
         comptime fork: Fork,
-        request: CallRequest,
+        request: *const CallRequest,
         checkpoint: state_module.Checkpoint,
         call: NativeCall,
     ) Error!?Step {
+        @branchHint(.cold);
         if (evm.state.is_ordinary(request.target)) return null;
         if (precompiles.lookup_with_features(
             fork,
@@ -1031,17 +1219,19 @@ pub const Evm = struct {
     /// DELEGATECALL, the interpreter-loaded target otherwise.
     fn call_account(
         evm: *Evm,
-        request: CallRequest,
+        request: *const CallRequest,
         parent: ?*Frame,
         address: Address,
     ) Error!*Account {
-        const account = if (parent != null and std.mem.eql(u8, &parent.?.address, &address))
+        const same_parent = parent != null and
+            state_module.address_eql(&parent.?.address, &address);
+        const account = if (same_parent)
             parent.?.account
         else if (request.target_account) |loaded|
             loaded
         else
             try evm.state.load(address);
-        assert(std.mem.eql(u8, &account.address, &address));
+        assert(state_module.address_eql(&account.address, &address));
         return account;
     }
 
@@ -1049,18 +1239,18 @@ pub const Evm = struct {
     /// account; only top-level calls look it up.
     fn caller_account(
         evm: *Evm,
-        request: CallRequest,
+        request: *const CallRequest,
         parent: ?*Frame,
         caller_address: Address,
     ) Error!*Account {
         if (parent) |frame| {
-            if (std.mem.eql(u8, &frame.address, &caller_address)) {
-                assert(std.mem.eql(u8, &frame.account.address, &caller_address));
+            if (state_module.address_eql(&frame.address, &caller_address)) {
+                assert(state_module.address_eql(&frame.account.address, &caller_address));
                 return frame.account;
             }
         }
         if (request.caller_account) |loaded| {
-            assert(std.mem.eql(u8, &loaded.address, &caller_address));
+            assert(state_module.address_eql(&loaded.address, &caller_address));
             return loaded;
         }
         return evm.state.load(caller_address);
@@ -1069,7 +1259,7 @@ pub const Evm = struct {
     fn run_precompile(
         evm: *Evm,
         precompile: precompiles.Precompile,
-        request: CallRequest,
+        request: *const CallRequest,
         checkpoint: state_module.Checkpoint,
     ) Step {
         const result = precompile(request.input, request.gas_limit, .{
@@ -1100,7 +1290,7 @@ pub const Evm = struct {
     fn run_native(
         evm: *Evm,
         contract: native.Native,
-        request: CallRequest,
+        request: *const CallRequest,
         checkpoint: state_module.Checkpoint,
         call: NativeCall,
     ) Error!Step {
@@ -1182,7 +1372,7 @@ pub const Evm = struct {
         try evm.state.create_account(account, fork);
         const moved = try evm.state.transfer(caller, account, request.value);
         assert(moved);
-        try evm.push_frame(.{
+        try evm.push_frame(&.{
             .kind = .create,
             .code = request.init_code,
             .gas = request.gas_limit,
@@ -1214,48 +1404,68 @@ pub const Evm = struct {
         checkpoint: state_module.Checkpoint,
     };
 
-    fn push_frame(evm: *Evm, spec: FrameSpec, parent: ?*Frame) Error!void {
+    inline fn push_frame(evm: *Evm, spec: *const FrameSpec, parent: ?*Frame) Error!void {
         const index = evm.frames_len;
         assert(index < evm.frames.len);
         assert(index == spec.depth);
         const memory_base: u32 = if (parent) |p| p.memory_base + p.memory.len else 0;
         const arena_mark = evm.arena.mark();
-        const stepping = evm.tracer != null and evm.tracer.?.step != null;
-        const analyzed = if (stepping)
-            try evm.analyze_frame_code(spec.code, spec.code_hash)
-        else
-            bytecode.Analyzed{ .code = &.{}, .ops = &.{}, .len = 0, .jumpdests = &.{} };
         const fast_base: [*]u256 = @ptrCast(&evm.stacks[index][stack_module.limit]);
-        evm.frames[index] = .{
-            .analyzed = analyzed,
-            .raw_code = spec.code,
-            .code_hash = spec.code_hash,
-            .fast_base = fast_base,
-            .fast_sp = fast_base,
-            .gas = spec.gas,
-            .stack = stack_module.Stack.init(evm.stacks[index][0..stack_module.limit]),
-            .memory = evm.shared_memory.frame(memory_base),
-            .memory_base = memory_base,
-            .input = spec.input,
-            .address = spec.address,
-            .account = spec.account,
-            .caller = spec.caller,
-            .value = spec.value,
-            .is_static = spec.is_static,
-            .depth = spec.depth,
-            .kind = spec.kind,
-            .checkpoint = spec.checkpoint,
-            .arena_mark = arena_mark,
-        };
+        const frame = &evm.frames[index];
+        if (evm.tracer != null and evm.tracer.?.step != null) {
+            @branchHint(.cold);
+            try evm.init_stepping_frame(frame, index, spec.code, spec.code_hash);
+        }
+        frame.raw_code = spec.code;
+        frame.code_hash = spec.code_hash;
+        frame.fast_base = fast_base;
+        frame.fast_sp = fast_base;
+        frame.tco_schedule = null;
+        frame.tco_cursor = null;
+        frame.jit_program = null;
+        frame.jit_resume_offset = 0;
+        frame.pc = 0;
+        frame.gas = spec.gas;
+        frame.refund = 0;
+        frame.memory = evm.shared_memory.frame(memory_base);
+        frame.memory_base = memory_base;
+        frame.input = spec.input;
+        frame.address = spec.address;
+        frame.account = spec.account;
+        frame.caller = spec.caller;
+        frame.value = spec.value;
+        frame.is_static = spec.is_static;
+        frame.depth = spec.depth;
+        frame.kind = spec.kind;
+        frame.checkpoint = spec.checkpoint;
+        frame.arena_mark = arena_mark;
         // A new frame starts with empty return data (EIP-211). The buffer is shared by every
         // frame; the parent's return data is replaced by this frame's output when it returns.
         evm.return_len = 0;
         evm.frames_len += 1;
     }
 
+    noinline fn init_stepping_frame(
+        evm: *Evm,
+        frame: *Frame,
+        index: u32,
+        code: []const u8,
+        code_hash: ?B256,
+    ) Error!void {
+        @branchHint(.cold);
+        assert(evm.tracer != null and evm.tracer.?.step != null);
+        frame.analyzed = try evm.analyze_frame_code(code, code_hash);
+        frame.stack = stack_module.Stack.init(evm.stacks[index][0..stack_module.limit]);
+    }
+
     /// A call's code analysis comes from the cache by code hash; init code and code that
     /// does not fit the cache are analyzed into the frame arena.
-    fn analyze_frame_code(evm: *Evm, code: []const u8, hash: ?B256) Error!bytecode.Analyzed {
+    noinline fn analyze_frame_code(
+        evm: *Evm,
+        code: []const u8,
+        hash: ?B256,
+    ) Error!bytecode.Analyzed {
+        @branchHint(.cold);
         const code_hash = hash orelse return evm.arena.analyze_code(code);
         if (evm.code_cache.get(&code_hash)) |analyzed| {
             assert(analyzed.len == code.len);
@@ -1275,14 +1485,18 @@ pub const Evm = struct {
         else
             &.{};
         if (frame.kind == .create and exit.status() == .success) {
+            @branchHint(.cold);
             exit = try evm.deposit_code(fork, frame, output);
             output = &.{};
         }
         const status = exit.status();
-        if (status != .success) evm.state.revert(frame.checkpoint);
+        if (status != .success) {
+            evm.state.revert(frame.checkpoint);
+            if (frame.depth == 0) evm.state.clear_top_callee_touched();
+        }
         if (status == .halt) output = &.{};
         // The return buffer never overlaps frame memory, so this copy is safe.
-        @memcpy(evm.return_buffer[0..output.len], output);
+        if (output.len > 0) @memcpy(evm.return_buffer[0..output.len], output);
         const outcome = Outcome{
             .status = status,
             .exit = exit,
@@ -1291,12 +1505,18 @@ pub const Evm = struct {
             .output = evm.return_buffer[0..output.len],
             .created = if (frame.kind == .create and status == .success) frame.address else null,
         };
-        evm.arena.release(frame.arena_mark);
+        if (evm.arena.used != frame.arena_mark) evm.arena.release(frame.arena_mark);
         evm.frames_len -= 1;
         return outcome;
     }
 
-    fn deposit_code(evm: *Evm, comptime fork: Fork, frame: *Frame, code: []const u8) Error!Exit {
+    noinline fn deposit_code(
+        evm: *Evm,
+        comptime fork: Fork,
+        frame: *Frame,
+        code: []const u8,
+    ) Error!Exit {
+        @branchHint(.cold);
         if (fork.at_least(.spurious_dragon) and code.len > evm.config.code_size_max) {
             return .code_size_limit;
         }
@@ -1333,8 +1553,10 @@ pub const Evm = struct {
                     parent.fast_sp[0] = ok;
                 }
                 const count = @min(output.len, parent.return_size);
-                const destination = parent.memory.slice(parent.return_offset, count);
-                @memcpy(destination, evm.return_buffer[0..count]);
+                if (count > 0) {
+                    const destination = parent.memory.slice(parent.return_offset, count);
+                    @memcpy(destination, evm.return_buffer[0..count]);
+                }
             },
             .create => {
                 const created = outcome.created orelse primitives.address_zero;

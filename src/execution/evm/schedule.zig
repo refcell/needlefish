@@ -775,6 +775,18 @@ pub const ScheduleCache = struct {
         return @as(usize, @truncate(raw)) & (c.entries.len - 1);
     }
 
+    inline fn hash_eql(a: *const [32]u8, b: *const [32]u8) bool {
+        const d0 = std.mem.readInt(u64, a[0..8], .little) ^
+            std.mem.readInt(u64, b[0..8], .little);
+        const d1 = std.mem.readInt(u64, a[8..16], .little) ^
+            std.mem.readInt(u64, b[8..16], .little);
+        const d2 = std.mem.readInt(u64, a[16..24], .little) ^
+            std.mem.readInt(u64, b[16..24], .little);
+        const d3 = std.mem.readInt(u64, a[24..32], .little) ^
+            std.mem.readInt(u64, b[24..32], .little);
+        return (d0 | d1 | d2 | d3) == 0;
+    }
+
     pub fn get(c: *const ScheduleCache, hash: *const [32]u8, fork: Fork) ?*const CompiledSchedule {
         if (c.count == 0) return null;
         var idx = c.slot_index(hash, fork);
@@ -782,7 +794,7 @@ pub const ScheduleCache = struct {
         while (probes < c.entries.len) : (probes += 1) {
             const e = &c.entries[idx];
             if (!e.occupied) return null;
-            if (e.fork == fork and std.mem.eql(u8, &e.hash, hash)) return &e.schedule;
+            if (e.fork == fork and hash_eql(&e.hash, hash)) return &e.schedule;
             idx = (idx + 1) & (c.entries.len - 1);
         }
         unreachable; // Table stays <= 3/4 full.

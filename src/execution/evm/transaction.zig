@@ -157,7 +157,15 @@ pub fn blobs_per_tx_max(comptime fork: Fork) u64 {
 pub const Intrinsic = struct { gas: u64, floor: u64 };
 
 pub fn intrinsic_gas(comptime fork: Fork, tx: *const TxEnv) Intrinsic {
-    const zero_bytes = count_zero_bytes(tx.data);
+    if (tx.data.len == 0 and tx.to != null and tx.access_list.len == 0 and
+        tx.authorization_list.len == 0 and tx.tx_type != .pq)
+    {
+        return .{
+            .gas = gas.tx_base,
+            .floor = if (fork.at_least(.prague)) gas.tx_base else 0,
+        };
+    }
+    const zero_bytes = if (tx.data.len == 0) 0 else count_zero_bytes(tx.data);
     const nonzero_bytes: u64 = tx.data.len - zero_bytes;
     var total: u64 = gas.tx_base;
     total += zero_bytes * gas.tx_data_zero + nonzero_bytes * gas.tx_data_nonzero(fork);
@@ -298,6 +306,7 @@ const BuyGasResult = union(enum) {
 };
 
 /// Checks against the sender account, then buys gas and bumps the nonce.
+/// Writes `evm.tx.gas_price` directly to avoid returning a `u256` inside a tagged union.
 fn validate_and_buy_gas(
     comptime fork: Fork,
     evm: *Evm,
@@ -306,21 +315,72 @@ fn validate_and_buy_gas(
 ) state_module.Error!BuyGasResult {
     const sender = try evm.state.load(tx.caller);
     if (sender.info.has_code() and !tx.skip_sender_code_check) {
+        @branchHint(.cold);
         const code = try evm.state.code(sender);
         const delegated = fork.at_least(.prague) and bytecode.delegation_target(code) != null;
         if (!delegated) return .{ .invalid = .sender_has_code };
     }
     // A wrong nonce is reported before a sender's nonce of 2^64 - 1 (revm, Nethermind).
-    if (tx.nonce < sender.info.nonce) return .{ .invalid = .nonce_too_low };
-    if (tx.nonce > sender.info.nonce) return .{ .invalid = .nonce_too_high };
+    if (tx.nonce != sender.info.nonce) {
+        @branchHint(.cold);
+        const reason: Invalid = if (tx.nonce < sender.info.nonce)
+            .nonce_too_low
+        else
+            .nonce_too_high;
+        return .{ .invalid = reason };
+    }
     assert(!tx.wrap_max_nonce or tx.disable_fee_charge);
     const nonce_max = sender.info.nonce == std.math.maxInt(u64);
     if (nonce_max and !tx.wrap_max_nonce) return .{ .invalid = .nonce_overflow };
     if (tx.disable_fee_charge) {
-        if (tx.to != null) try evm.state.set_nonce(sender, sender.info.nonce +% 1);
-        try evm.state.touch(sender);
+        @branchHint(.cold);
+        if (tx.to != null) state_module.State.set_nonce_unjournaled(sender, sender.info.nonce +% 1);
+        if (sender.info.nonce != 0)
+            evm.state.touch_tx_sender(sender)
+        else
+            try evm.state.touch(sender);
+        evm.tx.gas_price = effective_gas_price(tx, evm.block.base_fee);
         return .{ .ok = sender };
     }
+    const price = if (fees == null and tx.blob_hashes.len == 0 and
+        tx.gas_price <= std.math.maxInt(u64))
+    blk: {
+        if (tx.gas_price == 0) {
+            if (tx.value > sender.info.balance) return .{ .invalid = .insufficient_funds };
+            break :blk @as(u256, 0);
+        }
+        const max_gas: u128 = @as(u128, tx.gas_limit) * @as(u128, @truncate(tx.gas_price));
+        if (tx.value > sender.info.balance or @as(u256, max_gas) > sender.info.balance - tx.value) {
+            return .{ .invalid = .insufficient_funds };
+        }
+        const eff = effective_gas_price(tx, evm.block.base_fee);
+        const upfront: u256 = @as(u128, tx.gas_limit) * @as(u128, @truncate(eff));
+        if (upfront != 0) {
+            state_module.State.set_balance_unjournaled(sender, sender.info.balance - upfront);
+        }
+        break :blk eff;
+    } else switch (buy_gas_slow(evm, tx, fees, sender)) {
+        .ok => |eff| eff,
+        .invalid => |inv| return .{ .invalid = inv },
+    };
+    if (tx.to != null) state_module.State.set_nonce_unjournaled(sender, sender.info.nonce + 1);
+    if (sender.info.nonce != 0)
+        evm.state.touch_tx_sender(sender)
+    else
+        try evm.state.touch(sender);
+    evm.tx.gas_price = price;
+    return .{ .ok = sender };
+}
+
+const BuyGasSlowResult = union(enum) { ok: u256, invalid: Invalid };
+
+noinline fn buy_gas_slow(
+    evm: *Evm,
+    tx: *const TxEnv,
+    fees: ?*const op.Fees,
+    sender: *state_module.Account,
+) BuyGasSlowResult {
+    @branchHint(.cold);
     // OP Stack: the L1 data fee and the upfront operator fee count toward the balance.
     const op_cost: u512 = if (fees) |f| @as(u512, f.l1) + f.operator_charge else 0;
     const max_cost = @as(u512, tx.gas_limit) * tx.gas_price + tx.value +
@@ -329,58 +389,79 @@ fn validate_and_buy_gas(
     const price = effective_gas_price(tx, evm.block.base_fee);
     const gas_cost = @as(u512, tx.gas_limit) * price + blob_gas(tx) * evm.block.blob_base_fee;
     const upfront: u256 = @intCast(gas_cost + op_cost);
-    if (upfront != 0) try evm.state.set_balance(sender, sender.info.balance - upfront);
-    if (tx.to != null) try evm.state.set_nonce(sender, sender.info.nonce + 1);
-    try evm.state.touch(sender);
-    return .{ .ok = sender };
+    if (upfront != 0) {
+        state_module.State.set_balance_unjournaled(sender, sender.info.balance - upfront);
+    }
+    return .{ .ok = price };
 }
 
-fn warm_addresses(
+inline fn warm_addresses(
     comptime fork: Fork,
     evm: *Evm,
     tx: *const TxEnv,
     sender: *state_module.Account,
 ) state_module.Error!?*state_module.Account {
     if (!fork.at_least(.berlin)) return null;
-    _ = try evm.state.access_loaded(sender);
-    const callee = if (tx.to) |to| (try evm.state.access(to)).account else null;
+    evm.state.warm_tx_account(sender);
+    const callee = if (tx.to) |to| blk: {
+        const account = try evm.state.load(to);
+        evm.state.warm_tx_account(account);
+        break :blk account;
+    } else null;
     try warm_system_addresses(fork, evm);
-    for (tx.access_list) |item| {
+    if (tx.access_list.len != 0) try warm_access_list(evm, tx.access_list);
+    return callee;
+}
+
+noinline fn warm_access_list(
+    evm: *Evm,
+    access_list: []const AccessListItem,
+) state_module.Error!void {
+    @branchHint(.cold);
+    assert(access_list.len > 0);
+    for (access_list) |item| {
         try evm.state.warm_listed_account(item.address);
         for (item.storage_keys) |key| {
             try evm.state.warm_listed_slot(item.address, primitives.b256_to_u256(key));
         }
     }
-    return callee;
 }
 
 /// The coinbase (EIP-3651), the precompiles, and the implemented native singletons.
 /// Precompiles and natives are warm by predicate (`State.static_warm`), not loaded per tx.
 pub fn warm_system_addresses(comptime fork: Fork, evm: *Evm) state_module.Error!void {
-    evm.state.static_warm = .{};
-    if (!fork.at_least(.berlin)) return;
+    if (!fork.at_least(.berlin)) {
+        evm.state.static_warm = .{};
+        return;
+    }
+    if (evm.block.op == null and !evm.block.post_quantum_precompiles) {
+        evm.state.static_warm = comptime static_warm_set(fork, null, .{});
+        if (fork.at_least(.shanghai)) evm.state.static_warm.coinbase = evm.block.coinbase;
+        return;
+    }
+    warm_system_addresses_custom(fork, evm);
+}
+
+noinline fn warm_system_addresses_custom(comptime fork: Fork, evm: *Evm) void {
+    @branchHint(.cold);
     const op_upgrade = evm.op_upgrade();
     const features = evm.precompile_features();
-    if (op_upgrade == null and !features.post_quantum_precompiles) {
-        evm.state.static_warm = comptime static_warm_set(fork, null, .{});
-    } else {
-        const cached = if (evm.static_warm_cache) |cache|
-            cache.fork == fork and
-                cache.upgrade == op_upgrade and
-                cache.post_quantum_precompiles == features.post_quantum_precompiles
-        else
-            false;
-        if (!cached) {
-            const warm = static_warm_set(fork, op_upgrade, features);
-            evm.static_warm_cache = .{
-                .fork = fork,
-                .upgrade = op_upgrade,
-                .post_quantum_precompiles = features.post_quantum_precompiles,
-                .warm = warm,
-            };
-        }
-        evm.state.static_warm = evm.static_warm_cache.?.warm;
+    const cached = if (evm.static_warm_cache) |cache|
+        cache.fork == fork and
+            cache.upgrade == op_upgrade and
+            cache.post_quantum_precompiles == features.post_quantum_precompiles
+    else
+        false;
+    if (!cached) {
+        const warm = static_warm_set(fork, op_upgrade, features);
+        evm.static_warm_cache = .{
+            .fork = fork,
+            .upgrade = op_upgrade,
+            .post_quantum_precompiles = features.post_quantum_precompiles,
+            .warm = warm,
+        };
     }
+    evm.state.static_warm = evm.static_warm_cache.?.warm;
     assert(evm.state.static_warm.coinbase == null);
     if (fork.at_least(.shanghai)) evm.state.static_warm.coinbase = evm.block.coinbase;
 }
@@ -410,7 +491,8 @@ fn static_warm_set(
 }
 
 /// EIP-7702: apply valid authorizations. Returns the refund for existing authorities.
-fn apply_authorizations(evm: *Evm, tx: *const TxEnv) state_module.Error!u64 {
+noinline fn apply_authorizations(evm: *Evm, tx: *const TxEnv) state_module.Error!u64 {
+    @branchHint(.cold);
     var refund: u64 = 0;
     for (tx.authorization_list) |auth| {
         if (auth.chain_id != 0 and auth.chain_id != evm.config.chain_id) continue;
@@ -424,7 +506,7 @@ fn apply_authorizations(evm: *Evm, tx: *const TxEnv) state_module.Error!u64 {
         if (!authority.info.is_empty() or authority.in_database) {
             refund += gas.per_empty_account - gas.per_auth_base;
         }
-        if (std.mem.eql(u8, &auth.address, &primitives.address_zero)) {
+        if (state_module.address_eql(&auth.address, &primitives.address_zero)) {
             try evm.state.set_code_unjournaled(authority, &.{});
         } else {
             var designator: [bytecode.delegation_len]u8 = undefined;
@@ -454,43 +536,73 @@ const checkpoint_zero = state_module.Checkpoint{
 pub fn transact_fork(comptime fork: Fork, evm: *Evm, tx: *const TxEnv) evm_module.Error!Result {
     if (tx.tx_type == .deposit) return transact_deposit(fork, evm, tx);
     if (tx.tx_type == .eip8130) return eip8130_execute.transact(fork, evm, tx);
+    if (evm.block.op != null) return transact_fork_op(fork, evm, tx);
+    return transact_fork_core(fork, evm, tx, null);
+}
+
+noinline fn transact_fork_op(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+) evm_module.Error!Result {
+    @branchHint(.cold);
+    const context = evm.block.op.?;
     const intrinsic = switch (validate_env(fork, evm, tx)) {
         .ok => |value| value,
         .invalid => |invalid| return .{ .invalid = invalid },
     };
     evm.state.begin_transaction();
-    var fees_storage: op.Fees = undefined;
-    var fees: ?*const op.Fees = null;
-    if (evm.block.op) |context| {
-        const params = try op.load_params(evm.state, context.rules());
-        fees_storage = op.Fees.compute(
-            params,
-            context.rules(),
-            tx.envelope,
-            tx.envelope_fastlz_size,
-            tx.gas_limit,
-        );
-        fees = &fees_storage;
-    }
+    const params = try op.load_params(evm.state, context.rules());
+    const fees = op.Fees.compute(
+        params,
+        context.rules(),
+        tx.envelope,
+        tx.envelope_fastlz_size,
+        tx.gas_limit,
+    );
+    return transact_fork_after_begin(fork, evm, tx, intrinsic, &fees);
+}
+
+fn transact_fork_core(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+    fees: ?*const op.Fees,
+) evm_module.Error!Result {
+    const intrinsic = switch (validate_env(fork, evm, tx)) {
+        .ok => |value| value,
+        .invalid => |invalid| return .{ .invalid = invalid },
+    };
+    evm.state.begin_transaction();
+    return transact_fork_after_begin(fork, evm, tx, intrinsic, fees);
+}
+
+fn transact_fork_after_begin(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+    intrinsic: Intrinsic,
+    fees: ?*const op.Fees,
+) evm_module.Error!Result {
     const sender = switch (try validate_and_buy_gas(fork, evm, tx, fees)) {
-        .ok => |account| account,
+        .ok => |acc| acc,
         .invalid => |invalid| {
+            @branchHint(.cold);
             evm.state.revert(checkpoint_zero);
             return .{ .invalid = invalid };
         },
     };
-    evm.tx = .{
-        .origin = tx.caller,
-        .gas_price = effective_gas_price(tx, evm.block.base_fee),
-        .blob_hashes = tx.blob_hashes,
-        .wrap_max_nonce = tx.wrap_max_nonce,
-    };
+    evm.tx.origin = tx.caller;
+    evm.tx.blob_hashes = tx.blob_hashes;
+    evm.tx.wrap_max_nonce = tx.wrap_max_nonce;
     const callee = try warm_addresses(fork, evm, tx, sender);
     var authorization_refund: u64 = 0;
-    if (fork.at_least(.prague)) authorization_refund = try apply_authorizations(evm, tx);
+    if (fork.at_least(.prague) and tx.authorization_list.len != 0) {
+        authorization_refund = try apply_authorizations(evm, tx);
+    }
     const outcome = try execute_top(fork, evm, tx, intrinsic, sender, callee);
     const accounted = account_gas(fork, tx, outcome, intrinsic, authorization_refund);
-    try pay_fees(fork, evm, tx, accounted.gas_used, fees, sender);
+    try pay_fees(fork, evm, tx, accounted.gas_used, evm.tx.gas_price, fees, sender);
     return .{ .executed = finish(fork, evm, outcome, accounted) };
 }
 
@@ -503,32 +615,10 @@ fn execute_top(
     callee: ?*state_module.Account,
 ) evm_module.Error!evm_module.Outcome {
     assert(intrinsic.gas <= tx.gas_limit);
-    if (tx.disable_fee_charge) {
-        // revm's first frame halts with `OutOfFunds`, returning its gas, when the caller
-        // cannot transfer `value` (the up-front balance check is disabled).
-        if (sender.info.balance < tx.value) {
-            // The tracer sees the frame, as geth's EVM.Call enters it before the balance
-            // check; revm's call frame loads the callee (and its delegate) before the
-            // transfer fails, a create frame checks the balance first.
-            if (tx.to) |to| _ = try evm.resolve_code_address(fork, to);
-            if (evm.tracer != null) evm.trace_failed_top(fork, .{
-                .kind = if (tx.to == null) .create else .call,
-                .caller = tx.caller,
-                .target = tx.to orelse primitives.address_zero,
-                .value = tx.value,
-                .input = tx.data,
-                .gas_limit = tx.gas_limit - intrinsic.gas,
-            }, tx.nonce, .out_of_funds);
-            return .{
-                .status = .halt,
-                .exit = .out_of_funds,
-                .gas_remaining = tx.gas_limit - intrinsic.gas,
-                .gas_refund = 0,
-                .output = &.{},
-            };
-        }
+    if (tx.disable_fee_charge and sender.info.balance < tx.value) {
+        return execute_top_out_of_funds(fork, evm, tx, intrinsic);
     }
-    return evm.execute_fork(fork, .{
+    const msg = evm_module.Message{
         .kind = if (tx.to == null) .create else .call,
         .caller = tx.caller,
         .target = tx.to orelse primitives.address_zero,
@@ -537,7 +627,37 @@ fn execute_top(
         .value = tx.value,
         .input = tx.data,
         .gas_limit = tx.gas_limit - intrinsic.gas,
-    });
+    };
+    return evm.execute_fork_ptr(fork, &msg);
+}
+
+noinline fn execute_top_out_of_funds(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+    intrinsic: Intrinsic,
+) evm_module.Error!evm_module.Outcome {
+    @branchHint(.cold);
+    assert(tx.disable_fee_charge);
+    // The tracer sees the frame, as geth's EVM.Call enters it before the balance
+    // check; revm's call frame loads the callee (and its delegate) before the
+    // transfer fails, a create frame checks the balance first.
+    if (tx.to) |to| _ = try evm.resolve_code_address(fork, to);
+    if (evm.tracer != null) evm.trace_failed_top(fork, .{
+        .kind = if (tx.to == null) .create else .call,
+        .caller = tx.caller,
+        .target = tx.to orelse primitives.address_zero,
+        .value = tx.value,
+        .input = tx.data,
+        .gas_limit = tx.gas_limit - intrinsic.gas,
+    }, tx.nonce, .out_of_funds);
+    return .{
+        .status = .halt,
+        .exit = .out_of_funds,
+        .gas_remaining = tx.gas_limit - intrinsic.gas,
+        .gas_refund = 0,
+        .output = &.{},
+    };
 }
 
 /// OP Stack deposit (0x7e): no signature, nonce, or fee checks; the mint is credited
@@ -662,50 +782,98 @@ fn pay_fees(
     evm: *Evm,
     tx: *const TxEnv,
     gas_used: u64,
+    price: u256,
     fees: ?*const op.Fees,
     sender: *state_module.Account,
 ) evm_module.Error!void {
     assert(gas_used <= tx.gas_limit);
     if (tx.disable_fee_charge) {
+        @branchHint(.cold);
         // Nethermind skips the OP rollup fees of an unvalidated call, collects no base fee
         // at a zero price and credits the coinbase nothing, which still reads it: its
         // prestateTracer lists the coinbase, not the fee vaults.
         _ = try evm.state.load(evm.block.coinbase);
         return;
     }
-    var operator_used: u256 = 0;
-    if (fees) |f| operator_used = f.operator_used(evm.block.op.?.rules(), tx.envelope, gas_used);
-    const price = effective_gas_price(tx, evm.block.base_fee);
-    var reimbursement = @as(u256, tx.gas_limit - gas_used) * price;
-    if (fees) |f| reimbursement += f.operator_charge - operator_used;
+    if (fees) |f| {
+        return pay_fees_op(fork, evm, tx, gas_used, price, f, sender);
+    }
+    if (price == 0) {
+        const coinbase = try evm.state.load(evm.block.coinbase);
+        try evm.state.finalize_touch_immediate(fork, coinbase);
+        return;
+    }
+    const gas_left = tx.gas_limit - gas_used;
+    const reimbursement: u256 = if (price <= std.math.maxInt(u64))
+        @as(u128, gas_left) * @as(u128, @truncate(price))
+    else
+        @as(u256, gas_left) * price;
     if (reimbursement != 0) {
-        try evm.state.set_balance(sender, sender.info.balance + reimbursement);
+        state_module.State.set_balance_unjournaled(sender, sender.info.balance + reimbursement);
     }
     const tip_per_gas = if (fork.at_least(.london)) price - evm.block.base_fee else price;
-    try credit(evm, evm.block.coinbase, @as(u256, gas_used) * tip_per_gas, true);
-    const f = fees orelse return;
-    try credit_vault(evm, op.l1_fee_vault, f.l1);
-    try credit_vault(evm, op.base_fee_vault, evm.block.base_fee * gas_used);
-    try credit_vault(evm, op.operator_fee_vault, operator_used);
+    const tip: u256 = if (tip_per_gas == 0)
+        0
+    else if (tip_per_gas <= std.math.maxInt(u64))
+        @as(u128, gas_used) * @as(u128, @truncate(tip_per_gas))
+    else
+        @as(u256, gas_used) * tip_per_gas;
+    try credit_post_exec(fork, evm, evm.block.coinbase, tip, true);
 }
 
-fn credit(evm: *Evm, address: Address, amount: u256, touch: bool) evm_module.Error!void {
+noinline fn pay_fees_op(
+    comptime fork: Fork,
+    evm: *Evm,
+    tx: *const TxEnv,
+    gas_used: u64,
+    price: u256,
+    f: *const op.Fees,
+    sender: *state_module.Account,
+) evm_module.Error!void {
+    @branchHint(.cold);
+    const operator_used = f.operator_used(evm.block.op.?.rules(), tx.envelope, gas_used);
+    const reimbursement = @as(u256, tx.gas_limit - gas_used) * price +
+        (f.operator_charge - operator_used);
+    if (reimbursement != 0) {
+        state_module.State.set_balance_unjournaled(sender, sender.info.balance + reimbursement);
+    }
+    const tip_per_gas = if (fork.at_least(.london)) price - evm.block.base_fee else price;
+    try credit_post_exec(fork, evm, evm.block.coinbase, @as(u256, gas_used) * tip_per_gas, true);
+    try credit_vault_post_exec(fork, evm, op.l1_fee_vault, f.l1);
+    try credit_vault_post_exec(fork, evm, op.base_fee_vault, evm.block.base_fee * gas_used);
+    try credit_vault_post_exec(fork, evm, op.operator_fee_vault, operator_used);
+}
+
+fn credit_post_exec(
+    comptime fork: Fork,
+    evm: *Evm,
+    address: Address,
+    amount: u256,
+    touch: bool,
+) evm_module.Error!void {
     const account = try evm.state.load(address);
-    if (amount != 0) try evm.state.set_balance(account, account.info.balance + amount);
-    if (touch) try evm.state.touch(account);
+    if (amount != 0) {
+        state_module.State.set_balance_unjournaled(account, account.info.balance + amount);
+    }
+    if (touch) try evm.state.finalize_touch_immediate(fork, account);
 }
 
 /// Credits an OP fee vault. A zero credit leaves the vault unseen by the transaction (the
 /// state change is the same): Nethermind's prestateTracer lists a vault only when the
 /// transaction credits it something (or its execution read it).
-fn credit_vault(evm: *Evm, address: Address, amount: u256) evm_module.Error!void {
+fn credit_vault_post_exec(
+    comptime fork: Fork,
+    evm: *Evm,
+    address: Address,
+    amount: u256,
+) evm_module.Error!void {
     const account = if (amount == 0)
         try evm.state.load_unseen(address)
     else
         try evm.state.load(address);
-    assert(std.mem.eql(u8, &account.address, &address));
-    try evm.state.set_balance(account, account.info.balance + amount);
-    try evm.state.touch(account);
+    assert(state_module.address_eql(&account.address, &address));
+    state_module.State.set_balance_unjournaled(account, account.info.balance + amount);
+    try evm.state.finalize_touch_immediate(fork, account);
 }
 
 fn finish(
