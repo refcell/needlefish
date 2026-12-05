@@ -24,7 +24,7 @@ const Evm = evm_module.Evm;
 const Exit = evm_module.Exit;
 
 const BackSlot = struct { edge: u64, hits: u8 };
-const inline_jd_cap = 16;
+const inline_jd_cap = 4;
 const back_hits_cap = 8;
 const osr_large_gas: u64 = 200_000;
 
@@ -123,8 +123,8 @@ pub const LazyJumpDests = struct {
         return false;
     }
 
-    fn init_bitmap(jd: *LazyJumpDests, code_len: usize, evm: *Evm) bool {
-        const need = (code_len + 7) / 8;
+    fn init_bitmap(jd: *LazyJumpDests, code: []const u8, evm: *Evm) bool {
+        const need = (code.len + 7) / 8;
         const arena = &evm.arena;
         if (arena.buffer.len - arena.used < need) return false;
         jd.bits = arena.buffer[arena.used..][0..need];
@@ -174,12 +174,12 @@ pub const LazyJumpDests = struct {
                     jd.inline_jd_len += 1;
                     return true;
                 }
-                if (!jd.init_bitmap(code.len, evm)) return null;
+                if (!jd.init_bitmap(code, evm)) return null;
                 jd.bits[target >> 3] |= @as(u8, 1) << @intCast(target & 7);
                 return true;
             },
             .need_scan => {
-                if (!jd.init_bitmap(code.len, evm)) return null;
+                if (!jd.init_bitmap(code, evm)) return null;
                 return jd.scan_to(code, target);
             },
         }
@@ -259,6 +259,7 @@ const ColdForkOps = struct {
     sync_fn: SyncBridgeFn,
     staticcall_fn: ?InlineStaticFn,
     costs: *const [256]u32,
+    has_shifts: bool,
 };
 
 const ColdCtx = struct {
@@ -323,6 +324,22 @@ inline fn dispatch_limbs(
     const byte = next_pc[0];
     return @call(abi.tail_mod, ctx.table[byte], .{
         ctx, next_pc + 1, sp, gas, t0, t1, t2, t3,
+    });
+}
+
+inline fn dispatch_op(
+    ctx: *ColdCtx,
+    op_pc: [*]const u8,
+    byte: u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    return @call(abi.tail_mod, ctx.table[byte], .{
+        ctx, op_pc + 1, sp, gas, t0, t1, t2, t3,
     });
 }
 
@@ -437,6 +454,12 @@ fn h_pop(
     if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, 2);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    if (@intFromPtr(pc) < @intFromPtr(ctx.code_end) and pc[0] == op.POP and
+        !need_inputs(ctx, sp, 2) and sub[0] >= 2)
+    {
+        const next_sp = sp + 2;
+        return dispatch_word(ctx, pc + 1, next_sp, sub[0] - 2, next_sp[0]);
+    }
     const next_sp = sp + 1;
     return dispatch_word(ctx, pc, next_sp, sub[0], next_sp[0]);
 }
@@ -462,6 +485,7 @@ inline fn run_push_jump(
     comptime imm_len: u8,
     ctx: *ColdCtx,
     pc: [*]const u8,
+    next_op: u8,
     sp: [*]u256,
     gas: u64,
     t0: u64,
@@ -472,7 +496,7 @@ inline fn run_push_jump(
     const dest: u64 = if (comptime imm_len == 1) pc[0] else std.mem.readInt(u16, pc[0..2], .big);
     const after_j = pc + imm_len + 1;
     if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
-    if (pc[imm_len] == op.JUMP) {
+    if (next_op == op.JUMP) {
         const sub = @subWithOverflow(gas, 11);
         if (sub[1] != 0) return fail_oog(ctx, pc, sp);
         return take_jump_fused(ctx, after_j, sp, sub[0], dest, t0, t1, t2, t3);
@@ -484,6 +508,79 @@ inline fn run_push_jump(
     const next_sp = sp + 1;
     if ((t0 | t1 | t2 | t3) == 0) return dispatch_word(ctx, after_j, next_sp, sub[0], next_sp[0]);
     return take_jump(ctx, after_j, next_sp, sub[0], dest, 0);
+}
+
+inline fn run_push1_next(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    next_op: u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    const imm: u64 = pc[0];
+    switch (next_op) {
+        op.JUMP, op.JUMPI => return run_push_jump(1, ctx, pc, next_op, sp, gas, t0, t1, t2, t3),
+        op.MLOAD => if (!is_stack_full(ctx, sp) and gas >= 6 and imm + 32 <= ctx.frame.memory.len) {
+            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            const word = primitives.word_from_be(ctx.frame.memory.word(imm));
+            return dispatch_word(ctx, pc + 2, sp - 1, gas - 6, word);
+        },
+        op.MSTORE => if (!is_stack_full(ctx, sp) and !need_inputs(ctx, sp, 1) and gas >= 6 and
+            imm + 32 <= ctx.frame.memory.len)
+        {
+            primitives.word_to_be(ctx.frame.memory.word(imm), abi.from_limbs(t0, t1, t2, t3));
+            const next_sp = sp + 1;
+            return dispatch_word(ctx, pc + 2, next_sp, gas - 6, next_sp[0]);
+        },
+        op.ADD => if (!is_stack_full(ctx, sp) and !need_inputs(ctx, sp, 1) and gas >= 6) {
+            const res = abi.from_limbs(t0, t1, t2, t3) +% imm;
+            return dispatch_word(ctx, pc + 2, sp, gas - 6, res);
+        },
+        op.SHL => if (ctx.fork_ops.has_shifts and !is_stack_full(ctx, sp) and
+            !need_inputs(ctx, sp, 1) and gas >= 6)
+        {
+            const res = abi.from_limbs(t0, t1, t2, t3) << @as(u8, @intCast(imm));
+            return dispatch_word(ctx, pc + 2, sp, gas - 6, res);
+        },
+        op.SHR => if (ctx.fork_ops.has_shifts and !is_stack_full(ctx, sp) and
+            !need_inputs(ctx, sp, 1) and gas >= 6)
+        {
+            const res = abi.from_limbs(t0, t1, t2, t3) >> @as(u8, @intCast(imm));
+            return dispatch_word(ctx, pc + 2, sp, gas - 6, res);
+        },
+        else => {},
+    }
+    if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+    return dispatch_op(ctx, pc + 1, next_op, sp - 1, sub[0], imm, 0, 0, 0);
+}
+
+inline fn run_push2_next(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    next_op: u8,
+    sp: [*]u256,
+    gas: u64,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) Exit {
+    if (next_op == op.JUMP or next_op == op.JUMPI) {
+        return run_push_jump(2, ctx, pc, next_op, sp, gas, t0, t1, t2, t3);
+    }
+    if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
+    const sub = @subWithOverflow(gas, 3);
+    if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+    abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+    const v = std.mem.readInt(u16, pc[0..2], .big);
+    return dispatch_op(ctx, pc + 2, next_op, sp - 1, sub[0], v, 0, 0, 0);
 }
 
 fn push_handler(comptime imm_len: u8) ColdHandler {
@@ -500,10 +597,10 @@ fn push_handler(comptime imm_len: u8) ColdHandler {
             t3: u64,
         ) callconv(abi.handler_cc) Exit {
             const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
-            if (comptime imm_len == 1 or imm_len == 2) {
-                if (avail > imm_len and (pc[imm_len] == op.JUMP or pc[imm_len] == op.JUMPI)) {
-                    return run_push_jump(imm_len, ctx, pc, sp, gas, t0, t1, t2, t3);
-                }
+            if (comptime imm_len == 1) {
+                if (avail > 1) return run_push1_next(ctx, pc, pc[1], sp, gas, t0, t1, t2, t3);
+            } else if (comptime imm_len == 2) {
+                if (avail > 2) return run_push2_next(ctx, pc, pc[2], sp, gas, t0, t1, t2, t3);
             }
             if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
             const sub = @subWithOverflow(gas, 3);
@@ -581,6 +678,60 @@ inline fn read_exact_u256(pc: [*]const u8, comptime len: u8) u256 {
     return std.mem.readInt(u256, &buf, .big);
 }
 
+const op_dup2: u8 = op.DUP1 + 1;
+const op_dup3: u8 = op.DUP1 + 2;
+const op_dup5: u8 = op.DUP1 + 4;
+const op_swap2: u8 = op.SWAP1 + 1;
+const checked_mul_tail = [_]u8{
+    op_dup3, op.MUL, op_dup2, op.ISZERO, op_dup3, op_dup3, op.DIV, op_dup5, op.EQ, op.OR, op.PUSH2,
+};
+const checked_add_tail = [_]u8{ op_dup3, op.ADD, op.DUP1, op_dup3, op.GT, op.ISZERO, op.PUSH2 };
+const checked_sub_tail = [_]u8{ op_dup2, op.SUB, op_dup2, op_dup2, op.GT, op.ISZERO, op.PUSH2 };
+const swap3_ret_tail = [_]u8{ op_swap2, op.POP, op.POP, op.JUMP };
+
+inline fn finish_checked_arith(
+    ctx: *ColdCtx,
+    after_j: [*]const u8,
+    sp: [*]u256,
+    gas_left: u64,
+    dest: u64,
+    val: u256,
+    overflow: u1,
+) Exit {
+    const p = abi.to_limbs(val);
+    if (overflow == 0) {
+        return take_jump_fused(ctx, after_j, sp - 1, gas_left, dest, p[0], p[1], p[2], p[3]);
+    }
+    return dispatch_limbs(ctx, after_j, sp - 1, gas_left, p[0], p[1], p[2], p[3]);
+}
+
+inline fn try_dup1_checked(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas_after_dup: u64,
+    tos: u256,
+) ?Exit {
+    const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
+    if (avail >= 10 and pc[0] == op_dup3 and !need_inputs(ctx, sp, 2)) {
+        const headroom = @intFromPtr(sp) - @intFromPtr(ctx.stack_limit_ptr);
+        if (pc[1] == op.MUL and avail >= 14 and pc[13] == op.JUMPI and gas_after_dup >= 47 and
+            headroom >= 4 * 32 and std.mem.eql(u8, pc[0..11], &checked_mul_tail))
+        {
+            const r = @mulWithOverflow(sp[1], tos);
+            const dest: u64 = std.mem.readInt(u16, pc[11..13], .big);
+            return finish_checked_arith(ctx, pc + 14, sp, gas_after_dup - 47, dest, r[0], r[1]);
+        }
+        if (pc[1] == op.ADD and pc[9] == op.JUMPI and gas_after_dup >= 31 and
+            headroom >= 3 * 32 and std.mem.eql(u8, pc[0..7], &checked_add_tail))
+        {
+            const r = @addWithOverflow(sp[1], tos);
+            const dest: u64 = std.mem.readInt(u16, pc[7..9], .big);
+            return finish_checked_arith(ctx, pc + 10, sp, gas_after_dup - 31, dest, r[0], r[1]);
+        }
+    }
+    return null;
+}
 fn dup_handler(comptime n: u32) ColdHandler {
     comptime assert(n >= 1 and n <= 16);
     return &struct {
@@ -598,9 +749,22 @@ fn dup_handler(comptime n: u32) ColdHandler {
             if (is_stack_full(ctx, sp)) return fail_overflow(ctx, pc, sp, gas);
             const sub = @subWithOverflow(gas, 3);
             if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-            abi.spill(&sp[0], abi.from_limbs(t0, t1, t2, t3));
+            const tos = abi.from_limbs(t0, t1, t2, t3);
+            abi.spill(&sp[0], tos);
             if (comptime n == 1) {
+                if (try_dup1_checked(ctx, pc, sp, sub[0], tos)) |ex| return ex;
                 return dispatch_limbs(ctx, pc, sp - 1, sub[0], t0, t1, t2, t3);
+            } else if (comptime n == 2) {
+                const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
+                const headroom = @intFromPtr(sp) - @intFromPtr(ctx.stack_limit_ptr);
+                if (avail >= 10 and pc[0] == op_dup2 and pc[1] == op.SUB and pc[9] == op.JUMPI and
+                    sub[0] >= 31 and headroom >= 3 * 32 and
+                    std.mem.eql(u8, pc[0..7], &checked_sub_tail))
+                {
+                    const r = @subWithOverflow(tos, sp[1]);
+                    const dest: u64 = std.mem.readInt(u16, pc[7..9], .big);
+                    return finish_checked_arith(ctx, pc + 10, sp, sub[0] - 31, dest, r[0], r[1]);
+                }
             }
             return dispatch_word(ctx, pc, sp - 1, sub[0], sp[n - 1]);
         }
@@ -623,6 +787,45 @@ fn swap_handler(comptime n: u32) ColdHandler {
             if (need_inputs(ctx, sp, n + 1)) return fail_underflow(ctx, pc, sp, gas);
             const sub = @subWithOverflow(gas, 3);
             if (sub[1] != 0) return fail_oog(ctx, pc, sp);
+            if (comptime n == 1) {
+                if (@intFromPtr(pc) < @intFromPtr(ctx.code_end)) {
+                    if (pc[0] == op.POP and sub[0] >= 2) {
+                        return dispatch_limbs(ctx, pc + 1, sp + 1, sub[0] - 2, t0, t1, t2, t3);
+                    }
+                    if (pc[0] == op.JUMP and sub[0] >= 8) {
+                        const ret = sp[1];
+                        const dest: u64 = if ((ret >> 64) == 0) @truncate(ret) else ctx.code_len;
+                        return take_jump_fused(
+                            ctx,
+                            pc + 1,
+                            sp + 1,
+                            sub[0] - 8,
+                            dest,
+                            t0,
+                            t1,
+                            t2,
+                            t3,
+                        );
+                    }
+                }
+            } else if (comptime n == 2) {
+                if (@intFromPtr(pc) < @intFromPtr(ctx.code_end) and pc[0] == op.SWAP1 and
+                    sub[0] >= 3)
+                {
+                    const b = sp[1];
+                    const c = sp[2];
+                    abi.spill(&sp[2], abi.from_limbs(t0, t1, t2, t3));
+                    abi.spill(&sp[1], c);
+                    return dispatch_word(ctx, pc + 1, sp, sub[0] - 3, b);
+                }
+            } else if (comptime n == 3) {
+                const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
+                if (avail >= 4 and sub[0] >= 15 and std.mem.eql(u8, pc[0..4], &swap3_ret_tail)) {
+                    const ret = sp[3];
+                    const dest: u64 = if ((ret >> 64) == 0) @truncate(ret) else ctx.code_len;
+                    return take_jump_fused(ctx, pc + 4, sp + 3, sub[0] - 15, dest, t0, t1, t2, t3);
+                }
+            }
             const other = sp[n];
             abi.spill(&sp[n], abi.from_limbs(t0, t1, t2, t3));
             return dispatch_word(ctx, pc, sp, sub[0], other);
@@ -674,6 +877,27 @@ fn ternop_handler(comptime cost: u64, comptime func: fn (u256, u256, u256) u256)
     }.run;
 }
 
+inline fn dispatch_cond_jump(
+    ctx: *ColdCtx,
+    pc: [*]const u8,
+    sp: [*]u256,
+    gas: u64,
+    cond: bool,
+    comptime check_overflow: bool,
+) Exit {
+    const avail = @intFromPtr(ctx.code_end) - @intFromPtr(pc);
+    if (avail >= 4 and pc[0] == op.PUSH2 and pc[3] == op.JUMPI) {
+        if ((!check_overflow or !is_stack_full(ctx, sp)) and gas >= 13) {
+            const after_j = pc + 4;
+            const next_sp = sp + 1;
+            if (!cond) return dispatch_word(ctx, after_j, next_sp, gas - 13, next_sp[0]);
+            const dest: u64 = std.mem.readInt(u16, pc[1..3], .big);
+            return take_jump(ctx, after_j, next_sp, gas - 13, dest, 0);
+        }
+    }
+    return dispatch_limbs(ctx, pc, sp, gas, @intFromBool(cond), 0, 0, 0);
+}
+
 fn h_iszero(
     ctx: *ColdCtx,
     pc: [*]const u8,
@@ -687,8 +911,7 @@ fn h_iszero(
     if (need_inputs(ctx, sp, 1)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, 3);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-    const z: u64 = @intFromBool((t0 | t1 | t2 | t3) == 0);
-    return dispatch_limbs(ctx, pc, sp, sub[0], z, 0, 0, 0);
+    return dispatch_cond_jump(ctx, pc, sp, sub[0], (t0 | t1 | t2 | t3) == 0, true);
 }
 
 fn h_not(
@@ -737,8 +960,8 @@ fn h_eq(
     if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, 3);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-    const eq: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) == sp[1]);
-    return dispatch_limbs(ctx, pc, sp + 1, sub[0], eq, 0, 0, 0);
+    const eq = abi.from_limbs(t0, t1, t2, t3) == sp[1];
+    return dispatch_cond_jump(ctx, pc, sp + 1, sub[0], eq, false);
 }
 
 fn h_lt(
@@ -754,8 +977,8 @@ fn h_lt(
     if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, 3);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-    const r: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) < sp[1]);
-    return dispatch_limbs(ctx, pc, sp + 1, sub[0], r, 0, 0, 0);
+    const r = abi.from_limbs(t0, t1, t2, t3) < sp[1];
+    return dispatch_cond_jump(ctx, pc, sp + 1, sub[0], r, false);
 }
 
 fn h_gt(
@@ -771,8 +994,8 @@ fn h_gt(
     if (need_inputs(ctx, sp, 2)) return fail_underflow(ctx, pc, sp, gas);
     const sub = @subWithOverflow(gas, 3);
     if (sub[1] != 0) return fail_oog(ctx, pc, sp);
-    const r: u64 = @intFromBool(abi.from_limbs(t0, t1, t2, t3) > sp[1]);
-    return dispatch_limbs(ctx, pc, sp + 1, sub[0], r, 0, 0, 0);
+    const r = abi.from_limbs(t0, t1, t2, t3) > sp[1];
+    return dispatch_cond_jump(ctx, pc, sp + 1, sub[0], r, false);
 }
 
 fn h_and(
@@ -885,18 +1108,24 @@ inline fn take_jump(
         if (ctx.jd_bits) |bits| {
             const target: usize = @intCast(t0);
             if (((bits[target >> 3] >> @intCast(target & 7)) & 1) != 0) {
+                if (gas > ctx.osr_gas_limit) {
+                    return dispatch_word(
+                        ctx,
+                        ctx.code_ptr + target + 1,
+                        next_sp,
+                        gas - 1,
+                        next_sp[0],
+                    );
+                }
                 const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                if (target >= cur_pc or gas > ctx.osr_gas_limit) {
-                    const jd_sub = @subWithOverflow(gas, 1);
-                    if (jd_sub[1] == 0) {
-                        return dispatch_word(
-                            ctx,
-                            ctx.code_ptr + target + 1,
-                            next_sp,
-                            jd_sub[0],
-                            next_sp[0],
-                        );
-                    }
+                if (target >= cur_pc and gas >= 1) {
+                    return dispatch_word(
+                        ctx,
+                        ctx.code_ptr + target + 1,
+                        next_sp,
+                        gas - 1,
+                        next_sp[0],
+                    );
                 }
             }
         }
@@ -962,21 +1191,30 @@ inline fn take_jump_fused(
         if (ctx.jd_bits) |bits| {
             const target: usize = @intCast(dest);
             if (((bits[target >> 3] >> @intCast(target & 7)) & 1) != 0) {
+                if (gas > ctx.osr_gas_limit) {
+                    return dispatch_limbs(
+                        ctx,
+                        ctx.code_ptr + target + 1,
+                        sp,
+                        gas - 1,
+                        t0,
+                        t1,
+                        t2,
+                        t3,
+                    );
+                }
                 const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                if (target >= cur_pc or gas > ctx.osr_gas_limit) {
-                    const jd_sub = @subWithOverflow(gas, 1);
-                    if (jd_sub[1] == 0) {
-                        return dispatch_limbs(
-                            ctx,
-                            ctx.code_ptr + target + 1,
-                            sp,
-                            jd_sub[0],
-                            t0,
-                            t1,
-                            t2,
-                            t3,
-                        );
-                    }
+                if (target >= cur_pc and gas >= 1) {
+                    return dispatch_limbs(
+                        ctx,
+                        ctx.code_ptr + target + 1,
+                        sp,
+                        gas - 1,
+                        t0,
+                        t1,
+                        t2,
+                        t3,
+                    );
                 }
             }
         }
@@ -1522,7 +1760,7 @@ fn h_sload_berlin(
     });
 }
 
-fn cold_wide_binop(comptime func: fn (u256, u256) u256) ColdHandler {
+fn cold_wide_binop(comptime func: anytype) ColdHandler {
     return &struct {
         fn run(
             ctx: *ColdCtx,
@@ -1541,7 +1779,7 @@ fn cold_wide_binop(comptime func: fn (u256, u256) u256) ColdHandler {
 }
 
 fn cold_divide_handler(
-    comptime func: fn (u256, u256) u256,
+    comptime func: anytype,
     comptime is_mod: bool,
 ) ColdHandler {
     const wide = cold_wide_binop(func);
@@ -1577,9 +1815,17 @@ fn cold_divide_handler(
                 const res: u64 = if (is_mod) t0 % y else t0 / y;
                 return dispatch_limbs(ctx, pc, sp + 1, sub[0], res, 0, 0, 0);
             }
+            if (comptime !is_mod) {
+                if ((t2 | t3) == 0) {
+                    const q = uint.div_u128_by_u64(t1, t0, y);
+                    return dispatch_limbs(ctx, pc, sp + 1, sub[0], q.q0, q.q1, 0, 0);
+                }
+                return @call(abi.tail_mod, outlined_cold(wide), .{
+                    ctx, pc, sp, sub[0], t0, t1, t2, t3,
+                });
+            }
             const dr = uint.div_rem_u256_by_u64(.{ t0, t1, t2, t3 }, y);
-            const out: [4]u64 = if (is_mod) .{ dr.r, 0, 0, 0 } else dr.q;
-            return dispatch_limbs(ctx, pc, sp + 1, sub[0], out[0], out[1], out[2], out[3]);
+            return dispatch_limbs(ctx, pc, sp + 1, sub[0], dr.r, 0, 0, 0);
         }
     }.run;
 }
@@ -1728,6 +1974,7 @@ fn cold_fork_ops_ptr(comptime fork: Fork) *const ColdForkOps {
             .sync_fn = sync_bridge_for(fork),
             .staticcall_fn = staticcall_bridge_for(fork),
             .costs = &schedule_mod.all_fork_tables[@backingInt(fork)].costs,
+            .has_shifts = fork.at_least(.constantinople),
         };
     }.ops;
 }
@@ -1763,9 +2010,9 @@ fn fill_arith_bitwise(t: *[256]ColdHandler) void {
     t[op.ADD] = binop_handler(3, interpreter.add);
     t[op.MUL] = binop_handler(5, interpreter.mul);
     t[op.SUB] = binop_handler(3, interpreter.sub);
-    t[op.DIV] = cold_divide_handler(interpreter.div, false);
+    t[op.DIV] = cold_divide_handler(uint.div, false);
     t[op.SDIV] = binop_handler(5, interpreter.sdiv);
-    t[op.MOD] = cold_divide_handler(interpreter.mod, true);
+    t[op.MOD] = cold_divide_handler(uint.rem, true);
     t[op.SMOD] = binop_handler(5, interpreter.smod);
     t[op.ADDMOD] = ternop_handler(8, interpreter.addmod);
     t[op.MULMOD] = ternop_handler(8, interpreter.mulmod);
@@ -1908,4 +2155,108 @@ test "tco_cold: zero-size KECCAK256 with huge offset returns empty digest withou
     try testing.expect(res == .executed);
     try testing.expect(res.executed.exit == .return_);
     try testing.expectEqualSlices(u8, &crypto.keccak.empty_digest, res.executed.output);
+}
+
+fn run_cold_vs_interp(code: []const u8, input: []const u8, gas_limit: u64) !void {
+    const testing = std.testing;
+    const MemoryDatabase = @import("memory_db.zig").MemoryDatabase;
+    const State = @import("state.zig").State;
+    const state_mod = @import("state.zig");
+    const transaction = @import("transaction.zig");
+    var target: [20]u8 = @splat(0);
+    target[19] = 0x42;
+    var caller: [20]u8 = @splat(0);
+    caller[19] = 0x01;
+    const TierMode = @import("env.zig").TierMode;
+    const tiers = [_]TierMode{ .cold_only, .interpreter };
+    var exits: [2]Exit = undefined;
+    var gas_used: [2]u64 = undefined;
+    var outs: [2][64]u8 = @splat(@splat(0));
+    var out_lens: [2]usize = undefined;
+    for (tiers, 0..) |tier, i| {
+        var db = MemoryDatabase.init(testing.allocator);
+        defer db.deinit();
+        try db.put_account(target, 0, 0, code);
+        try db.put_account(caller, 1_000_000_000, 0, &.{});
+        const limits = state_mod.Limits.for_block_gas(gas_limit);
+        var state = try State.init(testing.allocator, db.interface(), limits);
+        defer state.deinit(testing.allocator);
+        var machine = try Evm.init(testing.allocator, .{ .tier_mode = tier }, &state);
+        defer machine.deinit(testing.allocator);
+        machine.block = .{ .base_fee = 0, .gas_limit = gas_limit };
+        const tx = transaction.TxEnv{
+            .caller = caller,
+            .to = target,
+            .data = input,
+            .gas_limit = gas_limit,
+        };
+        const res = try transaction.transact(&machine, .cancun, &tx);
+        try testing.expect(res == .executed);
+        exits[i] = res.executed.exit;
+        gas_used[i] = res.executed.gas_used;
+        out_lens[i] = res.executed.output.len;
+        @memcpy(outs[i][0..out_lens[i]], res.executed.output);
+    }
+    try testing.expectEqual(exits[1], exits[0]);
+    try testing.expectEqual(gas_used[1], gas_used[0]);
+    try testing.expectEqualSlices(u8, outs[1][0..out_lens[1]], outs[0][0..out_lens[0]]);
+}
+
+test "tco_cold: solidity checked arith and stack superinstructions match reference" {
+    // Tests checked_mul, checked_add, checked_sub, swap3_ret, swap1_jump, swap1_pop, swap2_swap1,
+    // pop_pop, push1+{mstore,mload,add,shl,shr}, and {iszero,eq,lt,gt}+push2+jumpi vs interpreter.
+    const mul_code = [_]u8{
+        // 00: push ret=0x001f, calldata[0], calldata[32], jump 0x000e
+        0x61, 0x00, 0x25, 0x60, 0x00, 0x35, 0x60, 0x20, 0x35, 0x61, 0x00, 0x0d, 0x56,
+        // 0d: JUMPDEST; checked_mul -> ok=0x001e, overflow -> REVERT(0,0)
+        0x5b, 0x80, 0x82, 0x02, 0x81, 0x15, 0x82, 0x82, 0x04, 0x84, 0x14, 0x17, 0x61,
+        0x00, 0x1f, 0x57, 0x5f, 0x5f, 0xfd,
+        // 1f: JUMPDEST; SWAP3; SWAP2; POP; POP; JUMP
+        0x5b, 0x92, 0x91, 0x50, 0x50, 0x56,
+        // 25: JUMPDEST; PUSH1 0; MSTORE; PUSH1 0; MLOAD; PUSH1 3; ADD; PUSH1 4; SHL; PUSH1 2; SHR;
+        //     PUSH1 0; MSTORE; PUSH1 0x20; PUSH1 0; RETURN
+        0x5b,
+        0x60, 0x00, 0x52, 0x60, 0x00, 0x51, 0x60, 0x03, 0x01, 0x60, 0x04, 0x1b, 0x60,
+        0x02, 0x1c, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    };
+    const add_sub_code = [_]u8{
+        // 00: call checked_add(a, b) -> 0x001a, then checked_sub(sum, b) -> 0x0033
+        0x61, 0x00, 0x21, 0x60, 0x00, 0x35, 0x60, 0x20, 0x35, 0x61, 0x00, 0x0d, 0x56,
+        // 0d: JUMPDEST; checked_add -> ok=0x001b
+        0x5b, 0x80, 0x82, 0x01, 0x80, 0x82, 0x11, 0x15, 0x61, 0x00, 0x1b, 0x57, 0x5f,
+        0x5f, 0xfd,
+        // 1b: JUMPDEST; SWAP3; SWAP2; POP; POP; JUMP
+        0x5b, 0x92, 0x91, 0x50, 0x50, 0x56,
+        // 21: JUMPDEST; [sum] -> push ret=0x0038, sum, calldata[32], jump 0x002d
+        0x5b, 0x61, 0x00, 0x3a, 0x90,
+        0x60, 0x20, 0x35, 0x90, 0x61, 0x00, 0x2c, 0x56,
+        // 2c: JUMPDEST; checked_sub(tos=sum, sp[1]=b) -> ok=0x001b
+        0x5b, 0x81, 0x81, 0x03, 0x81,
+        0x81, 0x11, 0x15, 0x61, 0x00, 0x1b, 0x57, 0x5f, 0x5f, 0xfd,
+        // 3a: JUMPDEST; exercise swap2+swap1, swap1+pop, pop+pop, swap1+jump, cmp+push2+jumpi
+        0x5b, 0x60, 0x01,
+        0x60, 0x02, 0x91, 0x90, 0x90, 0x50, 0x60, 0x07, 0x60, 0x08, 0x50, 0x50, 0x60,
+        0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    };
+    var inputs: [4][64]u8 = @splat(@splat(0));
+    // [0]: normal small (7, 9)
+    inputs[0][31] = 7;
+    inputs[0][63] = 9;
+    // [1]: b == 0 (7, 0)
+    inputs[1][31] = 7;
+    // [2]: overflow mul & add (max u256, 2)
+    @memset(inputs[2][0..32], 0xff);
+    inputs[2][63] = 2;
+    // [3]: large non-overflow (10^18, 10^18)
+    std.mem.writeInt(u64, inputs[3][24..32], 1_000_000_000_000_000_000, .big);
+    std.mem.writeInt(u64, inputs[3][56..64], 1_000_000_000_000_000_000, .big);
+    for (inputs) |in| {
+        try run_cold_vs_interp(&mul_code, &in, 100_000);
+        try run_cold_vs_interp(&add_sub_code, &in, 100_000);
+    }
+    // Low-gas boundary checks around exact superinstruction thresholds.
+    for ([_]u64{ 21_300, 21_320, 21_350, 21_380 }) |g| {
+        try run_cold_vs_interp(&mul_code, &inputs[0], g);
+        try run_cold_vs_interp(&add_sub_code, &inputs[0], g);
+    }
 }
