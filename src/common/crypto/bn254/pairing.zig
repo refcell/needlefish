@@ -85,7 +85,7 @@ fn double_step(state: *Accumulator, degenerate: *bool) Line {
     const j = state.x.square();
     state.x = a.mul(b.sub(f));
     state.y = if (comptime arm64_asm.supported)
-        arm64_asm.fp2_sqr_sub_3sqr(g, e)
+        arm64_asm.fp2_sqr_sub_3sqr(&g, &e)
     else blk: {
         const e_squared = e.square();
         break :blk g.square().sub(e_squared.double().add(e_squared));
@@ -106,51 +106,53 @@ fn add_step(state: *Accumulator, q: G2Affine, degenerate: *bool) Line {
     const g = state.x.mul(d);
     const h = e.add(f).sub(g.double());
     state.x = lambda.mul(h);
-    state.y = if (comptime arm64_asm.supported)
-        arm64_asm.fp2_mul_sub(theta, g.sub(h), e, state.y)
-    else
-        theta.mul(g.sub(h)).sub(e.mul(state.y));
+    state.y = if (comptime arm64_asm.supported) blk: {
+        const gh = g.sub(h);
+        break :blk arm64_asm.fp2_mul_sub(&theta, &gh, &e, &state.y);
+    } else theta.mul(g.sub(h)).sub(e.mul(state.y));
     state.z = state.z.mul(e);
     if (state.z.is_zero()) degenerate.* = true;
     const j = if (comptime arm64_asm.supported)
-        arm64_asm.fp2_mul_sub(theta, q.x, lambda, q.y)
+        arm64_asm.fp2_mul_sub(&theta, &q.x, &lambda, &q.y)
     else
         theta.mul(q.x).sub(lambda.mul(q.y));
     return .{ .c0 = lambda, .c1 = theta.neg(), .c2 = j };
 }
 
-fn evaluate(f: Fp12, line: Line, p: G1Affine) Fp12 {
-    return f.mul_by_034(line.c0.mul_by_fp(p.y), line.c1.mul_by_fp(p.x), line.c2);
+fn evaluate_into(f: *Fp12, line: *const Line, p: G1Affine) void {
+    const d0 = line.c0.mul_by_fp(p.y);
+    const d3 = line.c1.mul_by_fp(p.x);
+    Fp12.mul_by_034_into(f, f, &d0, &d3, &line.c2);
 }
 
-fn evaluate_batch(
-    acc: Fp12,
+fn evaluate_batch_into(
+    f: *Fp12,
     lines: []const Line,
     g1_points: []const G1Affine,
     is_first: bool,
-) Fp12 {
+) void {
     assert(lines.len == g1_points.len);
-    var f = acc;
     var index: usize = 0;
     while (index + 1 < lines.len) : (index += 2) {
-        const l0 = lines[index];
-        const l1 = lines[index + 1];
+        const l0 = &lines[index];
+        const l1 = &lines[index + 1];
         const p0 = g1_points[index];
         const p1 = g1_points[index + 1];
-        const pair = Fp12.mul_lines(
-            l0.c0.mul_by_fp(p0.y),
-            l0.c1.mul_by_fp(p0.x),
-            l0.c2,
-            l1.c0.mul_by_fp(p1.y),
-            l1.c1.mul_by_fp(p1.x),
-            l1.c2,
-        );
-        f = if (is_first and index == 0) pair else f.mul_by_01234(pair);
+        const a0 = l0.c0.mul_by_fp(p0.y);
+        const a3 = l0.c1.mul_by_fp(p0.x);
+        const b0 = l1.c0.mul_by_fp(p1.y);
+        const b3 = l1.c1.mul_by_fp(p1.x);
+        if (is_first and index == 0) {
+            Fp12.mul_lines_into(f, &a0, &a3, &l0.c2, &b0, &b3, &l1.c2);
+        } else {
+            var pair: Fp12 = undefined;
+            Fp12.mul_lines_into(&pair, &a0, &a3, &l0.c2, &b0, &b3, &l1.c2);
+            Fp12.mul_by_01234_into(f, f, &pair);
+        }
     }
     if (index < lines.len) {
-        f = evaluate(f, lines[index], g1_points[index]);
+        evaluate_into(f, &lines[index], g1_points[index]);
     }
-    return f;
 }
 
 fn verify_chunk_subgroups(
@@ -188,18 +190,18 @@ fn miller_loop_impl(
     while (bit_index > 0) {
         bit_index -= 1;
         const is_first = bit_index == ate_loop_naf.len - 2;
-        if (!is_first) f = f.square();
+        if (!is_first) Fp12.square_into(&f, &f);
         for (0..g1_points.len) |index| {
             lines[index] = double_step(&states[index], &degenerate[index]);
         }
-        f = evaluate_batch(f, lines[0..g1_points.len], g1_points, is_first);
+        evaluate_batch_into(&f, lines[0..g1_points.len], g1_points, is_first);
         const digit = ate_loop_naf[bit_index];
         if (digit == 0) continue;
         for (g2_points, 0..) |q, index| {
             const addend = if (digit == 1) q else negated[index];
             lines[index] = add_step(&states[index], addend, &degenerate[index]);
         }
-        f = evaluate_batch(f, lines[0..g1_points.len], g1_points, false);
+        evaluate_batch_into(&f, lines[0..g1_points.len], g1_points, false);
     }
     if (check_subgroup) {
         try verify_chunk_subgroups(
@@ -213,15 +215,13 @@ fn miller_loop_impl(
         const q2 = g2.psi_affine(q1).neg();
         const l1 = add_step(&states[index], q1, &degenerate[index]);
         const l2 = add_step(&states[index], q2, &degenerate[index]);
-        const pair = Fp12.mul_lines(
-            l1.c0.mul_by_fp(p.y),
-            l1.c1.mul_by_fp(p.x),
-            l1.c2,
-            l2.c0.mul_by_fp(p.y),
-            l2.c1.mul_by_fp(p.x),
-            l2.c2,
-        );
-        f = f.mul_by_01234(pair);
+        const a0 = l1.c0.mul_by_fp(p.y);
+        const a3 = l1.c1.mul_by_fp(p.x);
+        const b0 = l2.c0.mul_by_fp(p.y);
+        const b3 = l2.c1.mul_by_fp(p.x);
+        var pair: Fp12 = undefined;
+        Fp12.mul_lines_into(&pair, &a0, &a3, &l1.c2, &b0, &b3, &l2.c2);
+        Fp12.mul_by_01234_into(&f, &f, &pair);
     }
     return f;
 }
@@ -239,35 +239,57 @@ pub fn miller_loop_checked(
     return miller_loop_impl(g1_points, g2_points, true);
 }
 
-inline fn cyclotomic_square_n(value: Fp12, comptime count: u32) Fp12 {
-    var result = value;
-    for (0..count) |_| result = result.cyclotomic_square();
-    return result;
+inline fn cyclotomic_square_n_in_place(value: *Fp12, comptime count: u32) void {
+    for (0..count) |_| Fp12.cyclotomic_square_into(value, value);
 }
 
 /// f^x for f in the cyclotomic subgroup via a 16-mul addition chain (vs 23 in NAF).
-fn cyclotomic_pow_x(f: Fp12) Fp12 {
-    const x_10 = f.cyclotomic_square();
-    const x_100 = x_10.cyclotomic_square();
-    const x_1000 = x_100.cyclotomic_square();
-    const x_10001 = f.mul(x_1000.cyclotomic_square());
-    const x_10011 = x_10.mul(x_10001);
-    const x_10100 = f.mul(x_10011);
-    const x_11001 = x_1000.mul(x_10001);
-    const x_100111 = x_10011.mul(x_10100);
-    const x_101001 = x_10.mul(x_100111);
-    var res = cyclotomic_square_n(x_10001, 7).mul(x_100).mul(x_11001);
-    res = cyclotomic_square_n(res, 7).mul(x_11001);
-    res = cyclotomic_square_n(res, 8).mul(x_101001).mul(x_10);
-    res = cyclotomic_square_n(res, 6).mul(x_10001);
-    res = cyclotomic_square_n(res, 8).mul(x_101001);
-    res = cyclotomic_square_n(res, 6).mul(x_101001);
-    res = cyclotomic_square_n(res, 10).mul(x_100111);
-    return cyclotomic_square_n(res, 6).mul(x_101001).mul(x_1000);
+fn cyclotomic_pow_x_into(out: *Fp12, f: *const Fp12) void {
+    var x_10: Fp12 = undefined;
+    var x_100: Fp12 = undefined;
+    var x_1000: Fp12 = undefined;
+    var x_10000: Fp12 = undefined;
+    var x_10001: Fp12 = undefined;
+    var x_10011: Fp12 = undefined;
+    var x_10100: Fp12 = undefined;
+    var x_11001: Fp12 = undefined;
+    var x_100111: Fp12 = undefined;
+    var x_101001: Fp12 = undefined;
+    Fp12.cyclotomic_square_into(&x_10, f);
+    Fp12.cyclotomic_square_into(&x_100, &x_10);
+    Fp12.cyclotomic_square_into(&x_1000, &x_100);
+    Fp12.cyclotomic_square_into(&x_10000, &x_1000);
+    Fp12.mul_into(&x_10001, f, &x_10000);
+    Fp12.mul_into(&x_10011, &x_10, &x_10001);
+    Fp12.mul_into(&x_10100, f, &x_10011);
+    Fp12.mul_into(&x_11001, &x_1000, &x_10001);
+    Fp12.mul_into(&x_100111, &x_10011, &x_10100);
+    Fp12.mul_into(&x_101001, &x_10, &x_100111);
+    out.* = x_10001;
+    cyclotomic_square_n_in_place(out, 7);
+    Fp12.mul_into(out, out, &x_100);
+    Fp12.mul_into(out, out, &x_11001);
+    cyclotomic_square_n_in_place(out, 7);
+    Fp12.mul_into(out, out, &x_11001);
+    cyclotomic_square_n_in_place(out, 8);
+    Fp12.mul_into(out, out, &x_101001);
+    Fp12.mul_into(out, out, &x_10);
+    cyclotomic_square_n_in_place(out, 6);
+    Fp12.mul_into(out, out, &x_10001);
+    cyclotomic_square_n_in_place(out, 8);
+    Fp12.mul_into(out, out, &x_101001);
+    cyclotomic_square_n_in_place(out, 6);
+    Fp12.mul_into(out, out, &x_101001);
+    cyclotomic_square_n_in_place(out, 10);
+    Fp12.mul_into(out, out, &x_100111);
+    cyclotomic_square_n_in_place(out, 6);
+    Fp12.mul_into(out, out, &x_101001);
+    Fp12.mul_into(out, out, &x_1000);
 }
 
-fn cyclotomic_pow_negative_x(f: Fp12) Fp12 {
-    return cyclotomic_pow_x(f).conjugate();
+fn cyclotomic_pow_negative_x_into(out: *Fp12, f: *const Fp12) void {
+    cyclotomic_pow_x_into(out, f);
+    out.c1 = out.c1.neg();
 }
 
 /// f^((p^12 - 1) / r): easy part f^((p^6 - 1)(p^2 + 1)), then the hard part
@@ -276,24 +298,49 @@ fn cyclotomic_pow_negative_x(f: Fp12) Fp12 {
 pub fn final_exponentiation(f: Fp12) Fp12 {
     const f_inverse = f.inverse();
     assert(!f_inverse.c0.is_zero() or !f_inverse.c1.is_zero());
-    const t = f.conjugate().mul(f_inverse);
-    var r = t.frobenius(2).mul(t);
-    const y0 = cyclotomic_pow_negative_x(r);
-    const y1 = y0.cyclotomic_square();
-    const y2 = y1.cyclotomic_square();
-    const y3 = y2.mul(y1);
-    const y4 = cyclotomic_pow_negative_x(y3);
-    const y5 = y4.cyclotomic_square();
-    const y6 = cyclotomic_pow_negative_x(y5).conjugate();
-    const y7 = y6.mul(y4);
-    const y8 = y7.mul(y3.conjugate());
-    const y9 = y8.mul(y1);
-    const y10 = y8.mul(y4);
-    const y11 = y10.mul(r);
-    const y13 = y9.frobenius(1).mul(y11);
-    const y14 = y8.frobenius(2).mul(y13);
-    r = r.conjugate();
-    const y16 = r.mul(y9).frobenius(3).mul(y14);
+    const f_conj = f.conjugate();
+    var t: Fp12 = undefined;
+    Fp12.mul_into(&t, &f_conj, &f_inverse);
+    const t_frob2 = t.frobenius(2);
+    var r: Fp12 = undefined;
+    Fp12.mul_into(&r, &t_frob2, &t);
+    var y0: Fp12 = undefined;
+    var y1: Fp12 = undefined;
+    var y2: Fp12 = undefined;
+    var y3: Fp12 = undefined;
+    var y4: Fp12 = undefined;
+    var y5: Fp12 = undefined;
+    var y6: Fp12 = undefined;
+    var y7: Fp12 = undefined;
+    var y8: Fp12 = undefined;
+    var y9: Fp12 = undefined;
+    var y10: Fp12 = undefined;
+    var y11: Fp12 = undefined;
+    var y13: Fp12 = undefined;
+    var y14: Fp12 = undefined;
+    cyclotomic_pow_negative_x_into(&y0, &r);
+    Fp12.cyclotomic_square_into(&y1, &y0);
+    Fp12.cyclotomic_square_into(&y2, &y1);
+    Fp12.mul_into(&y3, &y2, &y1);
+    cyclotomic_pow_negative_x_into(&y4, &y3);
+    Fp12.cyclotomic_square_into(&y5, &y4);
+    cyclotomic_pow_x_into(&y6, &y5);
+    Fp12.mul_into(&y7, &y6, &y4);
+    y3.c1 = y3.c1.neg();
+    Fp12.mul_into(&y8, &y7, &y3);
+    Fp12.mul_into(&y9, &y8, &y1);
+    Fp12.mul_into(&y10, &y8, &y4);
+    Fp12.mul_into(&y11, &y10, &r);
+    const y9_frob1 = y9.frobenius(1);
+    Fp12.mul_into(&y13, &y9_frob1, &y11);
+    const y8_frob2 = y8.frobenius(2);
+    Fp12.mul_into(&y14, &y8_frob2, &y13);
+    r.c1 = r.c1.neg();
+    var y15: Fp12 = undefined;
+    Fp12.mul_into(&y15, &r, &y9);
+    const y15_frob3 = y15.frobenius(3);
+    var y16: Fp12 = undefined;
+    Fp12.mul_into(&y16, &y15_frob3, &y14);
     return y16;
 }
 
@@ -330,7 +377,11 @@ pub const Checker = struct {
         if (checker.pending == 0) return;
         const count = checker.pending;
         const loop = miller_loop(checker.g1_points[0..count], checker.g2_points[0..count]);
-        checker.product = checker.product.mul(loop);
+        if (checker.product.is_one()) {
+            checker.product = loop;
+        } else {
+            Fp12.mul_into(&checker.product, &checker.product, &loop);
+        }
         checker.pending = 0;
     }
 
@@ -365,7 +416,11 @@ pub const Checker = struct {
             checker.g1_points[0..count],
             checker.g2_points[0..count],
         );
-        checker.product = checker.product.mul(loop);
+        if (checker.product.is_one()) {
+            checker.product = loop;
+        } else {
+            Fp12.mul_into(&checker.product, &checker.product, &loop);
+        }
         checker.pending = 0;
     }
 

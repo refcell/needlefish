@@ -74,7 +74,7 @@ pub const Fp6 = struct {
 
     /// Karatsuba over three coefficients: six lazy Fp2 products, six Fp Montgomery reductions.
     pub fn mul(a: Fp6, b: Fp6) Fp6 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul(a, b);
+        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul(&a, &b);
         const t0 = Fp2.mul_wide(a.c0, b.c0);
         const t1 = Fp2.mul_wide(a.c1, b.c1);
         const t2 = Fp2.mul_wide(a.c2, b.c2);
@@ -112,7 +112,7 @@ pub const Fp6 = struct {
     /// Product with the sparse element b0 + b1 v using lazy Fp2 accumulation
     /// (five Fp2 Karatsuba products, only six base-field Montgomery reductions).
     pub fn mul_by_01(a: Fp6, b0: Fp2, b1: Fp2) Fp6 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul_by_01(a, b0, b1);
+        if (comptime arm64_asm.supported) return arm64_asm.fp6_mul_by_01(&a, &b0, &b1);
         const t0 = Fp2.mul_wide(a.c0, b0);
         const t1 = Fp2.mul_wide(a.c1, b1);
         const c0 = t0.add(Fp2.mul_wide(a.c2, b1.mul_by_nonresidue())).reduce();
@@ -140,11 +140,18 @@ pub const Fp6 = struct {
     /// a^(p^power) for power in {1, 2, 3}.
     pub fn frobenius(a: Fp6, power: u32) Fp6 {
         assert(power >= 1 and power <= 3);
+        if (power == 2) {
+            return .{
+                .c0 = a.c0,
+                .c1 = a.c1.mul_by_fp(frobenius_c1[1].c0),
+                .c2 = a.c2.mul_by_fp(frobenius_c2[1].c0),
+            };
+        }
         const index = power - 1;
         return .{
-            .c0 = a.c0.frobenius(power),
-            .c1 = a.c1.frobenius(power).mul(frobenius_c1[index]),
-            .c2 = a.c2.frobenius(power).mul(frobenius_c2[index]),
+            .c0 = a.c0.conjugate(),
+            .c1 = a.c1.conjugate().mul(frobenius_c1[index]),
+            .c2 = a.c2.conjugate().mul(frobenius_c2[index]),
         };
     }
 };

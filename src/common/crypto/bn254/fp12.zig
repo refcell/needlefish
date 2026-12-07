@@ -38,21 +38,39 @@ pub const Fp12 = struct {
         return a.eql(one);
     }
 
-    pub fn mul(a: Fp12, b: Fp12) Fp12 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul(a, b);
+    pub fn mul_into(out: *Fp12, a: *const Fp12, b: *const Fp12) void {
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_mul_into(out, a, b);
+            return;
+        }
         const t0 = a.c0.mul(b.c0);
         const t1 = a.c1.mul(b.c1);
         const cross = a.c0.add(a.c1).mul(b.c0.add(b.c1));
-        return .{ .c0 = t0.add(t1.mul_by_nonresidue()), .c1 = cross.sub(t0).sub(t1) };
+        out.* = .{ .c0 = t0.add(t1.mul_by_nonresidue()), .c1 = cross.sub(t0).sub(t1) };
+    }
+
+    pub fn mul(a: Fp12, b: Fp12) Fp12 {
+        var out: Fp12 = undefined;
+        mul_into(&out, &a, &b);
+        return out;
     }
 
     /// Complex squaring: two Fp6 multiplications.
-    pub fn square(a: Fp12) Fp12 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_square(a);
+    pub fn square_into(out: *Fp12, a: *const Fp12) void {
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_square_into(out, a);
+            return;
+        }
         const product = a.c0.mul(a.c1);
         const mixed = a.c0.add(a.c1).mul(a.c0.add(a.c1.mul_by_nonresidue()));
         const c0 = mixed.sub(product).sub(product.mul_by_nonresidue());
-        return .{ .c0 = c0, .c1 = product.double() };
+        out.* = .{ .c0 = c0, .c1 = product.double() };
+    }
+
+    pub fn square(a: Fp12) Fp12 {
+        var out: Fp12 = undefined;
+        square_into(&out, &a);
+        return out;
     }
 
     /// a^(p^6): for unitary elements this is the inverse.
@@ -70,34 +88,69 @@ pub const Fp12 = struct {
     }
 
     /// Product with a sparse line d0 + d3 w + d4 v w (a D-type twist line).
+    pub fn mul_by_034_into(
+        out: *Fp12,
+        a: *const Fp12,
+        d0: *const Fp2,
+        d3: *const Fp2,
+        d4: *const Fp2,
+    ) void {
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_mul_by_034_into(out, a, d0, d3, d4);
+            return;
+        }
+        const t0 = a.c0.mul_by_fp2(d0.*);
+        const t1 = a.c1.mul_by_01(d3.*, d4.*);
+        const cross = a.c0.add(a.c1).mul_by_01(d0.add(d3.*), d4.*);
+        out.* = .{ .c0 = t1.mul_by_nonresidue().add(t0), .c1 = cross.sub(t0).sub(t1) };
+    }
+
     pub fn mul_by_034(a: Fp12, d0: Fp2, d3: Fp2, d4: Fp2) Fp12 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_by_034(a, d0, d3, d4);
-        const t0 = a.c0.mul_by_fp2(d0);
-        const t1 = a.c1.mul_by_01(d3, d4);
-        const cross = a.c0.add(a.c1).mul_by_01(d0.add(d3), d4);
-        return .{ .c0 = t1.mul_by_nonresidue().add(t0), .c1 = cross.sub(t0).sub(t1) };
+        var out: Fp12 = undefined;
+        mul_by_034_into(&out, &a, &d0, &d3, &d4);
+        return out;
     }
 
     /// Product of two sparse D-type Miller lines: (a0 + (a3 + a4 v) w)(b0 + (b3 + b4 v) w).
     /// Six Fp2 multiplications; the resulting element has `c1.c2 == 0`.
-    pub fn mul_lines(a0: Fp2, a3: Fp2, a4: Fp2, b0: Fp2, b3: Fp2, b4: Fp2) Fp12 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_lines(a0, a3, a4, b0, b3, b4);
-        const t0 = a0.mul(b0);
-        const t3 = a3.mul(b3);
-        const t4 = a4.mul(b4);
-        const s34 = a3.add(a4).mul(b3.add(b4)).sub(t3).sub(t4);
-        const s03 = a0.add(a3).mul(b0.add(b3)).sub(t0).sub(t3);
-        const s04 = a0.add(a4).mul(b0.add(b4)).sub(t0).sub(t4);
-        return .{
+    pub fn mul_lines_into(
+        out: *Fp12,
+        a0: *const Fp2,
+        a3: *const Fp2,
+        a4: *const Fp2,
+        b0: *const Fp2,
+        b3: *const Fp2,
+        b4: *const Fp2,
+    ) void {
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_mul_lines_into(out, a0, a3, a4, b0, b3, b4);
+            return;
+        }
+        const t0 = a0.mul(b0.*);
+        const t3 = a3.mul(b3.*);
+        const t4 = a4.mul(b4.*);
+        const s34 = a3.add(a4.*).mul(b3.add(b4.*)).sub(t3).sub(t4);
+        const s03 = a0.add(a3.*).mul(b0.add(b3.*)).sub(t0).sub(t3);
+        const s04 = a0.add(a4.*).mul(b0.add(b4.*)).sub(t0).sub(t4);
+        out.* = .{
             .c0 = .{ .c0 = t0.add(t4.mul_by_nonresidue()), .c1 = t3, .c2 = s34 },
             .c1 = .{ .c0 = s03, .c1 = s04, .c2 = .zero },
         };
     }
 
+    pub fn mul_lines(a0: Fp2, a3: Fp2, a4: Fp2, b0: Fp2, b3: Fp2, b4: Fp2) Fp12 {
+        var out: Fp12 = undefined;
+        mul_lines_into(&out, &a0, &a3, &a4, &b0, &b3, &b4);
+        return out;
+    }
+
     /// Product with a line pair whose `b.c1.c2 == 0` (17 Fp2 multiplications vs 18 full).
-    pub fn mul_by_01234(a: Fp12, b: Fp12) Fp12 {
+    pub fn mul_by_01234_into(out: *Fp12, a: *const Fp12, b: *const Fp12) void {
         assert(b.c1.c2.is_zero());
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_mul_by_01234(a, b);
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_mul_by_01234_into(out, a, b);
+            return;
+        }
         const t0 = a.c0.mul(b.c0);
         const t1 = a.c1.mul_by_01(b.c1.c0, b.c1.c1);
         const b_sum: Fp6 = .{
@@ -106,16 +159,34 @@ pub const Fp12 = struct {
             .c2 = b.c0.c2,
         };
         const cross = a.c0.add(a.c1).mul(b_sum);
-        return .{ .c0 = t0.add(t1.mul_by_nonresidue()), .c1 = cross.sub(t0).sub(t1) };
+        out.* = .{ .c0 = t0.add(t1.mul_by_nonresidue()), .c1 = cross.sub(t0).sub(t1) };
+    }
+
+    pub fn mul_by_01234(a: Fp12, b: Fp12) Fp12 {
+        var out: Fp12 = undefined;
+        mul_by_01234_into(&out, &a, &b);
+        return out;
     }
 
     /// a^(p^power) for power in {1, 2, 3}.
     pub fn frobenius(a: Fp12, power: u32) Fp12 {
         assert(power >= 1 and power <= 3);
-        const coefficient = frobenius_c1[power - 1];
+        const c0 = a.c0.frobenius(power);
         const c1 = a.c1.frobenius(power);
+        if (power == 2) {
+            const scale = frobenius_c1[1].c0;
+            return .{
+                .c0 = c0,
+                .c1 = .{
+                    .c0 = c1.c0.mul_by_fp(scale),
+                    .c1 = c1.c1.mul_by_fp(scale),
+                    .c2 = c1.c2.mul_by_fp(scale),
+                },
+            };
+        }
+        const coefficient = frobenius_c1[power - 1];
         return .{
-            .c0 = a.c0.frobenius(power),
+            .c0 = c0,
             .c1 = .{
                 .c0 = c1.c0.mul(coefficient),
                 .c1 = c1.c1.mul(coefficient),
@@ -125,8 +196,11 @@ pub const Fp12 = struct {
     }
 
     /// Granger-Scott squaring, valid only in the cyclotomic subgroup.
-    pub fn cyclotomic_square(a: Fp12) Fp12 {
-        if (comptime arm64_asm.supported) return arm64_asm.fp12_cyclotomic_square(a);
+    pub fn cyclotomic_square_into(out: *Fp12, a: *const Fp12) void {
+        if (comptime arm64_asm.supported) {
+            arm64_asm.fp12_cyclotomic_square_into(out, a);
+            return;
+        }
         const z0 = a.c0.c0;
         const z4 = a.c0.c1;
         const z3 = a.c0.c2;
@@ -136,7 +210,7 @@ pub const Fp12 = struct {
         const t01 = fp4_square(z0, z1);
         const t23 = fp4_square(z2, z3);
         const t45 = fp4_square(z4, z5);
-        const result: Fp12 = .{
+        out.* = .{
             .c0 = .{
                 .c0 = t01[0].sub(z0).double().add(t01[0]),
                 .c1 = t23[0].sub(z4).double().add(t23[0]),
@@ -151,7 +225,12 @@ pub const Fp12 = struct {
                 .c2 = t23[1].add(z5).double().add(t23[1]),
             },
         };
-        return result;
+    }
+
+    pub fn cyclotomic_square(a: Fp12) Fp12 {
+        var out: Fp12 = undefined;
+        cyclotomic_square_into(&out, &a);
+        return out;
     }
 
     /// (a + b y)^2 in Fp4 = Fp2[y] / (y^2 - xi).
