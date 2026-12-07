@@ -40,6 +40,17 @@ const HeaderEntry = struct { index: u32, body: Label };
 const RotatedHeader = struct { header: u32, body: Label };
 pub const LastMul = struct { prod_id: u32 = 0, lhs_id: u32 = 0, rhs_id: u32 = 0 };
 pub const MemConst = struct { valid: bool = false, offset: u64 = 0, value: u256 = 0 };
+pub const MemCopy = struct { valid: bool = false, src: u32 = 0, dest: u32 = 0, bytes: u32 = 0 };
+const RotatedUnrollInfo = struct {
+    header_idx: usize,
+    exit_idx: usize,
+    counter_pos: u8,
+    sub_start_pc: u32,
+    sub_end_pc: u32,
+    jump_start_pc: u32,
+    iter_gas: u64,
+};
+const SelfLoopInfo = struct { tail_pc: u32, max_mem_bytes: u64, total_gas: u64 };
 
 const max_continued_window = 64;
 pub const max_edge_window = 8;
@@ -79,6 +90,9 @@ pub const Codegen = struct {
     inverted_this_block: bool = false,
     last_mul: LastMul = .{},
     known_mem: [2]MemConst = @splat(.{}),
+    mem_copy: MemCopy = .{},
+    pinned_mem_ptr: ?Reg = null,
+    folded_mcopy_gas: bool = false,
 
     pub const entry_base: Label = 0;
     pub const epilogue: Label = 1;
@@ -291,6 +305,7 @@ pub const Codegen = struct {
 
     pub fn clear_known_mem(self: *Codegen) void {
         self.known_mem = @splat(.{});
+        self.mem_copy = .{};
     }
 
     pub fn invalidate_mem_range(self: *Codegen, offset: u64, width: u64) void {
@@ -299,6 +314,30 @@ pub const Codegen = struct {
             if (!slot.valid) continue;
             if (slot.offset < end and offset < slot.offset +| 32) slot.valid = false;
         }
+        if (self.mem_copy.valid) {
+            const s: u64 = self.mem_copy.src;
+            const d: u64 = self.mem_copy.dest;
+            const len: u64 = self.mem_copy.bytes;
+            if ((s < end and offset < s +| len) or (d < end and offset < d +| len)) {
+                self.mem_copy.valid = false;
+            }
+        }
+    }
+
+    pub fn note_mem_copy(self: *Codegen, src: u32, dest: u32, bytes: u32) void {
+        assert(bytes > 0);
+        assert(@as(u64, src) + bytes <= dest or @as(u64, dest) + bytes <= src);
+        self.mem_copy = .{ .valid = true, .src = src, .dest = dest, .bytes = bytes };
+    }
+
+    pub fn lookup_mem_copy(self: *const Codegen, offset: u64, width: u32) ?u32 {
+        if (!self.mem_copy.valid) return null;
+        const d: u64 = self.mem_copy.dest;
+        const len: u64 = self.mem_copy.bytes;
+        if (offset >= d and offset +| width <= d + len) {
+            return @intCast(@as(u64, self.mem_copy.src) + (offset - d));
+        }
+        return null;
     }
 
     pub fn note_mem_const(self: *Codegen, offset: u64, value: u256) void {
@@ -639,13 +678,20 @@ pub const Codegen = struct {
         try self.b(header.body);
     }
 
+    fn arm64_ends_segment(kind: Kind) bool {
+        return switch (kind) {
+            .mload, .mstore, .mstore8, .mcopy => false,
+            else => kind.ends_segment(),
+        };
+    }
+
     fn segment_gas(self: *const Codegen, start: u32, end_pc: u32) u64 {
         var total: u64 = 0;
         var pc = start;
         while (pc < end_pc) {
             const instr = Instr.decode(self.code, self.shapes, pc);
             total += instr.shape(self.shapes).gas;
-            if (instr.kind.ends_segment()) break;
+            if (arm64_ends_segment(instr.kind)) break;
             pc = instr.next();
         }
         return total;
@@ -726,9 +772,470 @@ pub const Codegen = struct {
         try vs.extend(extra);
     }
 
+    fn match_rotated_header(self: *const Codegen, header_idx: usize) ?struct {
+        exit_idx: usize,
+        counter_pos: u8,
+    } {
+        const header = self.an.blocks.items[header_idx];
+        if (header.carry == 0 or header.min_stack != header.carry) return null;
+        var pc: u32 = header.start_pc;
+        var ins = Instr.decode(self.code, self.shapes, pc);
+        if (ins.kind == .jumpdest) {
+            pc = ins.next();
+            if (pc >= header.end_pc) return null;
+            ins = Instr.decode(self.code, self.shapes, pc);
+        }
+        if (ins.kind != .dup) return null;
+        const dup_n = ins.op_byte - 0x7F;
+        if (dup_n < 1 or dup_n > header.carry or ins.next() >= header.end_pc) return null;
+        const i_iszero = Instr.decode(self.code, self.shapes, ins.next());
+        if (i_iszero.kind != .iszero or i_iszero.next() >= header.end_pc) return null;
+        const i_push = Instr.decode(self.code, self.shapes, i_iszero.next());
+        if (i_push.kind != .push or i_push.next() >= header.end_pc) return null;
+        const i_jumpi = Instr.decode(self.code, self.shapes, i_push.next());
+        if (i_jumpi.kind != .jumpi or i_jumpi.next() != header.end_pc) return null;
+        const exit_idx = self.an.dest_block(i_push.immediate(self.code)) orelse return null;
+        if (exit_idx == header_idx or exit_idx == header_idx + 1) return null;
+        return .{ .exit_idx = exit_idx, .counter_pos = @intCast(dup_n - 1) };
+    }
+
+    const RotTok = enum { other, counter, counter_dec };
+
+    fn scan_rotated_body_stack(
+        self: *const Codegen,
+        start_pc: u32,
+        jump_pc: u32,
+        carry: u8,
+        counter_pos: u8,
+    ) ?struct { sub_start: u32, sub_end: u32 } {
+        var stk: [32]RotTok = @splat(.other);
+        var depth: usize = carry;
+        stk[carry - 1 - counter_pos] = .counter;
+        var sub_start: ?u32 = null;
+        var sub_end: u32 = 0;
+        var pc = start_pc;
+        while (pc < jump_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            if (ins.kind == .push and ins.immediate(self.code) == 1 and depth >= 1 and
+                stk[depth - 1] == .counter and ins.next() < jump_pc)
+            {
+                const s1 = Instr.decode(self.code, self.shapes, ins.next());
+                if (s1.op_byte == 0x90 and s1.next() < jump_pc) {
+                    const s2 = Instr.decode(self.code, self.shapes, s1.next());
+                    if (s2.kind == .sub and s2.next() <= jump_pc) {
+                        if (sub_start != null) return null;
+                        sub_start = pc;
+                        sub_end = s2.next();
+                        stk[depth - 1] = .counter_dec;
+                        pc = sub_end;
+                        continue;
+                    }
+                }
+            }
+            switch (ins.kind) {
+                .push => {
+                    if (depth >= 32) return null;
+                    stk[depth] = .other;
+                    depth += 1;
+                },
+                .pop => {
+                    if (depth == 0 or stk[depth - 1] != .other) return null;
+                    depth -= 1;
+                },
+                .dup => {
+                    const n = ins.op_byte - 0x7F;
+                    if (n == 0 or n > depth or depth >= 32 or stk[depth - n] != .other) return null;
+                    stk[depth] = .other;
+                    depth += 1;
+                },
+                .swap => {
+                    const n = ins.op_byte - 0x8F;
+                    if (n == 0 or n >= depth) return null;
+                    std.mem.swap(RotTok, &stk[depth - 1], &stk[depth - 1 - n]);
+                },
+                .add, .sub, .mul, .and_, .or_, .xor => {
+                    if (depth < 2 or stk[depth - 1] != .other or stk[depth - 2] != .other) {
+                        return null;
+                    }
+                    depth -= 1;
+                    stk[depth - 1] = .other;
+                },
+                .not => if (depth == 0 or stk[depth - 1] != .other) return null,
+                else => return null,
+            }
+            pc = ins.next();
+        }
+        if (sub_start == null or depth != carry) return null;
+        if (stk[carry - 1 - counter_pos] != .counter_dec) return null;
+        return .{ .sub_start = sub_start.?, .sub_end = sub_end };
+    }
+
+    fn match_countdown_rotated_loop(
+        self: *const Codegen,
+        header_idx: usize,
+        body_idx: usize,
+    ) ?RotatedUnrollInfo {
+        const blocks = self.an.blocks.items;
+        if (header_idx + 1 != body_idx or body_idx >= blocks.len) return null;
+        const header = blocks[header_idx];
+        const body = blocks[body_idx];
+        if (body.is_dest or body.falls_through or body.count < 5 or body.count > 32) return null;
+        if (body.min_stack > header.carry or self.rotated_body(header_idx) == null) return null;
+        const h_info = self.match_rotated_header(header_idx) orelse return null;
+        var prev_pc: u32 = body.start_pc;
+        var last_pc: u32 = body.start_pc;
+        var pc: u32 = body.start_pc;
+        while (pc < body.end_pc) {
+            prev_pc = last_pc;
+            last_pc = pc;
+            pc = Instr.decode(self.code, self.shapes, pc).next();
+        }
+        const i_push = Instr.decode(self.code, self.shapes, prev_pc);
+        const i_jump = Instr.decode(self.code, self.shapes, last_pc);
+        if (i_push.kind != .push or i_jump.kind != .jump) return null;
+        if (self.an.dest_block(i_push.immediate(self.code)) != @as(u32, @intCast(header_idx))) {
+            return null;
+        }
+        const sub = self.scan_rotated_body_stack(
+            body.start_pc,
+            prev_pc,
+            header.carry,
+            h_info.counter_pos,
+        ) orelse return null;
+        const iter_gas = self.segment_gas(header.start_pc, header.end_pc) +
+            self.segment_gas(body.start_pc, body.end_pc);
+        if (2 * iter_gas >= 4096) return null;
+        return .{
+            .header_idx = header_idx,
+            .exit_idx = h_info.exit_idx,
+            .counter_pos = h_info.counter_pos,
+            .sub_start_pc = sub.sub_start,
+            .sub_end_pc = sub.sub_end,
+            .jump_start_pc = prev_pc,
+            .iter_gas = iter_gas,
+        };
+    }
+
+    fn emit_unroll_body_pass(
+        self: *Codegen,
+        body_idx: usize,
+        start_pc: u32,
+        info: RotatedUnrollInfo,
+    ) Error!void {
+        var pc = start_pc;
+        while (pc < info.jump_start_pc) {
+            if (pc == info.sub_start_pc) {
+                pc = info.sub_end_pc;
+                continue;
+            }
+            const slice_end = if (pc < info.sub_start_pc) info.sub_start_pc else info.jump_start_pc;
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            pc = try self.emit_instr(ins, slice_end, body_idx);
+        }
+    }
+
+    fn emit_unrolled_rotated_body(
+        self: *Codegen,
+        body_idx: usize,
+        info: RotatedUnrollInfo,
+    ) Error!void {
+        const wide_body = self.pending_align_label orelse return error.UnboundLabel;
+        self.pending_align_label = null;
+        const header = self.an.blocks.items[info.header_idx];
+        const body = self.an.blocks.items[body_idx];
+        assert(self.vs.len() == header.carry and self.vs.edge_is_noop(header.carry));
+        self.bind(block_label(body_idx));
+        self.prev_inverted = false;
+        self.cur_block = body_idx;
+        self.inverted_this_block = false;
+        const need_growth: i64 = @max(@as(i64, body.max_growth), @as(i64, header.max_growth));
+        if (need_growth > self.checked_growth) {
+            try self.e.sub(T.a, R.sp, R.limit);
+            try self.cmp_const(T.a, @as(u64, @intCast(need_growth)) * 32);
+            try self.bcond(.lo, exit_overflow);
+            self.checked_growth = need_growth;
+        }
+        const exit_carry = self.carry_to(info.exit_idx);
+        const exit_target = self.branch_carry_target(info.exit_idx, exit_carry);
+        const fast_exit = try self.append_edge_stub(exit_target, exit_carry);
+        const c_regs = vstack.carry_regs(info.counter_pos);
+        const fast_2x = try self.new_label();
+        const slow_1x_gas = try self.new_label();
+        const restore_1x = try self.new_label();
+        try self.e.orr(T.a, c_regs[1], c_regs[2]);
+        try self.e.orr(T.a, T.a, c_regs[3]);
+        try self.cbnz(T.a, wide_body);
+        try self.e.subs_imm(c_regs[0], c_regs[0], 2);
+        try self.bcond(.lo, restore_1x);
+        while ((self.e.offset() & 15) != 0) try self.e.nop();
+        self.bind(fast_2x);
+        const pair_gas: u32 = @intCast(2 * info.iter_gas);
+        try self.e.subs_imm(R.gas, R.gas, pair_gas);
+        try self.bcond(.lo, slow_1x_gas);
+        for (0..2) |_| try self.emit_unroll_body_pass(body_idx, body.start_pc, info);
+        if (!self.vs.edge_is_noop(header.carry)) try self.vs.transfer(header.carry);
+        try self.e.subs_imm(c_regs[0], c_regs[0], 2);
+        try self.bcond(.hs, fast_2x);
+        try self.e.add_imm(c_regs[0], c_regs[0], 2);
+        try self.cbz(c_regs[0], fast_exit);
+        try self.b(wide_body);
+        self.bind(slow_1x_gas);
+        try self.e.add_imm(R.gas, R.gas, pair_gas);
+        self.bind(restore_1x);
+        try self.e.add_imm(c_regs[0], c_regs[0], 2);
+        while ((self.e.offset() & 15) != 0) try self.e.nop();
+        self.bind(wide_body);
+        try self.vs.begin_carried(header.min_stack, header.carry);
+        self.checked_growth = need_growth;
+        self.checked_mem_bytes = 0;
+        self.clear_known_mem();
+        try self.charge_gas(self.segment_gas(body.start_pc, body.end_pc));
+        var pc: u32 = body.start_pc;
+        while (pc < body.end_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            pc = try self.emit_instr(ins, body.end_pc, body_idx);
+        }
+        self.prev_inverted = self.inverted_this_block;
+    }
+
+    fn match_self_loop_tail(self: *const Codegen, index: usize) ?u32 {
+        const block = self.an.blocks.items[index];
+        if (block.count < 6 or block.count > 64) return null;
+        var ring: [6]u32 = @splat(block.start_pc);
+        var n: usize = 0;
+        var pc: u32 = block.start_pc;
+        while (pc < block.end_pc) {
+            ring[n % 6] = pc;
+            n += 1;
+            pc = Instr.decode(self.code, self.shapes, pc).next();
+        }
+        if (n < 6) return null;
+        const tail_pc = ring[n % 6];
+        const n0 = Instr.decode(self.code, self.shapes, tail_pc);
+        if (n0.kind != .push or n0.immediate(self.code) != 1) return null;
+        const n1 = Instr.decode(self.code, self.shapes, n0.next());
+        if (n1.op_byte != 0x90) return null;
+        const n2 = Instr.decode(self.code, self.shapes, n1.next());
+        if (n2.kind != .sub) return null;
+        const n3 = Instr.decode(self.code, self.shapes, n2.next());
+        if (n3.op_byte != 0x80) return null;
+        const n4 = Instr.decode(self.code, self.shapes, n3.next());
+        if (n4.kind != .push) return null;
+        if (self.an.dest_block(n4.immediate(self.code)) != @as(u32, @intCast(index))) return null;
+        const n5 = Instr.decode(self.code, self.shapes, n4.next());
+        if (n5.kind != .jumpi or n5.next() != block.end_pc) return null;
+        return tail_pc;
+    }
+
+    const SelfSlot = union(enum) { counter, constant: u256, other };
+
+    fn step_self_loop_mem(
+        kind: Kind,
+        stk: *[32]SelfSlot,
+        depth: *usize,
+        max_mem: *u64,
+        total_gas: *u64,
+    ) bool {
+        const d = depth.*;
+        switch (kind) {
+            .mload => {
+                if (d < 2 or stk[d - 1] != .constant) return false;
+                const off = stk[d - 1].constant;
+                if (off > std.math.maxInt(u32)) return false;
+                max_mem.* = @max(max_mem.*, @as(u64, @intCast(off)) + 32);
+                stk[d - 1] = .other;
+                return true;
+            },
+            .mstore, .mstore8 => {
+                if (d < 3 or stk[d - 1] != .constant) return false;
+                const off = stk[d - 1].constant;
+                if (off > std.math.maxInt(u32)) return false;
+                const w: u64 = if (kind == .mstore) 32 else 1;
+                max_mem.* = @max(max_mem.*, @as(u64, @intCast(off)) + w);
+                depth.* = d - 2;
+                return true;
+            },
+            .mcopy => {
+                if (d < 4 or stk[d - 1] != .constant or stk[d - 2] != .constant or
+                    stk[d - 3] != .constant) return false;
+                const dst = stk[d - 1].constant;
+                const src = stk[d - 2].constant;
+                const sz = stk[d - 3].constant;
+                if (dst > std.math.maxInt(u32) or src > std.math.maxInt(u32)) return false;
+                if (sz == 0 or sz > 128 or sz % 32 != 0) return false;
+                const hi: u64 = @max(@as(u64, @intCast(dst)), @as(u64, @intCast(src)));
+                const bytes: u64 = @intCast(sz);
+                max_mem.* = @max(max_mem.*, hi + bytes);
+                total_gas.* += 3 * (bytes / 32);
+                depth.* = d - 3;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn match_countdown_self_loop(self: *const Codegen, index: usize) ?SelfLoopInfo {
+        const blocks = self.an.blocks.items;
+        const block = blocks[index];
+        if (block.carry != 1 or block.min_stack != 1 or !block.falls_through) return null;
+        if (index + 1 >= blocks.len) return null;
+        const tail_pc = self.match_self_loop_tail(index) orelse return null;
+        var stk: [32]SelfSlot = undefined;
+        stk[0] = .counter;
+        var depth: usize = 1;
+        var max_mem: u64 = 0;
+        var total_gas: u64 = 0;
+        var pc: u32 = block.start_pc;
+        while (pc < tail_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            total_gas += ins.shape(self.shapes).gas;
+            switch (ins.kind) {
+                .jumpdest => {},
+                .push, .pc => {
+                    if (depth >= 32) return null;
+                    const val: u256 = if (ins.kind == .push) ins.immediate(self.code) else ins.pc;
+                    stk[depth] = .{ .constant = val };
+                    depth += 1;
+                },
+                .pop => {
+                    if (depth < 2) return null;
+                    depth -= 1;
+                },
+                .dup => {
+                    const n = ins.op_byte - 0x7F;
+                    if (n == 0 or n > depth or depth >= 32) return null;
+                    stk[depth] = stk[depth - n];
+                    depth += 1;
+                },
+                .swap => {
+                    const n = ins.op_byte - 0x8F;
+                    if (n == 0 or n >= depth - 1) return null;
+                    std.mem.swap(SelfSlot, &stk[depth - 1], &stk[depth - 1 - n]);
+                },
+                .add, .sub, .mul, .and_, .or_, .xor => {
+                    if (depth < 3) return null;
+                    depth -= 1;
+                    stk[depth - 1] = .other;
+                },
+                .not => {
+                    if (depth < 2) return null;
+                    stk[depth - 1] = .other;
+                },
+                .mload, .mstore, .mstore8, .mcopy => {
+                    if (!step_self_loop_mem(ins.kind, &stk, &depth, &max_mem, &total_gas)) {
+                        return null;
+                    }
+                },
+                else => return null,
+            }
+            var live_non_const: usize = 0;
+            for (stk[1..depth]) |slot| {
+                if (slot != .constant) live_non_const += 1;
+            }
+            if (live_non_const > 3) return null;
+            pc = ins.next();
+        }
+        if (depth != 1 or stk[0] != .counter) return null;
+        while (pc < block.end_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            total_gas += ins.shape(self.shapes).gas;
+            pc = ins.next();
+        }
+        if (total_gas >= 4096) return null;
+        return .{ .tail_pc = tail_pc, .max_mem_bytes = max_mem, .total_gas = total_gas };
+    }
+
+    fn emit_self_loop_wide(self: *Codegen, index: usize, wide_entry: Label) Error!void {
+        const block = self.an.blocks.items[index];
+        self.bind(wide_entry);
+        try self.block_checks(block, 0, 0);
+        const wide_body = try self.new_label();
+        self.bind(wide_body);
+        try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = wide_body });
+        try self.vs.begin_carried(block.min_stack, block.carry);
+        self.checked_growth = block.max_growth;
+        self.checked_mem_bytes = 0;
+        self.clear_known_mem();
+        var pc: u32 = block.start_pc;
+        var seg_ended = false;
+        while (pc < block.end_pc) {
+            if (seg_ended) try self.charge_gas(self.segment_gas(pc, block.end_pc));
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            seg_ended = arm64_ends_segment(ins.kind);
+            pc = try self.emit_instr(ins, block.end_pc, index);
+        }
+        if (!self.inverted_this_block) try self.vs.flush();
+        self.prev_inverted = true;
+    }
+
+    fn emit_countdown_self_loop(self: *Codegen, index: usize, info: SelfLoopInfo) Error!void {
+        const block = self.an.blocks.items[index];
+        const c_regs = vstack.carry_regs(0);
+        const pin_reg: ?Reg = if (info.max_mem_bytes > 0) 28 else null;
+        const narrow_loop = try self.new_label();
+        const wide_entry = try self.new_label();
+        self.prev_inverted = false;
+        self.cur_block = index;
+        self.inverted_this_block = false;
+        self.bind(self.carry_label(index));
+        if (block.max_growth > 0) {
+            try self.e.sub(T.a, R.sp, R.limit);
+            try self.cmp_const(T.a, @as(u64, block.max_growth) * 32);
+            try self.bcond(.lo, exit_overflow);
+        }
+        self.bind(self.carry_checked_label(index));
+        try self.cbz(c_regs[0], wide_entry);
+        try self.e.orr(T.a, c_regs[1], c_regs[2]);
+        try self.e.orr(T.a, T.a, c_regs[3]);
+        try self.cbnz(T.a, wide_entry);
+        if (info.max_mem_bytes > 0) {
+            try self.e.ldr(T.a, R.ctx, ctx_offset("memory_len"));
+            try self.cmp_const(T.a, info.max_mem_bytes);
+            try self.bcond(.lo, wide_entry);
+            try self.e.ldr(pin_reg.?, R.ctx, ctx_offset("memory_ptr"));
+        }
+        while ((self.e.offset() & 15) != 0) try self.e.nop();
+        self.bind(narrow_loop);
+        try self.charge_gas(info.total_gas);
+        try self.vs.begin_carried_narrow64(1, pin_reg);
+        self.checked_growth = block.max_growth;
+        self.checked_mem_bytes = info.max_mem_bytes;
+        self.pinned_mem_ptr = pin_reg;
+        self.folded_mcopy_gas = true;
+        self.clear_known_mem();
+        defer {
+            self.pinned_mem_ptr = null;
+            self.folded_mcopy_gas = false;
+        }
+        var pc: u32 = block.start_pc;
+        while (pc < info.tail_pc) {
+            const ins = Instr.decode(self.code, self.shapes, pc);
+            pc = try self.emit_instr(ins, info.tail_pc, index);
+        }
+        assert(self.vs.len() == 1 and self.vs.items.items[0].val == .reg64);
+        assert(self.vs.items.items[0].val.reg64 == c_regs[0]);
+        try self.e.subs_imm(c_regs[0], c_regs[0], 1);
+        try self.bcond(.ne, narrow_loop);
+        if (pin_reg) |r| self.vs.release_reg(r);
+        self.pinned_mem_ptr = null;
+        self.folded_mcopy_gas = false;
+        try self.leave_to(index + 1, false);
+        try self.emit_self_loop_wide(index, wide_entry);
+    }
+
     fn emit_block(self: *Codegen, index: usize) Error!void {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
+        if (self.pending_align_label != null and index > 0) {
+            if (self.match_countdown_rotated_loop(index - 1, index)) |info| {
+                return self.emit_unrolled_rotated_body(index, info);
+            }
+        }
+        if (self.pending_align_label == null) {
+            if (self.match_countdown_self_loop(index)) |info| {
+                return self.emit_countdown_self_loop(index, info);
+            }
+        }
         if (self.pending_align_label) |lbl| {
             self.pending_align_label = null;
             while ((self.e.offset() & 15) != 0) try self.e.nop();
@@ -741,7 +1248,7 @@ pub const Codegen = struct {
         while (pc < block.end_pc) {
             if (segment_ended) try self.charge_gas(self.segment_gas(pc, block.end_pc));
             const instr = Instr.decode(self.code, self.shapes, pc);
-            segment_ended = instr.kind.ends_segment();
+            segment_ended = arm64_ends_segment(instr.kind);
             ended_with_suspend = instr.kind == .suspend_call;
             pc = try self.emit_instr(instr, block.end_pc, index);
         }
@@ -771,7 +1278,12 @@ pub const Codegen = struct {
             .push => try vs.push_const(instr.immediate(self.code)),
             .pc => try vs.push_const(instr.pc),
             .pop => vs.release_val(try self.pop_val()),
-            .dup => if (!try vs.dup(instr.op_byte - 0x7F)) return error.UnsupportedOpcode,
+            .dup => {
+                if (instr.op_byte == 0x81) {
+                    if (try ops.try_dup2_inplace(self, instr, end_pc)) |next_pc| return next_pc;
+                }
+                if (!try vs.dup(instr.op_byte - 0x7F)) return error.UnsupportedOpcode;
+            },
             .swap => if (!try vs.swap(instr.op_byte - 0x8F)) return error.UnsupportedOpcode,
             .calldatasize => try ops.push_field(self, ctx_offset("calldata_len")),
             .codesize => try vs.push_const(self.code.len),
@@ -917,3 +1429,122 @@ pub const Codegen = struct {
         }
     }
 };
+
+fn expect_jit_eq_interp_gas(code: []const u8, calldata: []const u8, gas: u64) !void {
+    const evm_test = @import("../evm_test.zig");
+    const primitives = @import("../primitives.zig");
+    const target = primitives.address_from_int(0xc0de_2c01);
+    var h_ref: evm_test.Harness = undefined;
+    try h_ref.init(std.testing.allocator);
+    defer h_ref.deinit(std.testing.allocator);
+    h_ref.evm.config.tier_mode = .interpreter;
+    try h_ref.database.put_account(target, 0, 0, code);
+    const ref_out = try h_ref.call(.cancun, target, calldata, gas);
+    var h_jit: evm_test.Harness = undefined;
+    try h_jit.init(std.testing.allocator);
+    defer h_jit.deinit(std.testing.allocator);
+    h_jit.evm.config.tier_mode = .jit_eager;
+    try h_jit.database.put_account(target, 0, 0, code);
+    const jit_out = try h_jit.call(.cancun, target, calldata, gas);
+    try std.testing.expectEqual(ref_out.status, jit_out.status);
+    try std.testing.expectEqual(ref_out.gas_remaining, jit_out.gas_remaining);
+    try std.testing.expectEqualSlices(u8, ref_out.output, jit_out.output);
+}
+
+test "jit arm64_codegen: rotated 2x unroll matches interpreter on odd/even/wide/OOG" {
+    const op = @import("../opcode.zig");
+    const dup2 = op.DUP1 + 1;
+    const dup3 = op.DUP1 + 2;
+    const swap2 = op.SWAP1 + 1;
+    // Fibonacci rotated loop reading N from calldata[0..32]:
+    // 0: PUSH0 CALLDATALOAD PUSH0 PUSH1 1 | 6: JUMPDEST DUP3 ISZERO PUSH1 0x1b JUMPI
+    // 13: DUP2 DUP2 ADD SWAP2 POP SWAP1 SWAP2 PUSH1 1 SWAP1 SUB SWAP2 PUSH1 0x06 JUMP
+    // 27(0x1b): JUMPDEST POP PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+    const code = [_]u8{
+        op.PUSH0,    op.CALLDATALOAD, op.PUSH0,  op.PUSH1,  0x01,
+        op.JUMPDEST, dup3,            op.ISZERO, op.PUSH1,  0x1a,
+        op.JUMPI,    dup2,            dup2,      op.ADD,    swap2,
+        op.POP,      op.SWAP1,        swap2,     op.PUSH1,  0x01,
+        op.SWAP1,    op.SUB,          swap2,     op.PUSH1,  0x05,
+        op.JUMP,     op.JUMPDEST,     op.POP,    op.PUSH0,  op.MSTORE,
+        op.PUSH1,    0x20,            op.PUSH0,  op.RETURN,
+    };
+    const counts = [_]u256{ 0, 1, 2, 3, 4, 5, 10, 11, (@as(u256, 1) << 64) + 2 };
+    for (counts) |n| {
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, n, .big);
+        const gas: u64 = if (n > 100) 4000 else 500_000;
+        try expect_jit_eq_interp_gas(&code, &cd, gas);
+    }
+    var cd5: [32]u8 = undefined;
+    std.mem.writeInt(u256, &cd5, 5, .big);
+    var gas: u64 = 0;
+    while (gas <= 400) : (gas += 1) {
+        try expect_jit_eq_interp_gas(&code, &cd5, gas);
+    }
+}
+
+test "jit arm64_codegen: self-loop narrow64, mem_copy, overlap, and OOG match interpreter" {
+    const op = @import("../opcode.zig");
+    // Loop: MCOPY(0x40,0,0x40); MLOAD(0x40); PUSH1 7; XOR; MSTORE(0); SUB 1; DUP1; JUMPI 0x06.
+    // Cold memory on iter 1 expands in wide_body, then promotes to narrow_loop on iter 2..N.
+    const code = [_]u8{
+        op.PUSH0,    op.CALLDATALOAD, op.PUSH1,  0x42,     op.PUSH0, op.MSTORE,
+        op.JUMPDEST, op.PUSH1,        0x40,      op.PUSH0, op.PUSH1, 0x40,
+        op.MCOPY,    op.PUSH1,        0x40,      op.MLOAD, op.PUSH1, 0x07,
+        op.XOR,      op.PUSH0,        op.MSTORE, op.PUSH1, 0x01,     op.SWAP1,
+        op.SUB,      op.DUP1,         op.PUSH1,  0x06,     op.JUMPI, op.PUSH1,
+        0x40,        op.PUSH0,        op.RETURN,
+    };
+    const counts = [_]u256{ 0, 1, 2, 4, 9, (@as(u256, 1) << 64) + 1 };
+    for (counts) |n| {
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, n, .big);
+        const gas: u64 = if (n == 0 or n > 100) 3000 else 500_000;
+        try expect_jit_eq_interp_gas(&code, &cd, gas);
+    }
+    var cd4: [32]u8 = undefined;
+    std.mem.writeInt(u256, &cd4, 4, .big);
+    var gas: u64 = 0;
+    while (gas <= 300) : (gas += 1) {
+        try expect_jit_eq_interp_gas(&code, &cd4, gas);
+    }
+    // Overlapping MCOPY + MSTORE invalidating mem_copy source before MLOAD(dest).
+    const ov_code = [_]u8{
+        op.PUSH0, op.CALLDATALOAD, op.PUSH0,        op.MSTORE,
+        op.PUSH1, 0x20,            op.CALLDATALOAD, op.PUSH1,
+        0x20,     op.MSTORE,       op.PUSH1,        0x40,
+        op.PUSH0, op.PUSH1,        0x10,            op.MCOPY,
+        op.PUSH1, 0x10,            op.MLOAD,        op.PUSH1,
+        0x60,     op.MSTORE,       op.PUSH1,        0x40,
+        op.PUSH0, op.PUSH1,        0x80,            op.MCOPY,
+        op.PUSH1, 0x99,            op.PUSH0,        op.MSTORE,
+        op.PUSH1, 0x80,            op.MLOAD,        op.PUSH1,
+        0x40,     op.MSTORE,       op.PUSH1,        0xc0,
+        op.PUSH0, op.RETURN,
+    };
+    var ov_cd: [64]u8 = undefined;
+    std.mem.writeInt(u256, ov_cd[0..32], 0xdeadbeef_cafebabe, .big);
+    std.mem.writeInt(u256, ov_cd[32..64], 0x11223344_55667788, .big);
+    try expect_jit_eq_interp_gas(&ov_code, &ov_cd, 500_000);
+}
+
+test "jit arm64_codegen: dup2 inplace fusion matches interpreter" {
+    const op = @import("../opcode.zig");
+    const dup2 = op.DUP1 + 1;
+    const swap2 = op.SWAP1 + 1;
+    const code = [_]u8{
+        op.PUSH0,  op.CALLDATALOAD, op.PUSH1, 0x20,     op.CALLDATALOAD,
+        dup2,      dup2,            op.ADD,   swap2,    op.POP,
+        dup2,      dup2,            op.XOR,   swap2,    op.POP,
+        op.PUSH1,  0x3f,            dup2,     dup2,     op.AND,
+        swap2,     op.POP,          op.POP,   op.PUSH1, 0x05,
+        op.PUSH1,  0x0a,            dup2,     dup2,     op.OR,
+        swap2,     op.POP,          op.XOR,   op.XOR,   op.PUSH0,
+        op.MSTORE, op.PUSH1,        0x20,     op.PUSH0, op.RETURN,
+    };
+    var cd: [64]u8 = undefined;
+    std.mem.writeInt(u256, cd[0..32], 0x0123456789abcdef_fedcba9876543210, .big);
+    std.mem.writeInt(u256, cd[32..64], 0x8000000000000001_00000000ffffffff, .big);
+    try expect_jit_eq_interp_gas(&code, &cd, 500_000);
+}

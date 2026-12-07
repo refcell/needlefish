@@ -98,6 +98,51 @@ pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
     }
 }
 
+/// Fuse `DUP2; DUP2; {ADD,AND,OR,XOR}; SWAP2; POP` into an in-place second-slot update.
+pub fn try_dup2_inplace(cg: *Codegen, instr: Instr, end_pc: u32) Error!?u32 {
+    std.debug.assert(instr.op_byte == 0x81);
+    const vs = &cg.vs;
+    if (vs.len() < 2) return null;
+    const pc1 = instr.next();
+    if (pc1 >= end_pc) return null;
+    const n1 = Instr.decode(cg.code, cg.shapes, pc1);
+    if (n1.op_byte != 0x81 or n1.next() >= end_pc) return null;
+    const n2 = Instr.decode(cg.code, cg.shapes, n1.next());
+    const ok_op = switch (n2.kind) {
+        .add, .and_, .or_, .xor => true,
+        else => false,
+    };
+    if (!ok_op or n2.next() >= end_pc) return null;
+    const n3 = Instr.decode(cg.code, cg.shapes, n2.next());
+    if (n3.op_byte != 0x91 or n3.next() >= end_pc) return null;
+    const n4 = Instr.decode(cg.code, cg.shapes, n3.next());
+    if (n4.op_byte != 0x50 or n4.next() > end_pc) return null;
+    const a = try cg.pop_val();
+    const b = try cg.pop_val();
+    if (a == .const_u256 and b == .const_u256) {
+        const folded = lower.fold(n2.op_byte, a.const_u256, b.const_u256) orelse
+            return error.UnsupportedOpcode;
+        try vs.push_const(folded);
+        try vs.push_const(a.const_u256);
+        return n4.next();
+    }
+    const a_const: ?u256 = if (a == .const_u256) a.const_u256 else null;
+    const la = try vs.to_regs(a);
+    if (a_const == null) for (la) |r| {
+        _ = vs.retain(r);
+    };
+    const lb = try vs.to_regs(b);
+    const out = if (n2.kind == .add)
+        try lower.add(vs, lb, la)
+    else
+        try lower.logic(vs, n2.kind, lb, la);
+    vs.release(lb);
+    vs.release(la);
+    try vs.push_limbs(out);
+    if (a_const) |c| try vs.push_const(c) else try vs.push_limbs(la);
+    return n4.next();
+}
+
 fn try_emit_binary_const(cg: *Codegen, instr: Instr, a: VVal, b: VVal) Error!bool {
     const vs = &cg.vs;
     const constant = if (a == .const_u256) a.const_u256 else b.const_u256;

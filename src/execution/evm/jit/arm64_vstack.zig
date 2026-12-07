@@ -141,6 +141,26 @@ pub const VStack = struct {
         self.first_reg = min_stack - carry;
     }
 
+    pub fn begin_carried_narrow64(self: *VStack, min_stack: u16, pin_reg: ?Reg) Error!void {
+        assert(min_stack == 1);
+        try self.begin(min_stack);
+        const reg = carry_regs(0)[0];
+        assert(reg < parked_count);
+        self.refs[reg] = 1;
+        self.free &= ~(@as(u32, 1) << @intCast(reg));
+        if (pin_reg) |pin| {
+            assert((self.free & (@as(u32, 1) << @intCast(pin))) != 0);
+            self.refs[pin] = 1;
+            self.free &= ~(@as(u32, 1) << @intCast(pin));
+        }
+        self.items.items[0] = .{
+            .val = .{ .reg64 = reg },
+            .synced = false,
+            .id = self.fresh_id(),
+        };
+        self.first_reg = 0;
+    }
+
     pub fn extend(self: *VStack, extra: usize) Error!void {
         if (extra == 0) return;
         const old = self.items.items.len;

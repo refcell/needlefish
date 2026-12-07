@@ -146,17 +146,28 @@ fn bounds_check(
     }
 }
 
+fn load_mem_ptr(cg: *Codegen, dst: Reg) Error!Reg {
+    if (cg.pinned_mem_ptr) |reg| return reg;
+    try cg.e.ldr(dst, R.ctx, ctx_offset("memory_ptr"));
+    return dst;
+}
+
 fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
     const e = &cg.e;
-    try e.ldr(T.b, R.ctx, ptr_field);
+    const base = if (ptr_field == ctx_offset("memory_ptr"))
+        try load_mem_ptr(cg, T.b)
+    else blk: {
+        try e.ldr(T.b, R.ctx, ptr_field);
+        break :blk T.b;
+    };
     switch (offset) {
         .constant => |v| {
             const delta: u64 = @intCast(v);
-            if (delta < 1 << 24) return cg.vs.add_offset(T.b, T.b, @intCast(delta));
+            if (delta < 1 << 24) return cg.vs.add_offset(T.b, base, @intCast(delta));
             try e.mov_imm64(T.a, delta);
-            try e.add(T.b, T.b, T.a);
+            try e.add(T.b, base, T.a);
         },
-        .limbs => |limbs| try e.add(T.b, T.b, limbs[0]),
+        .limbs => |limbs| try e.add(T.b, base, limbs[0]),
     }
 }
 
@@ -165,21 +176,36 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
     const e = &cg.e;
     const is_mem = kind == .mload;
     const offset = try offset_of(cg, try cg.pop_val());
-    const dest = try vs.alloc4();
     const len_off = if (is_mem) ctx_offset("memory_len") else ctx_offset("calldata_len");
     const ptr_off = if (is_mem) ctx_offset("memory_ptr") else ctx_offset("calldata_ptr");
     const skip_check = mem_in_bounds(cg, offset, 32, len_off);
+    if (is_mem and skip_check and offset == .constant) {
+        if (cg.lookup_mem_const(@intCast(offset.constant))) |val| {
+            release_operand(cg, offset);
+            return vs.push_const(val);
+        }
+    }
+    const dest = try vs.alloc4();
     const slow: Label = if (skip_check) 0 else try cg.new_label();
     const done: Label = if (skip_check) 0 else try cg.new_label();
     if (!skip_check) try bounds_check(cg, offset, 32, len_off, slow);
-    const inline_off: ?i32 = if (offset == .constant and offset.constant <= 488 and
-        offset.constant % 8 == 0) @intCast(offset.constant) else null;
+    const read_off: Operand = if (is_mem and skip_check and offset == .constant) blk: {
+        if (cg.lookup_mem_copy(@intCast(offset.constant), 32)) |aliased| {
+            break :blk .{ .constant = aliased };
+        }
+        break :blk offset;
+    } else offset;
+    const inline_off: ?i32 = if (read_off == .constant and read_off.constant <= 488 and
+        read_off.constant % 8 == 0) @intCast(read_off.constant) else null;
     if (inline_off) |off| {
-        try e.ldr(T.b, R.ctx, ptr_off);
-        try e.ldp(dest[3], dest[2], T.b, off, .offset);
-        try e.ldp(dest[1], dest[0], T.b, off + 16, .offset);
+        const base = if (is_mem) try load_mem_ptr(cg, T.b) else blk: {
+            try e.ldr(T.b, R.ctx, ptr_off);
+            break :blk T.b;
+        };
+        try e.ldp(dest[3], dest[2], base, off, .offset);
+        try e.ldp(dest[1], dest[0], base, off + 16, .offset);
     } else {
-        try address(cg, offset, ptr_off);
+        try address(cg, read_off, ptr_off);
         try e.ldp(dest[3], dest[2], T.b, 0, .offset);
         try e.ldp(dest[1], dest[0], T.b, 16, .offset);
     }
@@ -231,18 +257,17 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     if (rejoin) |lbl| cg.bind(lbl);
     const inline_off: ?i32 = if (is_word and offset == .constant and offset.constant <= 488 and
         offset.constant % 8 == 0) @intCast(offset.constant) else null;
-    if (inline_off) |_| {
-        try e.ldr(T.b, R.ctx, ctx_offset("memory_ptr"));
-    } else {
+    const base: Reg = if (inline_off != null) try load_mem_ptr(cg, T.b) else blk: {
         try address(cg, offset, ctx_offset("memory_ptr"));
-    }
+        break :blk T.b;
+    };
     if (is_word) {
         const base_off: i32 = inline_off orelse 0;
         for (0..2) |half| {
             const idx = 3 - 2 * half;
             const first = try swapped_limb(cg, value, idx, T.a);
             const second = try swapped_limb(cg, value, idx - 1, T.c);
-            try e.stp(first, second, T.b, base_off + @as(i32, @intCast(16 * half)), .offset);
+            try e.stp(first, second, base, base_off + @as(i32, @intCast(16 * half)), .offset);
         }
     } else {
         var byte: Reg = zr;
@@ -253,7 +278,7 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
             },
             .limbs => |limbs| byte = limbs[0],
         }
-        try e.strb_indexed(byte, T.b, zr);
+        try e.strb_indexed(byte, base, zr);
     }
     release_operand(cg, offset);
     release_operand(cg, value);
@@ -287,16 +312,17 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
 
 const max_inline_copy: u32 = 128;
 
-fn emit_copy_gp(e: *a64.Emitter, s_off: i32, d_off: i32, bytes: u32) Error!void {
+fn emit_copy_gp(cg: *Codegen, s_off: i32, d_off: i32, bytes: u32) Error!void {
     if (s_off == d_off) return;
-    try e.ldr(T.b, R.ctx, ctx_offset("memory_ptr"));
+    const e = &cg.e;
+    const base = try load_mem_ptr(cg, T.b);
     const chunks: usize = bytes / 16;
     const backward = d_off > s_off and d_off < s_off + @as(i32, @intCast(bytes));
     for (0..chunks) |i| {
         const idx = if (backward) chunks - 1 - i else i;
         const delta: i32 = @intCast(16 * idx);
-        try e.ldp(T.a, T.c, T.b, s_off + delta, .offset);
-        try e.stp(T.a, T.c, T.b, d_off + delta, .offset);
+        try e.ldp(T.a, T.c, base, s_off + delta, .offset);
+        try e.stp(T.a, T.c, base, d_off + delta, .offset);
     }
 }
 fn emit_copy_neon(cg: *Codegen, src: Operand, dest: Operand, bytes: u32) Error!void {
@@ -334,7 +360,6 @@ fn emit_copy_neon(cg: *Codegen, src: Operand, dest: Operand, bytes: u32) Error!v
 /// and constant (avoiding NEON/GP store-to-load forwarding stalls), else NEON Q pairs.
 pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
-    const e = &cg.e;
     const helper = instr.shape(cg.shapes).helper;
     const size = vs.peek(2) orelse return error.UnsupportedOpcode;
     const ok_size = size == .const_u256 and size.const_u256 != 0 and
@@ -360,17 +385,24 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
             try bounds_check(cg, src, bytes, ctx_offset("memory_len"), slow);
         }
     }
-    try cg.charge_gas(3 * (bytes / 32));
+    if (!cg.folded_mcopy_gas) try cg.charge_gas(3 * (bytes / 32));
     const direct_gp = both_const and dest.constant % 8 == 0 and src.constant % 8 == 0 and
         dest.constant + bytes <= 512 and src.constant + bytes <= 512;
     if (direct_gp) {
-        try emit_copy_gp(e, @intCast(src.constant), @intCast(dest.constant), bytes);
+        try emit_copy_gp(cg, @intCast(src.constant), @intCast(dest.constant), bytes);
     } else {
         try emit_copy_neon(cg, src, dest, bytes);
     }
     release_operand(cg, dest);
     release_operand(cg, src);
     cg.clear_known_mem();
+    if (both_const and dest.constant <= max_const_offset and src.constant <= max_const_offset) {
+        const s: u64 = @intCast(src.constant);
+        const d: u64 = @intCast(dest.constant);
+        if (s + bytes <= d or d + bytes <= s) {
+            cg.note_mem_copy(@intCast(s), @intCast(d), bytes);
+        }
+    }
     if (!skip_check) {
         try cg.slows.append(cg.allocator, .{
             .kind = .mcopy,
