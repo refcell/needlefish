@@ -264,23 +264,7 @@ pub inline fn div_rem_u256_by_u64(limbs: [4]u64, d: u64) DivRem256 {
 
 pub const Div128 = struct { q1: u64, q0: u64 };
 
-inline fn mul_u64_u128_gt(q: u64, b0: u64, b1: u64, a0: u64, a1: u64) bool {
-    const p0: u128 = @as(u128, q) * b0;
-    const p1: u128 = @as(u128, q) * b1 + (p0 >> 64);
-    if ((p1 >> 64) != 0) return true;
-    const hi: u64 = @truncate(p1);
-    return hi > a1 or (hi == a1 and @as(u64, @truncate(p0)) > a0);
-}
-
-inline fn mul_u64_u128_gt_u192(q: u64, b0: u64, b1: u64, a0: u64, a1: u64, a2: u64) bool {
-    const p0: u128 = @as(u128, q) * b0;
-    const p1: u128 = @as(u128, q) * b1 + (p0 >> 64);
-    const p2: u64 = @truncate(p1 >> 64);
-    if (p2 != a2) return p2 > a2;
-    const p1_lo: u64 = @truncate(p1);
-    if (p1_lo != a1) return p1_lo > a1;
-    return @as(u64, @truncate(p0)) > a0;
-}
+const Div3by2 = struct { quotient: u64, rem_hi: u64, rem_lo: u64 };
 
 /// Single base-2^32 division step for `(hi * 2^32 + lo32) / dn` where `hi < dn` and `dn >= 2^63`.
 inline fn div_step_32(hi: u64, lo32: u32, dn: u64, d_hi: u64, d_lo: u64) QuotientRemainder {
@@ -315,9 +299,9 @@ inline fn div_step_32(hi: u64, lo32: u32, dn: u64, d_hi: u64, d_lo: u64) Quotien
     }
 }
 
-/// Exact quotient of `(un_hi * 2^64 + un_lo) / dn` for normalized `dn >= 2^63`, `un_hi < dn`.
-/// Uses 1 hardware `udiv` when `q < 2^32`, else 2 hardware `udiv`s (faster than MG on ARM64).
-inline fn div_2by1_udiv_norm(un_hi: u64, un_lo: u64, dn: u64) u64 {
+/// Exact quotient and remainder of `(un_hi * 2^64 + un_lo) / dn` for normalized `dn >= 2^63`,
+/// `un_hi < dn`. Uses 1 hardware `udiv` when `q < 2^32`, else 2 hardware `udiv`s.
+inline fn div_2by1_udiv_norm_qr(un_hi: u64, un_lo: u64, dn: u64) QuotientRemainder {
     assert(dn >> 63 == 1);
     assert(un_hi < dn);
     const d_hi = dn >> 32;
@@ -325,11 +309,61 @@ inline fn div_2by1_udiv_norm(un_hi: u64, un_lo: u64, dn: u64) u64 {
     const lo32: u32 = @truncate(un_lo);
     if (un_hi < d_hi) {
         const r1 = (un_hi << 32) | (un_lo >> 32);
-        return div_step_32(r1, lo32, dn, d_hi, d_lo).quotient;
+        return div_step_32(r1, lo32, dn, d_hi, d_lo);
     }
     const s1 = div_step_32(un_hi, @truncate(un_lo >> 32), dn, d_hi, d_lo);
     const s0 = div_step_32(s1.remainder, lo32, dn, d_hi, d_lo);
-    return (s1.quotient << 32) | s0.quotient;
+    return .{ .quotient = (s1.quotient << 32) | s0.quotient, .remainder = s0.remainder };
+}
+
+/// Exact quotient of `(un_hi * 2^64 + un_lo) / dn` for normalized `dn >= 2^63`, `un_hi < dn`.
+inline fn div_2by1_udiv_norm(un_hi: u64, un_lo: u64, dn: u64) u64 {
+    return div_2by1_udiv_norm_qr(un_hi, un_lo, dn).quotient;
+}
+
+/// Exact normalized 3-by-2 Knuth D3 step `(un2:un1:un0) / (vn1:vn0)` for `vn1 >= 2^63` and
+/// `(un2:un1) < (vn1:vn0)`, using a single 64x64->128 multiply instead of 192-bit products.
+inline fn div_3by2_knuth_norm(un2: u64, un1: u64, un0: u64, vn1: u64, vn0: u64) Div3by2 {
+    assert(vn1 >> 63 == 1);
+    assert(un2 < vn1 or (un2 == vn1 and un1 < vn0));
+    const vn: u128 = (@as(u128, vn1) << 64) | vn0;
+    var q: u64 = undefined;
+    var r: u64 = undefined;
+    if (un2 < vn1) {
+        const qr = div_2by1_udiv_norm_qr(un2, un1, vn1);
+        q = qr.quotient;
+        r = qr.remainder;
+    } else {
+        @branchHint(.unlikely);
+        q = std.math.maxInt(u64);
+        const r_wide: u128 = @as(u128, un1) + vn1;
+        if (r_wide >= (@as(u128, 1) << 64)) {
+            const rhs_wrap: u128 = (@as(u128, @truncate(r_wide)) << 64) | un0;
+            const rem_val: u128 = rhs_wrap -% @as(u128, q) * vn0;
+            return .{
+                .quotient = q,
+                .rem_hi = @truncate(rem_val >> 64),
+                .rem_lo = @truncate(rem_val),
+            };
+        }
+        r = @intCast(r_wide);
+    }
+    const rhs: u128 = (@as(u128, r) << 64) | un0;
+    const lhs: u128 = @as(u128, q) * vn0;
+    var rem_val: u128 = undefined;
+    if (lhs <= rhs) {
+        rem_val = rhs - lhs;
+    } else {
+        const diff = lhs - rhs;
+        q -= 1;
+        if (diff <= vn) {
+            rem_val = vn - diff;
+        } else {
+            q -= 1;
+            rem_val = vn - (diff - vn);
+        }
+    }
+    return .{ .quotient = q, .rem_hi = @truncate(rem_val >> 64), .rem_lo = @truncate(rem_val) };
 }
 
 /// Quotient of `(hi:lo) / d` when `0 < hi < d` and `d > maxInt(u32)`.
@@ -421,14 +455,21 @@ pub inline fn div_u128_by_u128_leaf(a0: u64, a1: u64, b0: u64, b1: u64) u64 {
     if (a1 < b1 or (a1 == b1 and a0 < b0)) return 0;
     assert(a1 >= b1);
     const sb: u6 = @intCast(@clz(b1));
-    const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
-    const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
-    const un2: u64 = if (sb == 0) 0 else a1 >> rb;
-    const un1: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
-    var q = div_2by1_udiv_norm(un2, un1, vn1);
-    if (mul_u64_u128_gt(q, b0, b1, a0, a1)) {
+    if (sb == 0) return 1;
+    const rb: u6 = @intCast(@as(u7, 64) - sb);
+    const vn1: u64 = (b1 << sb) | (b0 >> rb);
+    const vn0: u64 = b0 << sb;
+    const un2: u64 = a1 >> rb;
+    const un1: u64 = (a1 << sb) | (a0 >> rb);
+    const un0: u64 = a0 << sb;
+    const qr = div_2by1_udiv_norm_qr(un2, un1, vn1);
+    var q = qr.quotient;
+    const rhs: u128 = (@as(u128, qr.remainder) << 64) | un0;
+    const lhs: u128 = @as(u128, q) * vn0;
+    if (lhs > rhs) {
         q -= 1;
-        if (mul_u64_u128_gt(q, b0, b1, a0, a1)) q -= 1;
+        const vn: u128 = (@as(u128, vn1) << 64) | vn0;
+        if (lhs - rhs > vn) q -= 1;
     }
     return q;
 }
@@ -446,32 +487,30 @@ pub inline fn div_u192_lt_by_u128_leaf(a0: u64, a1: u64, a2: u64, b0: u64, b1: u
     const sb: u6 = @intCast(@clz(b1));
     const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
     const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
-    const un3: u64 = if (sb == 0) a2 else (a2 << sb) | (a1 >> rb);
-    const un2: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
-    var q: u64 = if (un3 == vn1)
-        std.math.maxInt(u64)
-    else
-        div_2by1_udiv_norm(un3, un2, vn1);
-    if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) {
-        q -= 1;
-        if (mul_u64_u128_gt_u192(q, b0, b1, a0, a1, a2)) q -= 1;
-    }
-    return q;
+    const vn0: u64 = b0 << sb;
+    const un2: u64 = if (sb == 0) a2 else (a2 << sb) | (a1 >> rb);
+    const un1: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
+    const un0: u64 = a0 << sb;
+    return div_3by2_knuth_norm(un2, un1, un0, vn1, vn0).quotient;
 }
 
-/// Pure-leaf quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
+/// Pure-leaf quotient-only `u192 / u128` for `b1 != 0`, normalizing `b` once for both limbs.
 pub inline fn div_u192_by_u128_leaf(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64) Div128 {
     assert(b1 != 0);
     if (a2 < b1 or (a2 == b1 and a1 < b0)) {
         return .{ .q1 = 0, .q0 = div_u192_lt_by_u128_leaf(a0, a1, a2, b0, b1) };
     }
-    const q1 = div_u128_by_u128_leaf(a1, a2, b0, b1);
-    const hi_a: u128 = (@as(u128, a2) << 64) | a1;
-    const b_128: u128 = (@as(u128, b1) << 64) | b0;
-    const hi_rem = hi_a - @as(u128, q1) * b_128;
-    assert(hi_rem < b_128);
-    const q0 = div_u192_lt_by_u128_leaf(a0, @truncate(hi_rem), @truncate(hi_rem >> 64), b0, b1);
-    return .{ .q1 = q1, .q0 = q0 };
+    const sb: u6 = @intCast(@clz(b1));
+    const rb: u6 = if (sb == 0) 0 else @intCast(@as(u7, 64) - sb);
+    const vn1: u64 = if (sb == 0) b1 else (b1 << sb) | (b0 >> rb);
+    const vn0: u64 = b0 << sb;
+    const un3: u64 = if (sb == 0) 0 else a2 >> rb;
+    const un2: u64 = if (sb == 0) a2 else (a2 << sb) | (a1 >> rb);
+    const un1: u64 = if (sb == 0) a1 else (a1 << sb) | (a0 >> rb);
+    const un0: u64 = a0 << sb;
+    const s1 = div_3by2_knuth_norm(un3, un2, un1, vn1, vn0);
+    const s0 = div_3by2_knuth_norm(s1.rem_hi, s1.rem_lo, un0, vn1, vn0);
+    return .{ .q1 = s1.quotient, .q0 = s0.quotient };
 }
 
 /// Quotient-only `u192 / u128` for `b1 != 0`, staying in registers without Knuth D.
@@ -997,5 +1036,55 @@ test "uint: quotient-only fast dividers match div_rem across all shapes" {
         const full_a = shaped(u256, &prng);
         const full_b = @max(@as(u256, 1), shaped(u256, &prng));
         try testing.expectEqual(full_a / full_b, div(full_a, full_b));
+    }
+}
+
+test "uint: Knuth D3 leaf u128/u192 edge cases (qhat=2^64, addback, all shifts)" {
+    const max64 = std.math.maxInt(u64);
+    const msb64: u64 = @as(u64, 1) << 63;
+    // Trigger qhat = 2^64 - 1 with both r_wide >= 2^64 and r_wide < 2^64, plus q -= 2 addback.
+    const cases = [_][5]u64{
+        .{ 0, max64 - 1, msb64, max64, msb64 },
+        .{ 0, 0, msb64, max64, msb64 },
+        .{ max64, max64 - 1, max64, max64, max64 },
+        .{ 0, max64, msb64 - 1, max64, msb64 },
+        .{ 1, msb64, msb64, max64, msb64 },
+        .{ max64, max64, max64, 1, 1 },
+        .{ 0, 0, msb64, 0, msb64 },
+    };
+    for (cases) |c| {
+        const a: u256 = @bitCast([4]u64{ c[0], c[1], c[2], 0 });
+        const b: u256 = @bitCast([4]u64{ c[3], c[4], 0, 0 });
+        const got = div_u192_by_u128_leaf(c[0], c[1], c[2], c[3], c[4]);
+        try testing.expectEqual(a / b, @as(u256, @bitCast([4]u64{ got.q0, got.q1, 0, 0 })));
+        if (c[2] < c[4] or (c[2] == c[4] and c[1] < c[3])) {
+            try testing.expectEqual(
+                @as(u64, @intCast(a / b)),
+                div_u192_lt_by_u128_leaf(c[0], c[1], c[2], c[3], c[4]),
+            );
+        }
+    }
+    for (0..64) |shift_idx| {
+        const shift: u6 = @intCast(shift_idx);
+        const b1: u64 = @as(u64, 1) << shift;
+        for ([_]u64{ 0, 1, max64 }) |b0| {
+            const b: u256 = @bitCast([4]u64{ b0, b1, 0, 0 });
+            for ([_]u64{ 0, 1, b1 - 1, b1, max64 }) |a2| {
+                const a1: u64 = max64;
+                const a0: u64 = max64 -% @as(u64, shift);
+                const a: u256 = @bitCast([4]u64{ a0, a1, a2, 0 });
+                const got192 = div_u192_by_u128_leaf(a0, a1, a2, b0, b1);
+                try testing.expectEqual(
+                    a / b,
+                    @as(u256, @bitCast([4]u64{ got192.q0, got192.q1, 0, 0 })),
+                );
+                if (a2 == 0) {
+                    try testing.expectEqual(
+                        @as(u64, @intCast(a / b)),
+                        div_u128_by_u128_leaf(a0, a1, b0, b1),
+                    );
+                }
+            }
+        }
     }
 }

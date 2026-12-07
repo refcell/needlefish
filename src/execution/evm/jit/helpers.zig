@@ -15,6 +15,7 @@ const primitives = @import("../primitives.zig");
 const memory_mod = @import("../memory.zig");
 const interpreter = @import("../interpreter.zig");
 const evm_module = @import("../evm.zig");
+const state_mod = @import("../state.zig");
 const Fork = @import("../fork.zig").Fork;
 const bytecode = @import("../bytecode.zig");
 const stack_module = @import("../stack.zig");
@@ -131,6 +132,14 @@ noinline fn smod_wide_slow(abs_a: u256, abs_b: u256, neg_a: bool, out: *u256) vo
     out.* = if (neg_a) 0 -% r else r;
 }
 
+fn div_u192_by_u128_tail(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
+    const al: [4]u64 = @bitCast(a.*);
+    const bl: [4]u64 = @bitCast(b.*);
+    assert(bl[1] != 0 and (bl[2] | bl[3]) == 0 and al[3] == 0);
+    const res = uint.div_u192_by_u128_leaf(al[0], al[1], al[2], bl[0], bl[1]);
+    out.* = @bitCast([4]u64{ res.q0, res.q1, 0, 0 });
+}
+
 fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const bv = b.*;
     if (bv == 0) {
@@ -141,8 +150,15 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const al: [4]u64 = @bitCast(av);
     const bl: [4]u64 = @bitCast(bv);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
-        if ((al[2] | al[3]) == 0 and al[1] < bl[0]) {
-            out.* = uint.div_u128_lt_by_u64(al[1], al[0], bl[0]);
+        if ((al[2] | al[3]) == 0) {
+            if (al[1] < bl[0]) {
+                out.* = uint.div_u128_lt_by_u64(al[1], al[0], bl[0]);
+                return;
+            }
+            const q1 = al[1] / bl[0];
+            const rem_hi = al[1] - q1 * bl[0];
+            const q0 = uint.div_u128_lt_by_u64(rem_hi, al[0], bl[0]);
+            out.* = @bitCast([4]u64{ q0, q1, 0, 0 });
             return;
         }
         return @call(tail_call, div_wide_tail, .{ a, b, out });
@@ -156,6 +172,7 @@ fn h_div(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
             out.* = uint.div_u192_lt_by_u128_leaf(al[0], al[1], al[2], bl[0], bl[1]);
             return;
         }
+        return @call(tail_call, div_u192_by_u128_tail, .{ a, b, out });
     }
     return @call(tail_call, div_wide_tail, .{ a, b, out });
 }
@@ -174,8 +191,15 @@ fn h_sdiv(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
     const al: [4]u64 = @bitCast(abs_a);
     const bl: [4]u64 = @bitCast(abs_b);
     if ((bl[1] | bl[2] | bl[3]) == 0) {
-        if ((al[2] | al[3]) == 0 and al[1] < bl[0]) {
-            const q: u256 = uint.div_u128_lt_by_u64(al[1], al[0], bl[0]);
+        if ((al[2] | al[3]) == 0) {
+            const q: u256 = if (al[1] < bl[0])
+                uint.div_u128_lt_by_u64(al[1], al[0], bl[0])
+            else blk: {
+                const q1 = al[1] / bl[0];
+                const rem_hi = al[1] - q1 * bl[0];
+                const q0 = uint.div_u128_lt_by_u64(rem_hi, al[0], bl[0]);
+                break :blk @bitCast([4]u64{ q0, q1, 0, 0 });
+            };
             out.* = if (neg_a != neg_b) 0 -% q else q;
             return;
         }
@@ -469,20 +493,97 @@ fn sync_out(ctx: *JitContext, hs: *HostState) void {
     ctx.memory_cost = gas_mod.memory_cost(hs.frame.memory.len >> 5);
 }
 
-fn sload_fn(comptime fork: Fork) ctx_mod.CtxFn {
+const slot_victim_sets: usize = 512;
+const slot_victim_mask: usize = slot_victim_sets - 1;
+const slot_victim_scan_max: usize = 1024;
+const slot_victim_empty: u64 = std.math.maxInt(u64);
+var slot_victim: [slot_victim_sets]u64 = @splat(slot_victim_empty);
+
+inline fn victim_slot_set(account: *const state_mod.Account, key: u256) usize {
+    const s: [4]u64 = @bitCast(key);
+    const addr_lo = std.mem.readInt(u64, account.address[12..20], .little);
+    const h = s[0] ^ (s[1] >> 3) ^ (s[2] >> 7) ^ addr_lo;
+    return @as(usize, @truncate(h ^ (h >> 11))) & slot_victim_mask;
+}
+
+inline fn lookup_slot_victim(
+    state: *const state_mod.State,
+    account: *const state_mod.Account,
+    key: u256,
+) ?*state_mod.Slot {
+    const touched = state.touched_slots();
+    const packed_pair = @atomicLoad(u64, &slot_victim[victim_slot_set(account, key)], .monotonic);
+    const pair: [2]u32 = .{ @truncate(packed_pair), @truncate(packed_pair >> 32) };
+    inline for (0..2) |way| {
+        const idx = pair[way];
+        if (idx < touched.len) {
+            const entry = touched[idx];
+            const slot = entry.slot;
+            if (entry.key.slot == key and
+                slot.warm_tx == state.tx_id and
+                slot.original_tx == state.tx_id and
+                slot.epoch == account.storage_epoch and
+                std.mem.eql(u8, &entry.key.address, &account.address))
+            {
+                return slot;
+            }
+        }
+    }
+    return null;
+}
+
+fn remember_slot_victim(
+    state: *const state_mod.State,
+    account: *const state_mod.Account,
+    key: u256,
+    target: *const state_mod.Slot,
+    prev_len: usize,
+) void {
+    const touched = state.touched_slots();
+    assert(touched.len >= prev_len);
+    const idx: u32 = if (touched.len == prev_len + 1 and touched[prev_len].slot == target)
+        @intCast(prev_len)
+    else blk: {
+        if (touched.len > slot_victim_scan_max) return;
+        var i: usize = touched.len;
+        while (i > 0) {
+            i -= 1;
+            if (touched[i].slot == target) break :blk @intCast(i);
+        }
+        return;
+    };
+    const set = victim_slot_set(account, key);
+    const prev = @atomicLoad(u64, &slot_victim[set], .monotonic);
+    const prev0: u32 = @truncate(prev);
+    if (prev0 == idx) return;
+    const next: u64 = @as(u64, idx) | (@as(u64, prev0) << 32);
+    @atomicStore(u64, &slot_victim[set], next, .monotonic);
+}
+
+fn sload_slow(comptime fork: Fork) ctx_mod.CtxFn {
     return &struct {
-        fn run(ctx: *JitContext) callconv(.c) u32 {
+        noinline fn run(ctx: *JitContext) callconv(.c) u32 {
+            @branchHint(.cold);
             const hs = host_of(ctx);
             if (comptime fork.at_least(.berlin)) {
                 if (ctx.gas_remaining >= gas_mod.cold_sload_extra) {
+                    const key = ctx.stack_ptr[0];
+                    const prev_len = hs.evm.state.touched_slots().len;
                     const access = hs.evm.state.storage_access_uncached(
                         hs.frame.account,
-                        ctx.stack_ptr[0],
+                        key,
                     ) catch |err| {
                         _ = hs.evm.fail(err);
                         return @backingInt(ExitCode.fatal);
                     };
                     if (access.is_cold) ctx.gas_remaining -= gas_mod.cold_sload_extra;
+                    remember_slot_victim(
+                        hs.evm.state,
+                        hs.frame.account,
+                        key,
+                        access.slot,
+                        prev_len,
+                    );
                     ctx.stack_ptr[0] = access.slot.present;
                     return 0;
                 }
@@ -491,6 +592,21 @@ fn sload_fn(comptime fork: Fork) ctx_mod.CtxFn {
             const res = interpreter.execute_downward(fork, op.SLOAD, hs.frame, hs.evm);
             sync_out(ctx, hs);
             return if (res) |ex| @backingInt(exit_to_code(ex)) else 0;
+        }
+    }.run;
+}
+
+fn sload_fn(comptime fork: Fork) ctx_mod.CtxFn {
+    return &struct {
+        fn run(ctx: *JitContext) callconv(.c) u32 {
+            if (comptime fork.at_least(.berlin)) {
+                const hs = host_of(ctx);
+                if (lookup_slot_victim(hs.evm.state, hs.frame.account, ctx.stack_ptr[0])) |slot| {
+                    ctx.stack_ptr[0] = slot.present;
+                    return 0;
+                }
+            }
+            return sload_slow(fork)(ctx);
         }
     }.run;
 }

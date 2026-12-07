@@ -50,6 +50,17 @@ pub fn power_of_two(value: u256) ?u8 {
     return @intCast(@ctz(value));
 }
 
+fn record_mul(cg: *Codegen, a: vstack.Entry, b: vstack.Entry) void {
+    std.debug.assert(cg.vs.len() > 0);
+    cg.last_mul = .{
+        .prod_id = cg.vs.top_id(),
+        .lhs_id = a.id,
+        .rhs_id = b.id,
+        .lhs_const = if (a.val == .const_u256) a.val.const_u256 else null,
+        .rhs_const = if (b.val == .const_u256) b.val.const_u256 else null,
+    };
+}
+
 pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
     const a_entry = try cg.pop_entry();
@@ -60,26 +71,18 @@ pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
         const folded = lower.fold(instr.op_byte, a.const_u256, b.const_u256) orelse
             return error.UnsupportedOpcode;
         try vs.push_const(folded);
-        if (instr.kind == .mul) {
-            cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
-        }
+        if (instr.kind == .mul) record_mul(cg, a_entry, b_entry);
         return;
     }
     if (a == .const_u256 or b == .const_u256) {
         if (try try_emit_binary_const(cg, instr, a, b)) {
-            if (instr.kind == .mul) {
-                cg.last_mul = .{
-                    .prod_id = vs.top_id(),
-                    .lhs_id = a_entry.id,
-                    .rhs_id = b_entry.id,
-                };
-            }
+            if (instr.kind == .mul) record_mul(cg, a_entry, b_entry);
             return;
         }
     }
     if (instr.kind == .mul and !a.is_narrow() and !b.is_narrow()) {
         try fast.mul_wide(cg, a, b);
-        cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
+        record_mul(cg, a_entry, b_entry);
         return;
     }
     const la = try vs.to_regs(a);
@@ -93,9 +96,7 @@ pub fn emit_binary(cg: *Codegen, instr: Instr) Error!void {
     vs.release(la);
     vs.release(lb);
     try vs.push_limbs(out);
-    if (instr.kind == .mul) {
-        cg.last_mul = .{ .prod_id = vs.top_id(), .lhs_id = a_entry.id, .rhs_id = b_entry.id };
-    }
+    if (instr.kind == .mul) record_mul(cg, a_entry, b_entry);
 }
 
 /// Fuse `DUP2; DUP2; {ADD,AND,OR,XOR}; SWAP2; POP` into an in-place second-slot update.
@@ -250,7 +251,8 @@ pub fn emit_shift(cg: *Codegen, instr: Instr) Error!void {
     const shift = vs.peek(0) orelse return error.UnsupportedOpcode;
     if (shift != .const_u256) return fast.shift_dynamic(cg, instr);
     _ = try cg.pop_val();
-    const value = try cg.pop_val();
+    const value_entry = try cg.pop_entry();
+    const value = value_entry.val;
     if (value == .const_u256) {
         const folded = lower.fold(instr.op_byte, shift.const_u256, value.const_u256) orelse
             return error.UnsupportedOpcode;
@@ -275,6 +277,15 @@ pub fn emit_shift(cg: *Codegen, instr: Instr) Error!void {
     };
     vs.release(limbs);
     try vs.push_limbs(out);
+    if (instr.op_byte == 0x1B and amount >= 1 and amount <= 63) {
+        cg.last_mul = .{
+            .prod_id = vs.top_id(),
+            .lhs_id = 0,
+            .rhs_id = value_entry.id,
+            .lhs_const = @as(u256, 1) << @intCast(amount),
+            .rhs_const = null,
+        };
+    }
 }
 
 const Fused = struct { inverted: bool, target: u256, next_pc: u32 };

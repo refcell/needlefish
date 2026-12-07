@@ -57,6 +57,7 @@ pub const Slow = struct {
     rejoin_store: ?Label = null,
     live_mask: ?u32 = null,
     is_sdiv: bool = false,
+    is_div: bool = false,
 };
 
 const max_const_offset: u256 = std.math.maxInt(u32);
@@ -1167,7 +1168,6 @@ fn append_binary_slow(
     lhs: Operand,
     rhs: Operand,
     dest: Limbs,
-    is_sdiv: bool,
 ) Error!void {
     try cg.slows.append(cg.allocator, .{
         .kind = .binary,
@@ -1179,8 +1179,50 @@ fn append_binary_slow(
         .dest = dest,
         .top_home = cg.vs.home(cg.vs.len() + 1),
         .live_mask = keccak_live_mask(&cg.vs, dest),
-        .is_sdiv = is_sdiv,
+        .is_sdiv = instr.op_byte == 0x05,
+        .is_div = instr.op_byte == 0x04,
     });
+}
+
+const MulOther = union(enum) { constant: u256, stack_id: u32 };
+
+fn match_mul_other(
+    cg: *const Codegen,
+    dividend_entry: vstack.Entry,
+    divisor_entry: vstack.Entry,
+    stack_limit: usize,
+) ?MulOther {
+    const lm = cg.last_mul;
+    if (dividend_entry.id == 0 or dividend_entry.id != lm.prod_id) return null;
+    const cand: MulOther = if (divisor_entry.id != 0 and divisor_entry.id == lm.lhs_id) blk: {
+        break :blk if (lm.rhs_const) |c| .{ .constant = c } else .{ .stack_id = lm.rhs_id };
+    } else if (divisor_entry.id != 0 and divisor_entry.id == lm.rhs_id) blk: {
+        break :blk if (lm.lhs_const) |c| .{ .constant = c } else .{ .stack_id = lm.lhs_id };
+    } else if (divisor_entry.val == .const_u256) blk: {
+        const c = divisor_entry.val.const_u256;
+        if (lm.lhs_const != null and lm.lhs_const.? == c) {
+            break :blk if (lm.rhs_const) |rc| .{ .constant = rc } else .{ .stack_id = lm.rhs_id };
+        } else if (lm.rhs_const != null and lm.rhs_const.? == c) {
+            break :blk if (lm.lhs_const) |lc| .{ .constant = lc } else .{ .stack_id = lm.lhs_id };
+        } else return null;
+    } else return null;
+    switch (cand) {
+        .constant => return cand,
+        .stack_id => |id| {
+            if (id == 0) return null;
+            for (cg.vs.items.items[0..stack_limit]) |entry| {
+                if (entry.id == id) return cand;
+            }
+            return null;
+        },
+    }
+}
+
+fn retain_mul_other(vs: *vstack.VStack, other: MulOther) Error!?VVal {
+    return switch (other) {
+        .constant => |c| .{ .const_u256 = c },
+        .stack_id => |id| try vs.find_and_retain(id),
+    };
 }
 
 fn try_checked_mul_div(
@@ -1191,40 +1233,56 @@ fn try_checked_mul_div(
 ) Error!bool {
     const vs = &cg.vs;
     const e = &cg.e;
-    if (dividend_entry.id == 0 or dividend_entry.id != cg.last_mul.prod_id) return false;
-    const other_id: u32 = if (divisor_entry.id == cg.last_mul.lhs_id)
-        cg.last_mul.rhs_id
-    else if (divisor_entry.id == cg.last_mul.rhs_id)
-        cg.last_mul.lhs_id
-    else
+    const other_match = match_mul_other(cg, dividend_entry, divisor_entry, vs.len()) orelse
         return false;
-    const other_val = try vs.find_and_retain(other_id) orelse return false;
+    const div_const: ?u256 = if (divisor_entry.val == .const_u256)
+        divisor_entry.val.const_u256
+    else
+        null;
+    if (div_const) |c| {
+        if (c == 0 or c > std.math.maxInt(u128)) return false;
+    }
+    const other_val = try retain_mul_other(vs, other_match) orelse return false;
+    if (other_val == .const_u256 and other_val.const_u256 > (@as(u256, 1) << 192) - 1) {
+        return false;
+    }
     const p = try vs.to_regs(dividend_entry.val);
-    const a = try vs.to_regs(divisor_entry.val);
     const b = try vs.to_regs(other_val);
     const dest = try vs.alloc4();
     const slow = try cg.new_label();
     const done = try cg.new_label();
-    const hi = try or_limbs(cg, &.{ a[2], a[3], b[3] });
-    if (hi != zr) try cg.cbnz(hi, slow);
-    if (a[1] != zr and b[2] != zr) {
-        const ok_wide = try cg.new_label();
-        try cg.cbz(b[2], ok_wide);
-        try cg.cbnz(a[1], slow);
-        cg.bind(ok_wide);
-    }
-    const a_nz = try or_limbs(cg, &.{ a[0], a[1] });
-    if (a_nz == zr) {
-        for (dest) |r| try e.movz(r, 0, 0);
+    if (div_const) |c| {
+        const hi = if (c <= std.math.maxInt(u64)) b[3] else try or_limbs(cg, &.{ b[2], b[3] });
+        if (hi != zr) try cg.cbnz(hi, slow);
+        for (0..4) |k| {
+            if (b[k] == zr) try e.movz(dest[k], 0, 0) else try e.mov(dest[k], b[k]);
+        }
+        vs.release(p);
+        vs.release(b);
+        try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .constant = c }, dest);
     } else {
-        try e.cmp(a_nz, zr);
-        for (0..3) |k| try e.csel(dest[k], zr, b[k], .eq);
-        try e.movz(dest[3], 0, 0);
+        const a = try vs.to_regs(divisor_entry.val);
+        const hi = try or_limbs(cg, &.{ a[2], a[3], b[3] });
+        if (hi != zr) try cg.cbnz(hi, slow);
+        if (a[1] != zr and b[2] != zr) {
+            const ok_wide = try cg.new_label();
+            try cg.cbz(b[2], ok_wide);
+            try cg.cbnz(a[1], slow);
+            cg.bind(ok_wide);
+        }
+        const a_nz = try or_limbs(cg, &.{ a[0], a[1] });
+        if (a_nz == zr) {
+            for (dest) |r| try e.movz(r, 0, 0);
+        } else {
+            try e.cmp(a_nz, zr);
+            for (0..3) |k| try e.csel(dest[k], zr, b[k], .eq);
+            try e.movz(dest[3], 0, 0);
+        }
+        vs.release(p);
+        vs.release(a);
+        vs.release(b);
+        try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .limbs = a }, dest);
     }
-    vs.release(p);
-    vs.release(a);
-    vs.release(b);
-    try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .limbs = a }, dest, false);
     cg.bind(done);
     try vs.push_limbs(dest);
     return true;
@@ -1247,6 +1305,9 @@ pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
         if (c == 0) {
             vs.release_val(dividend);
             return vs.push_const(0);
+        }
+        if (!modulo) {
+            if (try try_checked_mul_div(cg, instr, dividend_entry, divisor_entry)) return;
         }
         if (ops.power_of_two(c)) |shift| {
             const limbs = try vs.to_regs(dividend);
@@ -1292,7 +1353,7 @@ pub fn div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     for (dest[1..]) |reg| try cg.e.movz(reg, 0, 0);
     vs.release(a);
     vs.release(d);
-    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest, false);
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1326,6 +1387,11 @@ fn check_signed128(cg: *Codegen, limbs: Limbs, slow: Label) Error!void {
     try cg.bcond(.ne, slow);
 }
 
+fn check_const_i128(value: u256) bool {
+    const signed: i256 = @bitCast(value);
+    return signed >= std.math.minInt(i128) and signed <= std.math.maxInt(i128);
+}
+
 fn try_checked_mul_sdiv(
     cg: *Codegen,
     instr: analysis.Instr,
@@ -1334,33 +1400,45 @@ fn try_checked_mul_sdiv(
 ) Error!bool {
     const vs = &cg.vs;
     const e = &cg.e;
-    if (dividend_entry.id == 0 or dividend_entry.id != cg.last_mul.prod_id) return false;
-    const other_id: u32 = if (divisor_entry.id == cg.last_mul.lhs_id)
-        cg.last_mul.rhs_id
-    else if (divisor_entry.id == cg.last_mul.rhs_id)
-        cg.last_mul.lhs_id
-    else
+    const other_match = match_mul_other(cg, dividend_entry, divisor_entry, vs.len()) orelse
         return false;
-    const other_val = try vs.find_and_retain(other_id) orelse return false;
+    const div_const: ?u256 = if (divisor_entry.val == .const_u256)
+        divisor_entry.val.const_u256
+    else
+        null;
+    if (div_const) |c| {
+        if (c == 0 or !check_const_i128(c)) return false;
+    }
+    const other_val = try retain_mul_other(vs, other_match) orelse return false;
+    if (other_val == .const_u256 and !check_const_i128(other_val.const_u256)) return false;
     const p = try vs.to_regs(dividend_entry.val);
-    const a = try vs.to_regs(divisor_entry.val);
     const b = try vs.to_regs(other_val);
     const dest = try vs.alloc4();
     const slow = try cg.new_label();
     const done = try cg.new_label();
-    try check_signed128(cg, a, slow);
-    try check_signed128(cg, b, slow);
-    const a_nz = try or_limbs(cg, &.{ a[0], a[1] });
-    if (a_nz == zr) {
-        for (dest) |r| try e.movz(r, 0, 0);
+    if (other_val != .const_u256) try check_signed128(cg, b, slow);
+    if (div_const) |c| {
+        for (0..4) |k| {
+            if (b[k] == zr) try e.movz(dest[k], 0, 0) else try e.mov(dest[k], b[k]);
+        }
+        vs.release(p);
+        vs.release(b);
+        try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .constant = c }, dest);
     } else {
-        try e.cmp(a_nz, zr);
-        for (0..4) |k| try e.csel(dest[k], zr, b[k], .eq);
+        const a = try vs.to_regs(divisor_entry.val);
+        try check_signed128(cg, a, slow);
+        const a_nz = try or_limbs(cg, &.{ a[0], a[1] });
+        if (a_nz == zr) {
+            for (dest) |r| try e.movz(r, 0, 0);
+        } else {
+            try e.cmp(a_nz, zr);
+            for (0..4) |k| try e.csel(dest[k], zr, b[k], .eq);
+        }
+        vs.release(p);
+        vs.release(a);
+        vs.release(b);
+        try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .limbs = a }, dest);
     }
-    vs.release(p);
-    vs.release(a);
-    vs.release(b);
-    try append_binary_slow(cg, instr, slow, done, .{ .limbs = p }, .{ .limbs = a }, dest, true);
     cg.bind(done);
     try vs.push_limbs(dest);
     return true;
@@ -1456,7 +1534,7 @@ fn signed_div_mod_const_pos(
     try e.mov(dest[2], dest[1]);
     try e.mov(dest[3], dest[1]);
     vs.release(a);
-    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .constant = d }, dest, false);
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .constant = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1517,6 +1595,23 @@ pub fn signed_div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const modulo = instr.op_byte == 0x07;
     const dividend = vs.peek(0) orelse return error.UnsupportedOpcode;
     const divisor = vs.peek(1) orelse return error.UnsupportedOpcode;
+    if (!modulo and dividend != .const_u256 and vs.len() >= 2) {
+        const divd_e = vstack.Entry{ .val = dividend, .synced = false, .id = vs.peek_id(0) };
+        const divr_e = vstack.Entry{ .val = divisor, .synced = false, .id = vs.peek_id(1) };
+        const div_ok = divisor != .const_u256 or
+            (divisor.const_u256 != 0 and check_const_i128(divisor.const_u256));
+        if (div_ok) {
+            if (match_mul_other(cg, divd_e, divr_e, vs.len() - 2)) |m| {
+                const other_ok = m != .constant or check_const_i128(m.constant);
+                if (other_ok) {
+                    const dividend_entry = try cg.pop_entry();
+                    const divisor_entry = try cg.pop_entry();
+                    if (try try_checked_mul_sdiv(cg, instr, dividend_entry, divisor_entry)) return;
+                    unreachable;
+                }
+            }
+        }
+    }
     if (dividend != .const_u256 and divisor == .const_u256) {
         if (try try_signed_div_mod_const(cg, instr, dividend, divisor.const_u256, modulo)) return;
     }
@@ -1559,7 +1654,7 @@ pub fn signed_div_mod(cg: *Codegen, instr: analysis.Instr) Error!void {
     try e.mov(dest[3], dest[1]);
     vs.release(a);
     vs.release(d);
-    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest, !modulo);
+    try append_binary_slow(cg, instr, slow, done, .{ .limbs = a }, .{ .limbs = d }, dest);
     cg.bind(done);
     try vs.push_limbs(dest);
 }
@@ -1750,6 +1845,7 @@ pub fn sload(cg: *Codegen) Error!void {
         .operands = .{ key, .{ .constant = 0 }, .{ .constant = 0 } },
         .dest = dest,
         .top_home = vs.home(vs.len()),
+        .live_mask = keccak_live_mask(vs, dest),
     });
     cg.bind(done);
     try vs.push_limbs(dest);
@@ -1795,6 +1891,7 @@ pub fn sstore(cg: *Codegen) Error!void {
         .operands = .{ key, val, .{ .constant = 0 } },
         .dest = vstack.zero_limbs,
         .top_home = vs.home(vs.len() + 1),
+        .live_mask = keccak_live_mask(vs, vstack.zero_limbs),
     });
     cg.bind(done);
 }
@@ -2121,54 +2218,13 @@ fn emit_sdiv_i128_setup(cg: *Codegen, a: Limbs, d: Limbs, dest: Limbs, fallback:
     try cg.bcond(.hs, fallback);
 }
 
-fn emit_sdiv_q0_finish(cg: *Codegen, dest: Limbs, done: Label, fallback: Label) Error!void {
+/// Exact 2-by-1 normalized quotient `((dest[1]:dest[2]) / dest[0]) -> T.a`, leaving `dest[3]`.
+fn emit_norm_2by1_udiv(cg: *Codegen, dest: Limbs, fallback: Label) Error!void {
     const e = &cg.e;
-    const done_q0 = try cg.new_label();
-    try e.lsr_imm(T.d, dest[1], 32);
-    try e.cmp(T.d, T.a);
-    try cg.bcond(.hs, fallback);
-    try e.udiv(T.d, dest[1], T.a);
-    try e.msub(dest[1], T.d, T.a, dest[1]);
-    try e.lsl_imm(dest[1], dest[1], 32);
-    try e.ubfx(T.a, dest[2], 0, 32);
-    try e.orr(dest[1], dest[1], T.a);
-    try e.mul(T.a, T.d, T.b);
-    try e.subs(dest[1], dest[1], T.a);
-    try cg.bcond(.hs, done_q0);
-    try e.sub_imm(T.d, T.d, 1);
-    try e.adds(dest[1], dest[1], dest[0]);
-    try cg.bcond(.hs, done_q0);
-    try e.sub_imm(T.d, T.d, 1);
-    cg.bind(done_q0);
-    try e.add_lsl(T.a, T.d, T.c, 32);
-    try e.eor(dest[0], T.a, dest[3]);
-    try e.subs(dest[0], dest[0], dest[3]);
-    try e.sbc(dest[1], dest[3], dest[3]);
-    try e.mov(dest[2], dest[1]);
-    try e.mov(dest[3], dest[1]);
-    try cg.b(done);
-}
-
-fn emit_sdiv_i128_by_i64_fast(
-    cg: *Codegen,
-    a: Limbs,
-    d: Limbs,
-    dest: Limbs,
-    done: Label,
-) Error!void {
-    const e = &cg.e;
-    if (d[0] == zr) return;
-    const fallback = try cg.new_label();
+    std.debug.assert(dest[0] != zr and dest[1] != zr and dest[2] != zr);
     const two_udiv = try cg.new_label();
     const do_q0 = try cg.new_label();
-    try emit_sdiv_i128_setup(cg, a, d, dest, fallback);
-    try e.clz(T.a, T.c);
-    try e.sub(T.b, zr, T.a);
-    try e.lslv(dest[0], T.c, T.a);
-    try e.lslv(dest[1], dest[1], T.a);
-    try e.lsrv(T.d, dest[2], T.b);
-    try e.orr(dest[1], dest[1], T.d);
-    try e.lslv(dest[2], dest[2], T.a);
+    const done_q0 = try cg.new_label();
     try e.lsr_imm(T.a, dest[0], 32);
     try e.ubfx(T.b, dest[0], 0, 32);
     try e.cmp(dest[1], T.a);
@@ -2194,7 +2250,104 @@ fn emit_sdiv_i128_by_i64_fast(
     try e.sub_imm(T.c, T.c, 1);
     try e.add(dest[1], dest[1], dest[0]);
     cg.bind(do_q0);
-    try emit_sdiv_q0_finish(cg, dest, done, fallback);
+    try e.lsr_imm(T.d, dest[1], 32);
+    try e.cmp(T.d, T.a);
+    try cg.bcond(.hs, fallback);
+    try e.udiv(T.d, dest[1], T.a);
+    try e.msub(dest[1], T.d, T.a, dest[1]);
+    try e.lsl_imm(dest[1], dest[1], 32);
+    try e.ubfx(T.a, dest[2], 0, 32);
+    try e.orr(dest[1], dest[1], T.a);
+    try e.mul(T.a, T.d, T.b);
+    try e.subs(dest[1], dest[1], T.a);
+    try cg.bcond(.hs, done_q0);
+    try e.sub_imm(T.d, T.d, 1);
+    try e.adds(dest[1], dest[1], dest[0]);
+    try cg.bcond(.hs, done_q0);
+    try e.sub_imm(T.d, T.d, 1);
+    cg.bind(done_q0);
+    try e.add_lsl(T.a, T.d, T.c, 32);
+}
+
+fn emit_div_u128_by_u64_fast(
+    cg: *Codegen,
+    a: Limbs,
+    d: Limbs,
+    dest: Limbs,
+    done: Label,
+) Error!void {
+    const e = &cg.e;
+    if (d[0] == zr or a[1] == zr) return;
+    const fallback = try cg.new_label();
+    const lt_path = try cg.new_label();
+    const norm_path = try cg.new_label();
+    const rem_zero = try cg.new_label();
+    const hi = try or_limbs(cg, &.{ a[2], a[3], d[1], d[2], d[3] });
+    if (hi != zr) try cg.cbnz(hi, fallback);
+    try cg.cbz(d[0], fallback);
+    try e.cmp(a[1], d[0]);
+    try cg.bcond(.lo, lt_path);
+    try e.udiv(dest[3], a[1], d[0]);
+    try e.msub(dest[1], dest[3], d[0], a[1]);
+    try cg.cbnz(dest[1], norm_path);
+    cg.bind(rem_zero);
+    if (a[0] == zr) try e.movz(dest[0], 0, 0) else try e.udiv(dest[0], a[0], d[0]);
+    try e.mov(dest[1], dest[3]);
+    try e.movz(dest[2], 0, 0);
+    try e.movz(dest[3], 0, 0);
+    try cg.b(done);
+    cg.bind(lt_path);
+    try e.movz(dest[3], 0, 0);
+    try e.mov(dest[1], a[1]);
+    try cg.cbz(dest[1], rem_zero);
+    cg.bind(norm_path);
+    try e.clz(T.a, d[0]);
+    try e.lslv(dest[0], d[0], T.a);
+    try e.lslv(dest[1], dest[1], T.a);
+    if (a[0] == zr) {
+        try e.movz(dest[2], 0, 0);
+    } else {
+        try e.lsr_imm(T.d, a[0], 1);
+        try e.sub(T.b, zr, T.a);
+        try e.sub_imm(T.b, T.b, 1);
+        try e.lsrv(T.d, T.d, T.b);
+        try e.orr(dest[1], dest[1], T.d);
+        try e.lslv(dest[2], a[0], T.a);
+    }
+    try emit_norm_2by1_udiv(cg, dest, fallback);
+    try e.mov(dest[0], T.a);
+    try e.mov(dest[1], dest[3]);
+    try e.movz(dest[2], 0, 0);
+    try e.movz(dest[3], 0, 0);
+    try cg.b(done);
+    cg.bind(fallback);
+}
+
+fn emit_sdiv_i128_by_i64_fast(
+    cg: *Codegen,
+    a: Limbs,
+    d: Limbs,
+    dest: Limbs,
+    done: Label,
+) Error!void {
+    const e = &cg.e;
+    if (d[0] == zr) return;
+    const fallback = try cg.new_label();
+    try emit_sdiv_i128_setup(cg, a, d, dest, fallback);
+    try e.clz(T.a, T.c);
+    try e.sub(T.b, zr, T.a);
+    try e.lslv(dest[0], T.c, T.a);
+    try e.lslv(dest[1], dest[1], T.a);
+    try e.lsrv(T.d, dest[2], T.b);
+    try e.orr(dest[1], dest[1], T.d);
+    try e.lslv(dest[2], dest[2], T.a);
+    try emit_norm_2by1_udiv(cg, dest, fallback);
+    try e.eor(dest[0], T.a, dest[3]);
+    try e.subs(dest[0], dest[0], dest[3]);
+    try e.sbc(dest[1], dest[3], dest[3]);
+    try e.mov(dest[2], dest[1]);
+    try e.mov(dest[3], dest[1]);
+    try cg.b(done);
     cg.bind(fallback);
 }
 
@@ -2222,6 +2375,15 @@ pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
             slow.done,
         );
     }
+    if (slow.is_div and slow.operands[0] == .limbs and slow.operands[1] == .limbs) {
+        try emit_div_u128_by_u64_fast(
+            cg,
+            slow.operands[0].limbs,
+            slow.operands[1].limbs,
+            slow.dest,
+            slow.done,
+        );
+    }
     for (slow.operands[0..slow.count], 0..) |operand, index| {
         const at = slow.top_home + 32 * @as(i32, @intCast(index));
         try store_operand(vs, operand, at);
@@ -2235,6 +2397,16 @@ pub fn emit_slow(cg: *Codegen, slow: Slow) Error!void {
         try cg.e.add_imm(1, T.b, 32);
         try cg.e.mov(2, 1);
         try cg.e.blr(R.call);
+        try park_masked(cg, mask, true);
+    } else if ((slow.kind == .sload or slow.kind == .sstore) and slow.live_mask != null) {
+        const mask = slow.live_mask.?;
+        try park_masked(cg, mask, false);
+        try cg.e.str(T.b, R.ctx, ctx_offset("stack_ptr"));
+        try cg.e.str(R.gas, R.ctx, ctx_offset("gas_remaining"));
+        try cg.e.mov(0, R.ctx);
+        try cg.e.blr(R.call);
+        try cg.cbnz_w(0, Codegen.exit_helper_err);
+        try cg.e.ldr(R.gas, R.ctx, ctx_offset("gas_remaining"));
         try park_masked(cg, mask, true);
     } else {
         try cg.bl(routine_of(slow.kind));

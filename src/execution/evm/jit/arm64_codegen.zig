@@ -38,7 +38,13 @@ const Fixup = struct { at: u32, label: Label, kind: a64.FixupKind };
 const Edge = struct { entry: Label, target: Label, start: u32, len: u32, depth: i32, carry: u8 };
 const HeaderEntry = struct { index: u32, body: Label };
 const RotatedHeader = struct { header: u32, body: Label };
-pub const LastMul = struct { prod_id: u32 = 0, lhs_id: u32 = 0, rhs_id: u32 = 0 };
+pub const LastMul = struct {
+    prod_id: u32 = 0,
+    lhs_id: u32 = 0,
+    rhs_id: u32 = 0,
+    lhs_const: ?u256 = null,
+    rhs_const: ?u256 = null,
+};
 pub const MemConst = struct { valid: bool = false, offset: u64 = 0, value: u256 = 0 };
 pub const MemCopy = struct { valid: bool = false, src: u32 = 0, dest: u32 = 0, bytes: u32 = 0 };
 const RotatedUnrollInfo = struct {
@@ -733,6 +739,7 @@ pub const Codegen = struct {
             self.checked_growth = block.max_growth;
             self.checked_mem_bytes = 0;
             self.clear_known_mem();
+            self.last_mul = .{};
             const body = try self.new_label();
             self.bind(body);
             try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
@@ -759,6 +766,7 @@ pub const Codegen = struct {
             if (!continues) {
                 self.checked_mem_bytes = 0;
                 self.clear_known_mem();
+                self.last_mul = .{};
             }
             return vs.begin(block.min_stack);
         }
@@ -1547,4 +1555,62 @@ test "jit arm64_codegen: dup2 inplace fusion matches interpreter" {
     std.mem.writeInt(u256, cd[0..32], 0x0123456789abcdef_fedcba9876543210, .big);
     std.mem.writeInt(u256, cd[32..64], 0x8000000000000001_00000000ffffffff, .big);
     try expect_jit_eq_interp_gas(&code, &cd, 500_000);
+}
+
+test "jit arm64_codegen: checked-mul const/SHL1, inline u128/u64 DIV, and SLOAD victim cache" {
+    const op = @import("../opcode.zig");
+    const push3 = op.PUSH1 + 2;
+    const dup2 = op.DUP1 + 1;
+    const swap2 = op.SWAP1 + 1;
+    // Program 1: const-factor MUL + SDIV(p, const), MUL + SDIV(p, x), SHL 1 + SDIV(p, 2), and DIV.
+    const cmul_code = [_]u8{
+        op.PUSH0, op.CALLDATALOAD, op.DUP1,  push3,     0x0e,     0xa6,     0x00,      op.MUL,
+        push3,    0x0e,            0xa6,     0x00,      op.SWAP1, op.SDIV,  op.PUSH0,  op.MSTORE,
+        op.DUP1,  push3,           0x07,     0xd5,      0xdc,     op.MUL,   dup2,      op.SWAP1,
+        op.SDIV,  op.PUSH1,        0x20,     op.MSTORE, op.DUP1,  op.PUSH1, 0x01,      op.SHL,
+        op.PUSH1, 0x02,            op.SWAP1, op.SDIV,   op.PUSH1, 0x40,     op.MSTORE, op.DUP1,
+        push3,    0x0e,            0xa6,     0x00,      op.MUL,   push3,    0x0e,      0xa6,
+        0x00,     op.SWAP1,        op.DIV,   op.POP,    op.PUSH1, 0x60,     op.PUSH0,  op.RETURN,
+    };
+    const neg_one = std.math.maxInt(u256);
+    const i128_min: u256 = @bitCast(@as(i256, std.math.minInt(i128)));
+    const i128_max: u256 = @bitCast(@as(i256, std.math.maxInt(i128)));
+    const inputs = [_]u256{ 0, 1, 42, neg_one, i128_min, i128_max, (@as(u256, 1) << 250) + 7 };
+    for (inputs) |x| {
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, x, .big);
+        try expect_jit_eq_interp_gas(&cmul_code, &cd, 500_000);
+    }
+    // Program 2: inline u128/u64 DIV across a_hi < d, a_hi >= d, a_hi % d == 0, d = 0, and wide.
+    const div_code = [_]u8{
+        op.PUSH1, 0x20,      op.CALLDATALOAD, op.PUSH0, op.CALLDATALOAD, op.DIV,
+        op.PUSH0, op.MSTORE, op.PUSH1,        0x20,     op.PUSH0,        op.RETURN,
+    };
+    const max64 = std.math.maxInt(u64);
+    const div_cases = [_][2]u256{
+        .{ (@as(u256, 5) << 64) | 9, 0 },
+        .{ (@as(u256, 5) << 64) | 9, 1 },
+        .{ (@as(u256, 7) << 64) | max64, 10 },
+        .{ (@as(u256, 100) << 64) | 12345, 10 },
+        .{ (@as(u256, max64) << 64) | max64, (@as(u256, 1) << 63) + 1 },
+        .{ (@as(u256, max64 - 1) << 64) | max64, max64 },
+        .{ (@as(u256, 1) << 150) | 99, (@as(u256, 1) << 63) },
+    };
+    for (div_cases) |pair| {
+        var cd: [64]u8 = undefined;
+        std.mem.writeInt(u256, cd[0..32], pair[0], .big);
+        std.mem.writeInt(u256, cd[32..64], pair[1], .big);
+        try expect_jit_eq_interp_gas(&div_code, &cd, 500_000);
+    }
+    // Program 3: colliding SLOAD slots (mod 512) + SSTORE update + warm reload.
+    const sload_code = [_]u8{
+        op.PUSH1,  0x11,     op.PUSH1, 0x05,      op.SSTORE, op.PUSH1,
+        0x22,      op.PUSH2, 0x02,     0x05,      op.SSTORE, op.PUSH1,
+        0x05,      op.SLOAD, op.PUSH2, 0x02,      0x05,      op.SLOAD,
+        op.PUSH1,  0x05,     op.SLOAD, op.ADD,    op.ADD,    op.PUSH1,
+        0x33,      op.PUSH1, 0x05,     op.SSTORE, op.PUSH1,  0x05,
+        op.SLOAD,  dup2,     swap2,    op.ADD,    op.POP,    op.PUSH0,
+        op.MSTORE, op.PUSH1, 0x20,     op.PUSH0,  op.RETURN,
+    };
+    try expect_jit_eq_interp_gas(&sload_code, &.{}, 500_000);
 }
