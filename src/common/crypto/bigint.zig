@@ -629,15 +629,19 @@ fn sqr_wide_32(a: *const [32]Limb) [64]Limb {
 pub const MontgomeryCtx32 = extern struct {
     m: [32]Limb,
     mu16: [16]Limb,
+    m2_r29: [20]u32,
     m3_r29: [20]u32,
-    m23_r29: [20]u32,
+    mu0_r29: [20]u32,
+    mu1_r29: [20]u32,
 
     comptime {
         assert(@offsetOf(MontgomeryCtx32, "m") == 0);
         assert(@offsetOf(MontgomeryCtx32, "mu16") == 256);
-        assert(@offsetOf(MontgomeryCtx32, "m3_r29") == 384);
-        assert(@offsetOf(MontgomeryCtx32, "m23_r29") == 464);
-        assert(@sizeOf(MontgomeryCtx32) == 544);
+        assert(@offsetOf(MontgomeryCtx32, "m2_r29") == 384);
+        assert(@offsetOf(MontgomeryCtx32, "m3_r29") == 464);
+        assert(@offsetOf(MontgomeryCtx32, "mu0_r29") == 544);
+        assert(@offsetOf(MontgomeryCtx32, "mu1_r29") == 624);
+        assert(@sizeOf(MontgomeryCtx32) == 704);
     }
 
     pub fn init(m: *const [32]Limb) MontgomeryCtx32 {
@@ -673,10 +677,10 @@ pub const MontgomeryCtx32 = extern struct {
         }
         assert(m[0] *% ctx.mu16[0] == std.math.maxInt(Limb));
 
+        unpack_8_to_r29(&ctx.m2_r29, m[16..24], 0);
         unpack_8_to_r29(&ctx.m3_r29, m[24..32], 0);
-        var m23: [8]Limb = undefined;
-        const carry = add(&m23, m[16..24], m[24..32]);
-        unpack_8_to_r29(&ctx.m23_r29, &m23, carry);
+        unpack_8_to_r29(&ctx.mu0_r29, ctx.mu16[0..8], 0);
+        unpack_8_to_r29(&ctx.mu1_r29, ctx.mu16[8..16], 0);
         return ctx;
     }
 
@@ -684,9 +688,7 @@ pub const MontgomeryCtx32 = extern struct {
     pub fn mont_sqr(self: *const MontgomeryCtx32, out: *[32]Limb, a: *const [32]Limb) void {
         assert(has_arm64_mont32);
         assert(compare(a, &self.m) == .lt);
-        var wide: [64]Limb = undefined;
-        arm64_mont32.sqr_32(&wide, a);
-        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        arm64_mont32.mont_sqr_32(out, a, self);
         assert(compare(out, &self.m) == .lt);
     }
 
@@ -699,19 +701,17 @@ pub const MontgomeryCtx32 = extern struct {
     ) void {
         assert(has_arm64_mont32);
         assert(compare(a, &self.m) == .lt and compare(b, &self.m) == .lt);
-        var wide: [64]Limb = undefined;
-        arm64_mont32.mul_32(&wide, a, b);
-        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        arm64_mont32.mont_mul_32(out, a, b, self);
         assert(compare(out, &self.m) == .lt);
     }
 
-    /// out = a * 2^-2048 mod m (leave Montgomery form without multiplying by 1).
+    /// out = a * 2^-2048 mod m (leave Montgomery form).
     pub fn from_mont(self: *const MontgomeryCtx32, out: *[32]Limb, a: *const [32]Limb) void {
         assert(has_arm64_mont32);
         assert(compare(a, &self.m) == .lt);
-        var wide: [64]Limb = @splat(0);
-        wide[0..32].* = a.*;
-        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        var one: [32]Limb = @splat(0);
+        one[0] = 1;
+        arm64_mont32.mont_mul_32(out, a, &one, self);
         assert(compare(out, &self.m) == .lt);
     }
 };
@@ -762,9 +762,15 @@ const arm64_mont32 = struct {
         a: *const [32]Limb,
         b: *const [32]Limb,
     ) callconv(.c) void;
-    extern fn nf_bigint_redc_32_hybrid(
+    extern fn nf_bigint_mont_sqr_32(
         out: *[32]Limb,
-        w: *[64]Limb,
+        a: *const [32]Limb,
+        ctx: *const MontgomeryCtx32,
+    ) callconv(.c) void;
+    extern fn nf_bigint_mont_mul_32(
+        out: *[32]Limb,
+        a: *const [32]Limb,
+        b: *const [32]Limb,
         ctx: *const MontgomeryCtx32,
     ) callconv(.c) void;
 
@@ -783,12 +789,16 @@ const arm64_mont32 = struct {
     fn mul_32(out: *[64]Limb, a: *const [32]Limb, b: *const [32]Limb) void {
         if (comptime has_arm64_mont32) nf_bigint_mul_32(out, a, b) else unreachable;
     }
-    fn redc_32_hybrid(
+    fn mont_sqr_32(out: *[32]Limb, a: *const [32]Limb, ctx: *const MontgomeryCtx32) void {
+        if (comptime has_arm64_mont32) nf_bigint_mont_sqr_32(out, a, ctx) else unreachable;
+    }
+    fn mont_mul_32(
         out: *[32]Limb,
-        w: *[64]Limb,
+        a: *const [32]Limb,
+        b: *const [32]Limb,
         ctx: *const MontgomeryCtx32,
     ) void {
-        if (comptime has_arm64_mont32) nf_bigint_redc_32_hybrid(out, w, ctx) else unreachable;
+        if (comptime has_arm64_mont32) nf_bigint_mont_mul_32(out, a, b, ctx) else unreachable;
     }
 
     fn sym(comptime name: []const u8) []const u8 {
@@ -1092,12 +1102,781 @@ const arm64_mont32 = struct {
         return &res;
     }
 
-    fn emit_neon_pass0(
-        ops: *[400][]const u8,
+    const MontFrame = struct {
+        const w: usize = 0;
+        const t_mid: usize = 512;
+        const r0: usize = 512;
+        const r1: usize = 640;
+        const r2: usize = 768;
+        const d16_a: usize = 768;
+        const d16_b: usize = 896;
+        const q: usize = 1024;
+        const s_tmp: usize = 1152;
+        const s_tmp_b: usize = 1280;
+        const s_tmp2: usize = 1408;
+        const s_hi0: usize = 1536;
+        const s_hi1: usize = 1616;
+        const n_e0: usize = 1696;
+        const n_e1: usize = 1984;
+        const n_e2: usize = 2272;
+        const n_s0: usize = 2560;
+        const n_s1: usize = 2848;
+        const n_s2: usize = 3136;
+        const n_u0: usize = 3424;
+        const n_u1: usize = 3504;
+        const n_u2: usize = 3584;
+        const n_ub0: usize = 3664;
+        const n_ub1: usize = 3744;
+        const n_ub2: usize = 3824;
+        const scal: usize = 3904;
+        const save_out: usize = 4032;
+        const save_a: usize = 4040;
+        const save_b: usize = 4048;
+        const size: usize = 4064;
+
+        const c1: usize = scal + 8;
+        const c16: usize = scal + 16;
+        const k8: usize = scal + 24;
+        const k16: usize = scal + 32;
+        const k24: usize = scal + 40;
+        const step1_c: usize = scal + 48;
+        const step2_c: usize = scal + 56;
+        const sa_lo: usize = scal + 64;
+        const sb_lo: usize = scal + 72;
+        const sa_hi: usize = scal + 80;
+        const sb_hi: usize = scal + 88;
+        const sa_32: usize = scal + 96;
+        const sb_32: usize = scal + 104;
+        const sd_a: usize = scal + 112;
+        const sd_b: usize = scal + 120;
+
+        const ctx_m2: usize = @offsetOf(MontgomeryCtx32, "m2_r29");
+        const ctx_m3: usize = @offsetOf(MontgomeryCtx32, "m3_r29");
+        const ctx_mu0: usize = @offsetOf(MontgomeryCtx32, "mu0_r29");
+        const ctx_mu1: usize = @offsetOf(MontgomeryCtx32, "mu1_r29");
+    };
+
+    fn build_abs_diff8_ops(
+        dst_off: usize,
+        a_p: []const u8,
+        a_off: usize,
+        b_p: []const u8,
+        b_off: usize,
+        sign_off: ?usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(100_000);
+        comptime var ops: [60][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [8][]const u8{ "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15" };
+        ops[n] = std.fmt.comptimePrint("  add   x1, {s}, #{d}", .{ a_p, a_off });
+        ops[n + 1] = std.fmt.comptimePrint("  add   x2, {s}, #{d}", .{ b_p, b_off });
+        n += 2;
+        inline for (0..4) |p| {
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x1, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            n += 1;
+        }
+        inline for (0..4) |p| {
+            const op = if (p == 0) "  subs  " else "  sbcs  ";
+            ops[n] = std.fmt.comptimePrint("  ldp   x16, x17, [x2, #{d}]", .{p * 16});
+            ops[n + 1] = op ++ r[2 * p] ++ ", " ++ r[2 * p] ++ ", x16";
+            ops[n + 2] = "  sbcs  " ++ r[2 * p + 1] ++ ", " ++ r[2 * p + 1] ++ ", x17";
+            n += 3;
+        }
+        ops[n] = "  csetm x16, lo";
+        ops[n + 1] = "  cset  x17, lo";
+        n += 2;
+        if (sign_off) |so| {
+            ops[n] = std.fmt.comptimePrint("  str   x17, [sp, #{d}]", .{so});
+            n += 1;
+        }
+        inline for (0..8) |i| {
+            ops[n] = "  eor   " ++ r[i] ++ ", " ++ r[i] ++ ", x16";
+            n += 1;
+        }
+        ops[n] = "  adds  x8,  x8,  x17";
+        inline for (1..7) |i| ops[n + i] = "  adcs  " ++ r[i] ++ ", " ++ r[i] ++ ", xzr";
+        ops[n + 7] = "  adc   x15, x15, xzr";
+        ops[n + 8] = std.fmt.comptimePrint("  add   x0, sp, #{d}", .{dst_off});
+        n += 9;
+        inline for (0..4) |p| {
+            ops[n] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x0, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            n += 1;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_abs_diff16_ops(
+        dst_off: usize,
+        a_p: []const u8,
+        a_off: usize,
+        b_p: []const u8,
+        b_off: usize,
+        sign_off: ?usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(150_000);
+        comptime var ops: [90][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [16][]const u8{
+            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        };
+        ops[n] = std.fmt.comptimePrint("  add   x19, {s}, #{d}", .{ a_p, a_off });
+        ops[n + 1] = std.fmt.comptimePrint("  add   x20, {s}, #{d}", .{ b_p, b_off });
+        n += 2;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  subs  " else "  sbcs  ";
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{p * 16});
+            ops[n + 2] = op ++ r[2 * p] ++ ", " ++ r[2 * p] ++ ", x16";
+            ops[n + 3] = "  sbcs  " ++ r[2 * p + 1] ++ ", " ++ r[2 * p + 1] ++ ", x17";
+            n += 4;
+        }
+        ops[n] = "  csetm x16, lo";
+        ops[n + 1] = "  cset  x17, lo";
+        n += 2;
+        if (sign_off) |so| {
+            ops[n] = std.fmt.comptimePrint("  str   x17, [sp, #{d}]", .{so});
+            n += 1;
+        }
+        inline for (0..16) |i| {
+            ops[n] = "  eor   " ++ r[i] ++ ", " ++ r[i] ++ ", x16";
+            n += 1;
+        }
+        ops[n] = "  adds  x0, x0, x17";
+        inline for (1..15) |i| ops[n + i] = "  adcs  " ++ r[i] ++ ", " ++ r[i] ++ ", xzr";
+        ops[n + 15] = "  adc   x15, x15, xzr";
+        ops[n + 16] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{dst_off});
+        n += 17;
+        inline for (0..8) |p| {
+            ops[n] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            n += 1;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_cond_pm_loop(
+        ops: anytype,
         n: *usize,
+        m_regs: [16][]const u8,
+        base_off: usize,
+        comptime is_signed: bool,
+        comptime init_flags: bool,
+        comptime store_pm: bool,
+        mask_reg: []const u8,
+    ) void {
+        inline for (0..8) |p| {
+            const off = base_off + p * 16;
+            ops[n.*] = std.fmt.comptimePrint("  ldp   x16, x17, [x21, #{d}]", .{off});
+            n.* += 1;
+            if (is_signed) {
+                ops[n.*] = "  eor   x16, x16, " ++ mask_reg;
+                ops[n.* + 1] = "  eor   x17, x17, " ++ mask_reg;
+                ops[n.* + 2] = "  adcs  " ++ m_regs[2 * p] ++ ", " ++ m_regs[2 * p] ++ ", x16";
+                ops[n.* + 3] = "  adcs  " ++
+                    m_regs[2 * p + 1] ++ ", " ++ m_regs[2 * p + 1] ++ ", x17";
+                n.* += 4;
+            } else {
+                const op = if (init_flags and p == 0) "  subs  " else "  sbcs  ";
+                ops[n.*] = op ++ m_regs[2 * p] ++ ", " ++ m_regs[2 * p] ++ ", x16";
+                ops[n.* + 1] = "  sbcs  " ++
+                    m_regs[2 * p + 1] ++ ", " ++ m_regs[2 * p + 1] ++ ", x17";
+                n.* += 2;
+            }
+            if (store_pm) {
+                ops[n.*] = std.fmt.comptimePrint(
+                    "  stp   {s}, {s}, [x21, #{d}]",
+                    .{ m_regs[2 * p], m_regs[2 * p + 1], off },
+                );
+                n.* += 1;
+            }
+        }
+    }
+
+    fn emit_load_sign_mask(
+        ops: anytype,
+        n: *usize,
+        sa_off: usize,
+        sb_off: usize,
+        mask_reg: []const u8,
+        flag_reg: []const u8,
+    ) void {
+        ops[n.*] = std.fmt.comptimePrint("  ldr   {s}, [sp, #{d}]", .{ mask_reg, sa_off });
+        ops[n.* + 1] = std.fmt.comptimePrint("  ldr   {s}, [sp, #{d}]", .{ flag_reg, sb_off });
+        ops[n.* + 2] = "  eor   " ++ flag_reg ++ ", " ++ mask_reg ++ ", " ++ flag_reg;
+        ops[n.* + 3] = "  eor   " ++ flag_reg ++ ", " ++ flag_reg ++ ", #1";
+        ops[n.* + 4] = "  neg   " ++ mask_reg ++ ", " ++ flag_reg;
+        ops[n.* + 5] = "  subs  xzr, " ++ flag_reg ++ ", #1";
+        n.* += 6;
+    }
+
+    fn build_sub_combine16_ops(
+        out_off: usize,
+        pm_off: usize,
+        sa_off: ?usize,
+        sb_off: ?usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(250_000);
+        comptime var ops: [180][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const m = [16][]const u8{
+            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        };
+        ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{out_off});
+        ops[n + 1] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{out_off + 128});
+        ops[n + 2] = std.fmt.comptimePrint("  add   x21, sp, #{d}", .{pm_off});
+        n += 3;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  adds  " else "  adcs  ";
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ m[2 * p], m[2 * p + 1], p * 16 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{p * 16});
+            ops[n + 2] = op ++ m[2 * p] ++ ", " ++ m[2 * p] ++ ", x16";
+            ops[n + 3] = "  adcs  " ++ m[2 * p + 1] ++ ", " ++ m[2 * p + 1] ++ ", x17";
+            n += 4;
+        }
+        ops[n] = "  adc   x22, xzr, xzr";
+        n += 1;
+        if (sa_off == null) {
+            emit_cond_pm_loop(&ops, &n, m, 0, false, true, false, "x23");
+            ops[n] = "  sbc   x22, x22, xzr";
+            n += 1;
+        } else {
+            emit_load_sign_mask(&ops, &n, sa_off.?, sb_off.?, "x23", "x24");
+            emit_cond_pm_loop(&ops, &n, m, 0, true, false, false, "x23");
+            ops[n] = "  adc   x22, x22, x23";
+            n += 1;
+        }
+        ops[n] = "  add   x19, x19, #64";
+        n += 1;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  adds  " else "  adcs  ";
+            ops[n] = std.fmt.comptimePrint("  ldp   x16, x17, [x19, #{d}]", .{p * 16});
+            ops[n + 1] = op ++ m[2 * p] ++ ", " ++ m[2 * p] ++ ", x16";
+            ops[n + 2] = "  adcs  " ++ m[2 * p + 1] ++ ", " ++ m[2 * p + 1] ++ ", x17";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ m[2 * p], m[2 * p + 1], p * 16 },
+            );
+            n += 4;
+        }
+        ops[n] = "  adc   x22, x22, xzr";
+        ops[n + 1] = "  ldp   x0, x1, [x20, #64]";
+        ops[n + 2] = "  ldp   x2, x3, [x20, #80]";
+        ops[n + 3] = "  ldp   x4, x5, [x20, #96]";
+        ops[n + 4] = "  ldp   x6, x7, [x20, #112]";
+        ops[n + 5] = "  adds  x0, x0, x22";
+        inline for (1..7) |i| ops[n + 5 + i] = "  adcs  " ++ m[i] ++ ", " ++ m[i] ++ ", xzr";
+        ops[n + 12] = "  adc   x7, x7, xzr";
+        ops[n + 13] = "  stp   x0, x1, [x20, #64]";
+        ops[n + 14] = "  stp   x2, x3, [x20, #80]";
+        ops[n + 15] = "  stp   x4, x5, [x20, #96]";
+        ops[n + 16] = "  stp   x6, x7, [x20, #112]";
+        n += 17;
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_sub_combine32_add_out(ops: *[360][]const u8, n: *usize, m: [16][]const u8) void {
+        ops[n.*] = "  add   x19, sp, #128";
+        n.* += 1;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  adds  " else "  adcs  ";
+            ops[n.*] = std.fmt.comptimePrint("  ldp   x16, x17, [x19, #{d}]", .{p * 16});
+            ops[n.* + 1] = std.fmt.comptimePrint("  ldp   x23, x24, [x21, #{d}]", .{p * 16});
+            ops[n.* + 2] = op ++ "x16, x16, x23";
+            ops[n.* + 3] = "  adcs  x17, x17, x24";
+            ops[n.* + 4] = std.fmt.comptimePrint("  stp   x16, x17, [x19, #{d}]", .{p * 16});
+            n.* += 5;
+        }
+        inline for (0..8) |p| {
+            ops[n.*] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{p * 16});
+            ops[n.* + 1] = "  adcs  " ++ m[2 * p] ++ ", " ++ m[2 * p] ++ ", x16";
+            ops[n.* + 2] = "  adcs  " ++ m[2 * p + 1] ++ ", " ++ m[2 * p + 1] ++ ", x17";
+            ops[n.* + 3] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x20, #{d}]",
+                .{ m[2 * p], m[2 * p + 1], p * 16 },
+            );
+            n.* += 4;
+        }
+        ops[n.*] = "  adc   x22, x22, xzr";
+        n.* += 1;
+        inline for (0..8) |p| {
+            ops[n.*] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{128 + p * 16});
+            ops[n.* + 1] = if (p == 0) "  adds  x16, x16, x22" else "  adcs  x16, x16, xzr";
+            ops[n.* + 2] = if (p < 7) "  adcs  x17, x17, xzr" else "  adc   x17, x17, xzr";
+            ops[n.* + 3] = std.fmt.comptimePrint("  stp   x16, x17, [x20, #{d}]", .{128 + p * 16});
+            n.* += 4;
+        }
+    }
+
+    fn build_sub_combine32_ops(
+        pm_off: usize,
+        sa_off: ?usize,
+        sb_off: ?usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(400_000);
+        comptime var ops: [360][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const m = [16][]const u8{
+            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        };
+        ops[n] = "  mov   x19, sp";
+        ops[n + 1] = "  add   x20, sp, #256";
+        ops[n + 2] = std.fmt.comptimePrint("  add   x21, sp, #{d}", .{pm_off});
+        n += 3;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  adds  " else "  adcs  ";
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ m[2 * p], m[2 * p + 1], p * 16 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{p * 16});
+            ops[n + 2] = op ++ m[2 * p] ++ ", " ++ m[2 * p] ++ ", x16";
+            ops[n + 3] = "  adcs  " ++ m[2 * p + 1] ++ ", " ++ m[2 * p + 1] ++ ", x17";
+            n += 4;
+        }
+        ops[n] = "  adc   x22, xzr, xzr";
+        n += 1;
+        if (sa_off == null) {
+            emit_cond_pm_loop(&ops, &n, m, 0, false, true, true, "x24");
+        } else {
+            emit_load_sign_mask(&ops, &n, sa_off.?, sb_off.?, "x24", "x25");
+            emit_cond_pm_loop(&ops, &n, m, 0, true, false, true, "x24");
+        }
+        ops[n] = "  cset  x23, hs";
+        ops[n + 1] = "  subs  xzr, x22, #1";
+        n += 2;
+        inline for (0..8) |p| {
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ m[2 * p], m[2 * p + 1], 128 + p * 16 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x16, x17, [x20, #{d}]", .{128 + p * 16});
+            ops[n + 2] = "  adcs  " ++ m[2 * p] ++ ", " ++ m[2 * p] ++ ", x16";
+            ops[n + 3] = "  adcs  " ++ m[2 * p + 1] ++ ", " ++ m[2 * p + 1] ++ ", x17";
+            n += 4;
+        }
+        ops[n] = "  adc   x22, xzr, xzr";
+        ops[n + 1] = "  subs  xzr, x23, #1";
+        n += 2;
+        if (sa_off == null) {
+            emit_cond_pm_loop(&ops, &n, m, 128, false, false, false, "x24");
+            ops[n] = "  sbc   x22, x22, xzr";
+        } else {
+            emit_cond_pm_loop(&ops, &n, m, 128, true, false, false, "x24");
+            ops[n] = "  adc   x22, x22, x24";
+        }
+        n += 1;
+        emit_sub_combine32_add_out(&ops, &n, m);
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_unpack8_ops(sp_dst: usize, ptr_reg: []const u8, off: usize) []const []const u8 {
+        @setEvalBranchQuota(150_000);
+        comptime var ops: [64][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const src = [8][]const u8{ "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15" };
+        ops[n] = std.fmt.comptimePrint("  add   x1, {s}, #{d}", .{ ptr_reg, off });
+        ops[n + 1] = "  ldp   x8,  x9,  [x1]";
+        ops[n + 2] = "  ldp   x10, x11, [x1, #16]";
+        ops[n + 3] = "  ldp   x12, x13, [x1, #32]";
+        ops[n + 4] = "  ldp   x14, x15, [x1, #48]";
+        n += 5;
+        inline for (0..9) |p| {
+            inline for (0..2) |lane| {
+                const k = 2 * p + lane;
+                const dst = if (lane == 0) "x16" else "x17";
+                const bit = k * 29;
+                const li = bit >> 6;
+                const sh = bit & 63;
+                if (sh == 0) {
+                    ops[n] = "  and   " ++ dst ++ ", " ++ src[li] ++ ", #0x1fffffff";
+                    n += 1;
+                } else if (sh <= 35) {
+                    ops[n] = std.fmt.comptimePrint(
+                        "  ubfx  {s}, {s}, #{d}, #29",
+                        .{ dst, src[li], sh },
+                    );
+                    n += 1;
+                } else if (li + 1 < 8) {
+                    ops[n] = std.fmt.comptimePrint(
+                        "  extr  {s}, {s}, {s}, #{d}",
+                        .{ dst, src[li + 1], src[li], sh },
+                    );
+                    ops[n + 1] = "  and   " ++ dst ++ ", " ++ dst ++ ", #0x1fffffff";
+                    n += 2;
+                } else {
+                    ops[n] = std.fmt.comptimePrint("  lsr   {s}, {s}, #{d}", .{ dst, src[li], sh });
+                    n += 1;
+                }
+            }
+            ops[n] = "  orr   x16, x16, x17, lsl #32";
+            ops[n + 1] = std.fmt.comptimePrint("  str   x16, [sp, #{d}]", .{sp_dst + p * 8});
+            n += 2;
+        }
+        ops[n] = std.fmt.comptimePrint("  str   xzr, [sp, #{d}]", .{sp_dst + 72});
+        n += 1;
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_repack_stream0(
+        ops: anytype,
+        n: *usize,
+        sp_e: usize,
+        comptime limbs: usize,
+        comptime elem_count: usize,
+        r: [limbs][]const u8,
+    ) void {
+        comptime var written: [limbs]bool = @splat(false);
+        inline for (0..elem_count) |idx| {
+            const k = idx * 3;
+            const bit = k * 29;
+            const li = bit >> 6;
+            const sh = bit & 63;
+            ops[n.*] = std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]", .{sp_e + k * 8});
+            n.* += 1;
+            if (sh == 0) {
+                ops[n.*] = "  mov   " ++ r[li] ++ ", x16";
+                n.* += 1;
+                written[li] = true;
+            } else {
+                ops[n.*] = if (!written[li])
+                    std.fmt.comptimePrint("  lsl   {s}, x16, #{d}", .{ r[li], sh })
+                else
+                    std.fmt.comptimePrint("  orr   {s}, {s}, x16, lsl #{d}", .{ r[li], r[li], sh });
+                n.* += 1;
+                written[li] = true;
+                if (li + 1 < limbs) {
+                    ops[n.*] = if (!written[li + 1])
+                        std.fmt.comptimePrint("  lsr   {s}, x16, #{d}", .{ r[li + 1], 64 - sh })
+                    else
+                        std.fmt.comptimePrint(
+                            "  orr   {s}, {s}, x16, lsr #{d}",
+                            .{ r[li + 1], r[li + 1], 64 - sh },
+                        );
+                    n.* += 1;
+                    written[li + 1] = true;
+                }
+            }
+        }
+        inline for (0..limbs) |li| {
+            if (!written[li]) {
+                ops[n.*] = "  mov   " ++ r[li] ++ ", #0";
+                n.* += 1;
+            }
+        }
+    }
+
+    fn emit_repack_stream_add(
+        ops: anytype,
+        n: *usize,
+        sp_e: usize,
+        comptime limbs: usize,
+        comptime max_k: usize,
+        r: [limbs][]const u8,
+        comptime st: usize,
+        comptime has_hi: bool,
+    ) void {
+        inline for (0..limbs) |limb_idx| {
+            const limb_lo = limb_idx * 64;
+            const limb_hi = limb_lo + 63;
+            comptime var prev_k: i32 = -1;
+            comptime var start_k: i32 = -1;
+            inline for (0..max_k) |k| {
+                if (k % 3 == st) {
+                    const lb = k * 29;
+                    if (lb < limb_lo and lb + 63 >= limb_lo) prev_k = @intCast(k);
+                    if (lb >= limb_lo and lb <= limb_hi) start_k = @intCast(k);
+                }
+            }
+            if (start_k >= 0) {
+                const sk: usize = @intCast(start_k);
+                const sh_s = sk * 29 - limb_lo;
+                if (prev_k >= 0) {
+                    const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
+                    const off = sp_e + sk * 8;
+                    ops[n.*] = std.fmt.comptimePrint("  lsr   x17, x16, #{d}", .{sh_p});
+                    ops[n.* + 1] = std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]", .{off});
+                    ops[n.* + 2] = if (sh_s == 0)
+                        "  orr   x17, x17, x16"
+                    else
+                        std.fmt.comptimePrint("  orr   x17, x17, x16, lsl #{d}", .{sh_s});
+                    n.* += 3;
+                } else {
+                    ops[n.*] = std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]", .{sp_e + sk * 8});
+                    ops[n.* + 1] = if (sh_s == 0)
+                        "  mov   x17, x16"
+                    else
+                        std.fmt.comptimePrint("  lsl   x17, x16, #{d}", .{sh_s});
+                    n.* += 2;
+                }
+            } else if (prev_k >= 0) {
+                const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
+                ops[n.*] = std.fmt.comptimePrint("  lsr   x17, x16, #{d}", .{sh_p});
+                n.* += 1;
+            } else {
+                ops[n.*] = "  mov   x17, #0";
+                n.* += 1;
+            }
+            const mid = has_hi or limb_idx + 1 < limbs;
+            const op = if (limb_idx == 0) "  adds  " else if (mid) "  adcs  " else "  adc   ";
+            ops[n.*] = op ++ r[limb_idx] ++ ", " ++ r[limb_idx] ++ ", x17";
+            n.* += 1;
+        }
+        if (has_hi) {
+            if (st == 1) {
+                ops[n.*] = "  adc   x20, xzr, xzr";
+                ops[n.* + 1] = "  add   x20, x20, x16, lsr #38";
+                n.* += 2;
+            } else {
+                ops[n.*] = "  adc   x20, x20, xzr";
+                n.* += 1;
+            }
+        }
+    }
+
+    fn build_repack_ops(sp_e: usize, sp_out: usize, hi_off: ?usize) []const []const u8 {
+        @setEvalBranchQuota(500_000);
+        comptime var ops: [190][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [16][]const u8{
+            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        };
+        emit_repack_stream0(&ops, &n, sp_e, 16, 12, r);
+        emit_repack_stream_add(&ops, &n, sp_e, 16, 35, r, 1, hi_off != null);
+        emit_repack_stream_add(&ops, &n, sp_e, 16, 35, r, 2, hi_off != null);
+        if (hi_off) |ho| {
+            ops[n] = std.fmt.comptimePrint("  str   x20, [sp, #{d}]", .{ho});
+            n += 1;
+        }
+        ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{sp_out});
+        n += 1;
+        inline for (0..8) |p| {
+            ops[n] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            n += 1;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_repack_low8_add_ops(sp_e: usize, acc_off: usize) []const []const u8 {
+        @setEvalBranchQuota(400_000);
+        comptime var ops: [120][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [8][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7" };
+        emit_repack_stream0(&ops, &n, sp_e, 8, 6, r);
+        emit_repack_stream_add(&ops, &n, sp_e, 8, 18, r, 1, false);
+        emit_repack_stream_add(&ops, &n, sp_e, 8, 18, r, 2, false);
+        ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{acc_off});
+        n += 1;
+        inline for (0..4) |p| {
+            const op0 = if (p == 0) "  adds  " else "  adcs  ";
+            const op1 = if (p < 3) "  adcs  " else "  adc   ";
+            ops[n] = std.fmt.comptimePrint("  ldp   x8, x9, [x19, #{d}]", .{p * 16});
+            ops[n + 1] = op0 ++ r[2 * p] ++ ", " ++ r[2 * p] ++ ", x8";
+            ops[n + 2] = op1 ++ r[2 * p + 1] ++ ", " ++ r[2 * p + 1] ++ ", x9";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], p * 16 },
+            );
+            n += 4;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn rotate_ring(comptime step: usize, w: *[9][]const u8, q: *[9][]const u8) void {
+        comptime var old_w: [step][]const u8 = undefined;
+        comptime var old_q: [step][]const u8 = undefined;
+        inline for (0..step) |i| {
+            old_w[i] = w[i];
+            old_q[i] = q[i];
+        }
+        inline for (0..9 - step) |k| {
+            w[k] = w[k + step];
+            q[k] = q[k + step];
+        }
+        inline for (0..step) |i| {
+            w[9 - step + i] = old_w[i];
+            q[9 - step + i] = old_q[i];
+        }
+    }
+
+    fn emit_neon_sqr_even(
+        ops: *[300][]const u8,
+        n: *usize,
+        e_off: usize,
         w: *[9][]const u8,
         q: *[9][]const u8,
+    ) void {
+        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+        comptime var ev_init: [17]bool = @splat(false);
+        inline for (0..8) |r| {
+            const j = 2 * r;
+            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ j / 4, j % 4 });
+            const base_idx = 2 * r + 1;
+            inline for (r + 1..9) |p| {
+                const idx = r + p;
+                const slot = idx - base_idx;
+                const mnem = if (!ev_init[idx])
+                    (if (a_hi[p]) "umull2" else "umull ")
+                else
+                    (if (a_hi[p]) "umlal2" else "umlal ");
+                const suf = if (a_hi[p]) ".4s" else ".2s";
+                ops[n.*] = "  " ++ mnem ++ " " ++ w[slot] ++ ".2d, " ++
+                    a_vec[p] ++ suf ++ ", " ++ b_v;
+                n.* += 1;
+                ev_init[idx] = true;
+            }
+            ops[n.*] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ q[0], e_off + base_idx * 16 },
+            );
+            n.* += 1;
+            if (base_idx + 1 <= 15) {
+                ops[n.*] = std.fmt.comptimePrint(
+                    "  str   {s}, [sp, #{d}]",
+                    .{ q[1], e_off + (base_idx + 1) * 16 },
+                );
+                n.* += 1;
+            }
+            rotate_ring(2, w, q);
+        }
+    }
+
+    const neon_d_vec = [9][]const u8{
+        "v16", "v16", "v17", "v17", "v18", "v18", "v19", "v19", "v20",
+    };
+
+    fn emit_neon_sqr_odd(
+        ops: *[300][]const u8,
+        n: *usize,
         e_off: usize,
+        w: *[9][]const u8,
+        q: *[9][]const u8,
+    ) void {
+        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+        const d_vec = neon_d_vec;
+        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+        comptime var od_init: [17]bool = @splat(false);
+        ops[n.*] = "  movi  v30.2d, #0";
+        n.* += 1;
+        inline for (0..18) |idx| {
+            if (idx >= 1 and idx % 2 == 1 and idx <= 15) {
+                const r = (idx - 1) / 2;
+                const j = 2 * r + 1;
+                const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ j / 4, j % 4 });
+                inline for (r + 1..9) |p| {
+                    const oidx = r + p;
+                    const slot = oidx - (2 * r + 1);
+                    const mnem = if (!od_init[oidx])
+                        (if (a_hi[p]) "umull2" else "umull ")
+                    else
+                        (if (a_hi[p]) "umlal2" else "umlal ");
+                    const suf = if (a_hi[p]) ".4s" else ".2s";
+                    const dst = w[slot] ++ ".2d, " ++ a_vec[p] ++ suf;
+                    ops[n.*] = "  " ++ mnem ++ " " ++ dst ++ ", " ++ b_v;
+                    n.* += 1;
+                    od_init[oidx] = true;
+                }
+            }
+            const pr = idx / 2;
+            if (idx % 2 == 0) {
+                const suf = if (a_hi[pr]) ".4s" else ".2s";
+                const um = if (a_hi[pr]) "umull2" else "umull ";
+                const aj = std.fmt.comptimePrint("v{d}.s[{d}]", .{ (2 * pr) / 4, (2 * pr) % 4 });
+                ops[n.*] = "  " ++ um ++ " v7.2d, " ++ a_vec[pr] ++ suf ++ ", " ++ a_vec[pr] ++ suf;
+                ops[n.* + 1] = "  " ++ um ++ " v6.2d, " ++ d_vec[pr] ++ suf ++ ", " ++ aj;
+                ops[n.* + 2] = "  ins   v6.d[0], v7.d[0]";
+                n.* += 3;
+            } else {
+                ops[n.*] = "  movi  v6.2d, #0";
+                ops[n.* + 1] = "  ext   v6.16b, v7.16b, v6.16b, #8";
+                n.* += 2;
+            }
+            if (idx == 0 or idx == 17) {
+                ops[n.*] = std.fmt.comptimePrint("  str   q6, [sp, #{d}]", .{e_off + idx * 16});
+                n.* += 1;
+            } else if (idx <= 15) {
+                const cur_w = if (idx % 2 == 1) w[0] else w[1];
+                ops[n.*] = "  ext   v31.16b, v30.16b, " ++ cur_w ++ ".16b, #8";
+                ops[n.* + 1] = "  mov   v30.16b, " ++ cur_w ++ ".16b";
+                ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + idx * 16});
+                ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
+                ops[n.* + 4] = "  add   v5.2d, v5.2d, v5.2d";
+                ops[n.* + 5] = "  add   v5.2d, v5.2d, v6.2d";
+                ops[n.* + 6] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + idx * 16});
+                n.* += 7;
+                if (idx % 2 == 0) rotate_ring(2, w, q);
+            } else {
+                ops[n.*] = "  movi  v31.2d, #0";
+                ops[n.* + 1] = "  ext   v5.16b, v30.16b, v31.16b, #8";
+                ops[n.* + 2] = "  add   v5.2d, v5.2d, v5.2d";
+                ops[n.* + 3] = "  add   v5.2d, v5.2d, v6.2d";
+                ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + 256});
+                n.* += 5;
+            }
+        }
+    }
+
+    fn build_neon_sqr18_ops(e_off: usize, a_off: usize) []const []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        comptime var ops: [300][]const u8 = undefined;
+        comptime var n: usize = 0;
+        inline for (0..5) |i| {
+            ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
+        }
+        inline for (0..5) |i| {
+            ops[n + 5 + i] = std.fmt.comptimePrint(
+                "  add   v{d}.4s, v{d}.4s, v{d}.4s",
+                .{ 16 + i, i, i },
+            );
+        }
+        n += 10;
+        comptime var w = [9][]const u8{
+            "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+        };
+        comptime var q = [9][]const u8{
+            "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29",
+        };
+        emit_neon_sqr_even(&ops, &n, e_off, &w, &q);
+        emit_neon_sqr_odd(&ops, &n, e_off, &w, &q);
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_neon_mul_pass0(
+        ops: *[450][]const u8,
+        n: *usize,
+        e_off: usize,
+        w: *[9][]const u8,
+        q: *[9][]const u8,
+        comptime acc: bool,
     ) void {
         const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
         const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
@@ -1113,32 +1892,39 @@ const arm64_mont32 = struct {
                 ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
                 n.* += 1;
             }
-            ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[0], e_off + r * 16 });
-            n.* += 1;
-            const old_w = w[0];
-            const old_q = q[0];
-            inline for (0..8) |k| {
-                w[k] = w[k + 1];
-                q[k] = q[k + 1];
+            const off = e_off + r * 16;
+            if (acc) {
+                ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
+                ops[n.* + 1] = "  add   v5.2d, v5.2d, " ++ w[0] ++ ".2d";
+                ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+                n.* += 3;
+            } else {
+                ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[0], off });
+                n.* += 1;
             }
-            w[8] = old_w;
-            q[8] = old_q;
+            rotate_ring(1, w, q);
         }
         inline for (0..8) |k| {
-            ops[n.*] = std.fmt.comptimePrint(
-                "  str   {s}, [sp, #{d}]",
-                .{ q[k], e_off + (9 + k) * 16 },
-            );
-            n.* += 1;
+            const off = e_off + (9 + k) * 16;
+            if (acc) {
+                ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
+                ops[n.* + 1] = "  add   v5.2d, v5.2d, " ++ w[k] ++ ".2d";
+                ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+                n.* += 3;
+            } else {
+                ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[k], off });
+                n.* += 1;
+            }
         }
     }
 
-    fn emit_neon_pass1(
-        ops: *[400][]const u8,
+    fn emit_neon_mul_pass1(
+        ops: *[450][]const u8,
         n: *usize,
+        e_off: usize,
         w: *[9][]const u8,
         q: *[9][]const u8,
-        e_off: usize,
+        comptime acc: bool,
     ) void {
         const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
         const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
@@ -1156,20 +1942,14 @@ const arm64_mont32 = struct {
                 ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
                 n.* += 1;
             }
+            const off = e_off + r * 16;
             ops[n.*] = "  ext   v31.16b, v30.16b, " ++ w[0] ++ ".16b, #8";
             ops[n.* + 1] = "  mov   v30.16b, " ++ w[0] ++ ".16b";
-            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + r * 16});
+            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
             ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
-            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + r * 16});
+            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
             n.* += 5;
-            const old_w = w[0];
-            const old_q = q[0];
-            inline for (0..8) |k| {
-                w[k] = w[k + 1];
-                q[k] = q[k + 1];
-            }
-            w[8] = old_w;
-            q[8] = old_q;
+            rotate_ring(1, w, q);
         }
         inline for (0..8) |k| {
             const off = e_off + (9 + k) * 16;
@@ -1182,207 +1962,594 @@ const arm64_mont32 = struct {
         }
         ops[n.*] = "  movi  v31.2d, #0";
         ops[n.* + 1] = "  ext   v31.16b, v30.16b, v31.16b, #8";
-        ops[n.* + 2] = std.fmt.comptimePrint("  str   q31, [sp, #{d}]", .{e_off + 17 * 16});
-        n.* += 3;
+        n.* += 2;
+        if (acc) {
+            ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + 272});
+            ops[n.* + 1] = "  add   v5.2d, v5.2d, v31.2d";
+            ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + 272});
+            n.* += 3;
+        } else {
+            ops[n.*] = std.fmt.comptimePrint("  str   q31, [sp, #{d}]", .{e_off + 272});
+            n.* += 1;
+        }
     }
 
-    fn build_neon_mul8_ops(
-        a_base: []const u8,
+    fn build_neon_mul18_ops(
+        e_off: usize,
         a_off: usize,
         b_base: []const u8,
         b_off: usize,
-        e_off: usize,
+        comptime acc: bool,
     ) []const []const u8 {
-        @setEvalBranchQuota(500_000);
-        comptime var ops: [400][]const u8 = undefined;
+        @setEvalBranchQuota(1_000_000);
+        comptime var ops: [450][]const u8 = undefined;
         comptime var n: usize = 0;
-        ops[n] = std.fmt.comptimePrint("  ldp   q0,  q1,  [{s}, #{d}]", .{ a_base, a_off });
-        ops[n + 1] = std.fmt.comptimePrint(
-            "  ldp   q2,  q3,  [{s}, #{d}]",
-            .{ a_base, a_off + 32 },
-        );
-        ops[n + 2] = std.fmt.comptimePrint(
-            "  ldr   q4,       [{s}, #{d}]",
-            .{ a_base, a_off + 64 },
-        );
-        ops[n + 3] = std.fmt.comptimePrint("  ldp   q16, q17, [{s}, #{d}]", .{ b_base, b_off });
-        ops[n + 4] = std.fmt.comptimePrint(
-            "  ldp   q18, q19, [{s}, #{d}]",
-            .{ b_base, b_off + 32 },
-        );
-        ops[n + 5] = std.fmt.comptimePrint(
-            "  ldr   q20,      [{s}, #{d}]",
-            .{ b_base, b_off + 64 },
-        );
-        n += 6;
+        inline for (0..5) |i| {
+            ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
+        }
+        inline for (0..5) |i| {
+            ops[n + 5 + i] = std.fmt.comptimePrint(
+                "  ldr   q{d}, [{s}, #{d}]",
+                .{ 16 + i, b_base, b_off + i * 16 },
+            );
+        }
+        n += 10;
         comptime var w = [9][]const u8{
             "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
         };
         comptime var q = [9][]const u8{
             "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29",
         };
-        emit_neon_pass0(&ops, &n, &w, &q, e_off);
-        emit_neon_pass1(&ops, &n, &w, &q, e_off);
+        emit_neon_mul_pass0(&ops, &n, e_off, &w, &q, acc);
+        emit_neon_mul_pass1(&ops, &n, e_off, &w, &q, acc);
         const res = ops[0..n].*;
         return &res;
     }
 
-    fn gen_unpack_gp(a_reg: []const u8, sp_a: usize, carry_reg: ?[]const u8) []const u8 {
-        @setEvalBranchQuota(100_000);
-        comptime var s: []const u8 = "  ldp   x8,  x9,  [" ++ a_reg ++ "]\n" ++
-            "  ldp   x10, x11, [" ++ a_reg ++ ", #16]\n" ++
-            "  ldp   x12, x13, [" ++ a_reg ++ ", #32]\n" ++
-            "  ldp   x14, x15, [" ++ a_reg ++ ", #48]\n";
-        const src = [8][]const u8{ "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15" };
-        inline for (0..9) |p| {
-            inline for (0..2) |sub_idx| {
-                const k = 2 * p + sub_idx;
-                const bit = k * 29;
-                const li = bit >> 6;
-                const sh = bit & 63;
-                const dst = if (sub_idx == 0) "x16" else "x17";
-                if (sh <= 35) {
-                    s = s ++ std.fmt.comptimePrint(
-                        "  ubfx  {s}, {s}, #{d}, #29\n",
-                        .{ dst, src[li], sh },
-                    );
-                } else if (li + 1 < 8) {
-                    s = s ++ std.fmt.comptimePrint(
-                        "  extr  {s}, {s}, {s}, #{d}\n",
-                        .{ dst, src[li + 1], src[li], sh },
-                    );
-                    s = s ++ "  and   " ++ dst ++ ", " ++ dst ++ ", #0x1fffffff\n";
-                } else {
-                    s = s ++ std.fmt.comptimePrint(
-                        "  lsr   {s}, {s}, #{d}\n",
-                        .{ dst, src[li], sh },
-                    );
-                    if (carry_reg) |cr| {
-                        s = s ++ "  orr   " ++ dst ++ ", " ++ dst ++ ", " ++ cr ++ ", lsl #19\n";
-                    }
-                }
-            }
-            s = s ++ "  orr   x16, x16, x17, lsl #32\n";
-            s = s ++ std.fmt.comptimePrint("  str   x16, [sp, #{d}]\n", .{sp_a + p * 8});
-        }
-        return s ++ std.fmt.comptimePrint("  str   xzr, [sp, #{d}]\n", .{sp_a + 72});
-    }
-
-    fn gen_repack_stream0(sp_e: usize, r: [16][]const u8) []const u8 {
-        comptime var s: []const u8 = "";
-        comptime var written: [16]bool = @splat(false);
-        inline for (0..12) |idx| {
-            const k = idx * 3;
-            const bit = k * 29;
-            const li = bit >> 6;
-            const sh = bit & 63;
-            s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + k * 8});
-            if (sh == 0) {
-                s = s ++ "  mov   " ++ r[li] ++ ", x16\n";
-                written[li] = true;
-            } else {
-                s = s ++ if (!written[li])
-                    std.fmt.comptimePrint("  lsl   {s}, x16, #{d}\n", .{ r[li], sh })
+    fn emit_neon_mul_low18_pass(
+        ops: *[250][]const u8,
+        n: *usize,
+        comptime odd: bool,
+    ) void {
+        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+        const w = [9][]const u8{ "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29" };
+        inline for (0..9) |r| {
+            const j = 2 * r + @as(usize, @intFromBool(odd));
+            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
+            inline for (0..9 - r) |p| {
+                const col = r + p;
+                const mnem = if (r == 0)
+                    (if (a_hi[p]) "umull2" else "umull ")
                 else
-                    std.fmt.comptimePrint(
-                        "  orr   {s}, {s}, x16, lsl #{d}\n",
-                        .{ r[li], r[li], sh },
-                    );
-                written[li] = true;
-                if (li + 1 < 16) {
-                    s = s ++ if (!written[li + 1])
-                        std.fmt.comptimePrint("  lsr   {s}, x16, #{d}\n", .{ r[li + 1], 64 - sh })
-                    else
-                        std.fmt.comptimePrint(
-                            "  orr   {s}, {s}, x16, lsr #{d}\n",
-                            .{ r[li + 1], r[li + 1], 64 - sh },
-                        );
-                    written[li + 1] = true;
-                }
+                    (if (a_hi[p]) "umlal2" else "umlal ");
+                const suf = if (a_hi[p]) ".4s" else ".2s";
+                ops[n.*] = "  " ++ mnem ++ " " ++ w[col] ++ ".2d, " ++
+                    a_vec[p] ++ suf ++ ", " ++ b_v;
+                n.* += 1;
             }
         }
-        inline for (0..16) |li| {
-            if (!written[li]) s = s ++ "  mov   " ++ r[li] ++ ", #0\n";
-        }
-        return s;
     }
 
-    fn gen_repack_stream_add(
-        sp_e: usize,
-        r: [16][]const u8,
-        comptime st: usize,
-        hi_reg: ?[]const u8,
-    ) []const u8 {
-        comptime var s: []const u8 = "";
-        comptime var cur_k: i32 = -1;
-        inline for (0..16) |limb_idx| {
-            const limb_lo = limb_idx * 64;
-            const limb_hi = limb_lo + 63;
-            comptime var prev_k: i32 = -1;
-            comptime var start_k: i32 = -1;
-            inline for (0..35) |k| {
-                if (k % 3 == st) {
-                    const lb = k * 29;
-                    if (lb < limb_lo and lb + 63 >= limb_lo) prev_k = @intCast(k);
-                    if (lb >= limb_lo and lb <= limb_hi) start_k = @intCast(k);
-                }
-            }
-            if (start_k >= 0) {
-                const sk: usize = @intCast(start_k);
-                const sh_s = sk * 29 - limb_lo;
-                if (prev_k >= 0) {
-                    if (cur_k != prev_k) @compileError("expected prev_k in x16");
-                    const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
-                    s = s ++ std.fmt.comptimePrint("  lsr   x17, x16, #{d}\n", .{sh_p});
-                    s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + sk * 8});
-                    s = s ++ if (sh_s == 0)
-                        "  orr   x17, x17, x16\n"
-                    else
-                        std.fmt.comptimePrint("  orr   x17, x17, x16, lsl #{d}\n", .{sh_s});
-                } else {
-                    s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + sk * 8});
-                    s = s ++ if (sh_s == 0)
-                        "  mov   x17, x16\n"
-                    else
-                        std.fmt.comptimePrint("  lsl   x17, x16, #{d}\n", .{sh_s});
-                }
-                cur_k = start_k;
-            } else if (prev_k >= 0) {
-                if (cur_k != prev_k) @compileError("expected prev_k in x16");
-                const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
-                s = s ++ std.fmt.comptimePrint("  lsr   x17, x16, #{d}\n", .{sh_p});
+    fn build_neon_mul_low18_ops(
+        e_off: usize,
+        a_off: usize,
+        b_base: []const u8,
+        b_off: usize,
+        comptime acc: bool,
+    ) []const []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        comptime var ops: [250][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const w = [9][]const u8{ "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29" };
+        const q = [9][]const u8{ "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29" };
+        inline for (0..5) |i| {
+            ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
+        }
+        inline for (0..5) |i| {
+            ops[n + 5 + i] = std.fmt.comptimePrint(
+                "  ldr   q{d}, [{s}, #{d}]",
+                .{ 16 + i, b_base, b_off + i * 16 },
+            );
+        }
+        n += 10;
+        emit_neon_mul_low18_pass(&ops, &n, false);
+        inline for (0..9) |col| {
+            const off = e_off + col * 16;
+            if (acc) {
+                ops[n] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
+                ops[n + 1] = "  add   v5.2d, v5.2d, " ++ w[col] ++ ".2d";
+                ops[n + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+                n += 3;
             } else {
-                s = s ++ "  mov   x17, #0\n";
+                ops[n] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[col], off });
+                n += 1;
             }
-            const add_op = if (limb_idx == 0) "  adds  " else "  adcs  ";
-            s = s ++ add_op ++ r[limb_idx] ++ ", " ++ r[limb_idx] ++ ", x17\n";
         }
-        if (hi_reg) |hr| {
-            s = s ++ if (st == 1)
-                "  adc   " ++ hr ++ ", xzr, xzr\n  add   " ++ hr ++ ", " ++ hr ++ ", x16, lsr #38\n"
-            else
-                "  adc   " ++ hr ++ ", " ++ hr ++ ", xzr\n";
+        ops[n] = "  movi  v30.2d, #0";
+        n += 1;
+        emit_neon_mul_low18_pass(&ops, &n, true);
+        inline for (0..9) |col| {
+            const off = e_off + col * 16;
+            ops[n] = "  ext   v31.16b, v30.16b, " ++ w[col] ++ ".16b, #8";
+            ops[n + 1] = "  mov   v30.16b, " ++ w[col] ++ ".16b";
+            ops[n + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
+            ops[n + 3] = "  add   v5.2d, v5.2d, v31.2d";
+            ops[n + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+            n += 5;
         }
-        return s;
+        const res = ops[0..n].*;
+        return &res;
     }
 
-    fn gen_repack_abc_fast(sp_e: usize, out_reg: []const u8, hi_reg: ?[]const u8) []const u8 {
-        @setEvalBranchQuota(500_000);
-        const r = [16][]const u8{
-            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
-            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+    fn build_compute_c16_ops(
+        w_lo_off: usize,
+        q_off: usize,
+        hi0_off: usize,
+        hi1_off: usize,
+        c16_off: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(100_000);
+        return &.{
+            std.fmt.comptimePrint("  add   x19, sp, #{d}", .{w_lo_off}),
+            "  ldp   x0,  x1,  [x19]",
+            "  ldp   x2,  x3,  [x19, #16]",
+            "  ldp   x4,  x5,  [x19, #32]",
+            "  ldp   x6,  x7,  [x19, #48]",
+            "  orr   x0,  x0,  x1",
+            "  orr   x2,  x2,  x3",
+            "  orr   x4,  x4,  x5",
+            "  orr   x6,  x6,  x7",
+            "  orr   x0,  x0,  x2",
+            "  orr   x4,  x4,  x6",
+            "  orr   x8,  x0,  x4",
+            "  ldp   x0,  x1,  [x19, #64]",
+            "  ldp   x2,  x3,  [x19, #80]",
+            "  ldp   x4,  x5,  [x19, #96]",
+            "  ldp   x6,  x7,  [x19, #112]",
+            "  orr   x0,  x0,  x1",
+            "  orr   x2,  x2,  x3",
+            "  orr   x4,  x4,  x5",
+            "  orr   x8,  x8,  x0",
+            "  orr   x2,  x2,  x4",
+            "  orr   x8,  x8,  x2",
+            "  orr   x8,  x8,  x6",
+            "  cmp   x8,  #0",
+            "  cset  x9,  ne",
+            "  orr   x10, x8,  x7",
+            "  cmp   x10, #0",
+            "  cset  x10, ne",
+            "  neg   x11, x7",
+            "  sub   x11, x11, x9",
+            std.fmt.comptimePrint("  ldr   x0,  [sp, #{d}]", .{hi0_off}),
+            std.fmt.comptimePrint("  ldr   x1,  [sp, #{d}]", .{hi1_off}),
+            std.fmt.comptimePrint("  ldr   x2,  [sp, #{d}]", .{q_off + 56}),
+            "  ldr   x3,  [x27, #56]",
+            "  umulh x4,  x2,  x3",
+            "  adds  x0,  x0,  x1",
+            "  adc   x13, xzr, xzr",
+            "  adds  x0,  x0,  x4",
+            "  adc   x13, x13, xzr",
+            "  cmp   x11, x0",
+            "  cset  x14, lo",
+            "  add   x13, x13, x14",
+            "  add   x20, x13, x10",
+            std.fmt.comptimePrint("  str   x20, [sp, #{d}]", .{c16_off}),
         };
-        return gen_repack_stream0(sp_e, r) ++
-            gen_repack_stream_add(sp_e, r, 1, hi_reg) ++
-            gen_repack_stream_add(sp_e, r, 2, hi_reg) ++
-            "  stp   x0,  x1,  [" ++ out_reg ++ "]\n" ++
-            "  stp   x2,  x3,  [" ++ out_reg ++ ", #16]\n" ++
-            "  stp   x4,  x5,  [" ++ out_reg ++ ", #32]\n" ++
-            "  stp   x6,  x7,  [" ++ out_reg ++ ", #48]\n" ++
-            "  stp   x8,  x9,  [" ++ out_reg ++ ", #64]\n" ++
-            "  stp   x10, x11, [" ++ out_reg ++ ", #80]\n" ++
-            "  stp   x12, x13, [" ++ out_reg ++ ", #96]\n" ++
-            "  stp   x14, x15, [" ++ out_reg ++ ", #112]\n";
+    }
+
+    fn build_add8_accum_ops(
+        dst_off: usize,
+        src_offs: []const usize,
+        carry_in_off: ?usize,
+        extra_carry_off: ?usize,
+        carry_out_off: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [130][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [8][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7" };
+        ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{dst_off});
+        ops[n + 1] = "  ldp   x0,  x1,  [x19]";
+        ops[n + 2] = "  ldp   x2,  x3,  [x19, #16]";
+        ops[n + 3] = "  ldp   x4,  x5,  [x19, #32]";
+        ops[n + 4] = "  ldp   x6,  x7,  [x19, #48]";
+        ops[n + 5] = "  mov   x22, #0";
+        n += 6;
+        if (carry_in_off) |cio| {
+            ops[n] = std.fmt.comptimePrint("  ldr   x20, [sp, #{d}]", .{cio});
+            n += 1;
+            if (extra_carry_off) |eco| {
+                ops[n] = std.fmt.comptimePrint("  ldr   x21, [sp, #{d}]", .{eco});
+                ops[n + 1] = "  add   x20, x20, x21";
+                n += 2;
+            }
+            ops[n] = "  adds  x0, x0, x20";
+            inline for (1..8) |i| ops[n + i] = "  adcs  " ++ r[i] ++ ", " ++ r[i] ++ ", xzr";
+            ops[n + 8] = "  adc   x22, x22, xzr";
+            n += 9;
+        }
+        inline for (src_offs) |so| {
+            ops[n] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{so});
+            ops[n + 1] = "  ldp   x8,  x9,  [x20]";
+            ops[n + 2] = "  ldp   x10, x11, [x20, #16]";
+            ops[n + 3] = "  ldp   x12, x13, [x20, #32]";
+            ops[n + 4] = "  ldp   x14, x15, [x20, #48]";
+            ops[n + 5] = "  adds  x0, x0, x8";
+            ops[n + 6] = "  adcs  x1, x1, x9";
+            ops[n + 7] = "  adcs  x2, x2, x10";
+            ops[n + 8] = "  adcs  x3, x3, x11";
+            ops[n + 9] = "  adcs  x4, x4, x12";
+            ops[n + 10] = "  adcs  x5, x5, x13";
+            ops[n + 11] = "  adcs  x6, x6, x14";
+            ops[n + 12] = "  adcs  x7, x7, x15";
+            ops[n + 13] = "  adc   x22, x22, xzr";
+            n += 14;
+        }
+        ops[n] = "  stp   x0,  x1,  [x19]";
+        ops[n + 1] = "  stp   x2,  x3,  [x19, #16]";
+        ops[n + 2] = "  stp   x4,  x5,  [x19, #32]";
+        ops[n + 3] = "  stp   x6,  x7,  [x19, #48]";
+        ops[n + 4] = std.fmt.comptimePrint("  str   x22, [sp, #{d}]", .{carry_out_off});
+        n += 5;
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_final_sub_ops(
+        w_off: usize,
+        tmp_off: usize,
+        carry_off: usize,
+        save_out: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [110][]const u8 = undefined;
+        comptime var n: usize = 0;
+        ops[n] = std.fmt.comptimePrint("  ldr   x26, [sp, #{d}]", .{carry_off});
+        ops[n + 1] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{w_off});
+        ops[n + 2] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{tmp_off});
+        ops[n + 3] = "  mov   x21, x27";
+        ops[n + 4] = "  subs  xzr, xzr, xzr";
+        n += 5;
+        inline for (0..16) |p| {
+            ops[n] = std.fmt.comptimePrint("  ldp   x0, x1, [x19, #{d}]", .{p * 16});
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x2, x3, [x21, #{d}]", .{p * 16});
+            ops[n + 2] = "  sbcs  x0, x0, x2";
+            ops[n + 3] = "  sbcs  x1, x1, x3";
+            ops[n + 4] = std.fmt.comptimePrint("  stp   x0, x1, [x20, #{d}]", .{p * 16});
+            n += 5;
+        }
+        ops[n] = "  sbcs  xzr, x26, xzr";
+        ops[n + 1] = "  csel  x19, x20, x19, hs";
+        ops[n + 2] = std.fmt.comptimePrint("  ldr   x20, [sp, #{d}]", .{save_out});
+        n += 3;
+        inline for (0..8) |p| {
+            ops[n] = std.fmt.comptimePrint("  ldp   q0, q1, [x19, #{d}]", .{p * 32});
+            ops[n + 1] = std.fmt.comptimePrint("  stp   q0, q1, [x20, #{d}]", .{p * 32});
+            n += 2;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_redc_s4_asm() []const u8 {
+        const f = MontFrame;
+        const s4_scalar = concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi1}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  mov   x2, x27",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r0}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
+                "  add   x2, x27, #128",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_compute_c16_ops(f.w + 128, f.q, f.s_hi0, f.s_hi1, f.c16),
+            build_repack_ops(f.n_e0, f.r1, f.c1),
+        });
+        const s4_neon = concat_arrays(&.{
+            build_neon_mul18_ops(f.n_e0, f.n_u0, "x27", f.ctx_m3, false),
+            build_neon_mul18_ops(f.n_e0, f.n_u1, "x27", f.ctx_m2, true),
+            build_neon_mul18_ops(f.n_e1, f.n_u1, "x27", f.ctx_m3, false),
+        });
+        return interleave_ops(s4_scalar, s4_neon, 5, 4);
+    }
+
+    fn build_redc_tail_asm() []const u8 {
+        @setEvalBranchQuota(30_000_000);
+        const f = MontFrame;
+        const pre3 = concat_ops(concat_arrays(&.{
+            build_repack_ops(f.n_s0, f.r0, null),
+            build_compute_c16_ops(f.w, f.q, f.s_hi0, f.s_hi1, f.c16),
+            build_add8_accum_ops(
+                f.w + 128,
+                &.{ f.r0, f.r2, f.s_hi0 + 8, f.s_hi1 + 8 },
+                f.c16,
+                null,
+                f.k8,
+            ),
+            build_unpack8_ops(f.n_u0, "sp", f.w + 128),
+        }));
+        const s3a_scalar = concat_arrays(&.{
+            build_repack_ops(f.n_s1, f.r1, f.c1),
+            build_add8_accum_ops(f.w + 192, &.{ f.r0 + 64, f.r2 + 64, f.r1 }, f.k8, null, f.k16),
+            build_unpack8_ops(f.n_u1, "sp", f.w + 192),
+            build_repack_ops(f.n_s2, f.r2, null),
+            build_add8_accum_ops(f.w + 256, &.{ f.r1 + 64, f.r2 }, f.k16, null, f.k24),
+            build_add8_accum_ops(f.w + 320, &.{f.r2 + 64}, f.k24, f.c1, f.step1_c),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.w + 128}),
+                "  add   x2, x27, #256",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_unpack8_ops(f.n_u0, "sp", f.q),
+        });
+        const s3a_neon = concat_arrays(&.{
+            build_neon_mul_low18_ops(f.n_e0, f.n_u0, "x27", f.ctx_mu1, false),
+            build_neon_mul_low18_ops(f.n_e0, f.n_u1, "x27", f.ctx_mu0, true),
+        });
+        const pre4 = concat_ops(concat_arrays(&.{
+            build_repack_low8_add_ops(f.n_e0, f.q + 64),
+            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
+        }));
+        const s5 = concat_ops(concat_arrays(&.{
+            build_add8_accum_ops(
+                f.w + 256,
+                &.{ f.r0, f.r2, f.s_hi0 + 8, f.s_hi1 + 8 },
+                f.c16,
+                null,
+                f.k8,
+            ),
+            build_add8_accum_ops(f.w + 320, &.{ f.r0 + 64, f.r2 + 64, f.r1 }, f.k8, null, f.k16),
+            build_repack_ops(f.n_e1, f.r0, null),
+            build_add8_accum_ops(f.w + 384, &.{ f.r1 + 64, f.r0 }, f.k16, f.step1_c, f.k24),
+            build_add8_accum_ops(f.w + 448, &.{f.r0 + 64}, f.k24, f.c1, f.step2_c),
+            build_final_sub_ops(f.w + 256, f.r0, f.step2_c, f.save_out),
+        }));
+        return pre3 ++ interleave_ops(s3a_scalar, s3a_neon, 5, 2) ++
+            pre4 ++ build_redc_s4_asm() ++ s5;
+    }
+
+    fn build_step1_redc_scalar() []const []const u8 {
+        const f = MontFrame;
+        return concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi1}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  mov   x2, x27",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+        });
+    }
+
+    fn build_step1_s1b_neon() []const []const u8 {
+        const f = MontFrame;
+        return concat_arrays(&.{
+            build_neon_mul_low18_ops(f.n_s0, f.n_u0, "x27", f.ctx_mu1, false),
+            build_neon_mul_low18_ops(f.n_s0, f.n_u1, "x27", f.ctx_mu0, true),
+        });
+    }
+
+    fn build_step1_s2_neon() []const []const u8 {
+        const f = MontFrame;
+        return concat_arrays(&.{
+            build_neon_mul18_ops(f.n_s0, f.n_u0, "x27", f.ctx_m2, false),
+            build_neon_mul18_ops(f.n_s1, f.n_u0, "x27", f.ctx_m3, false),
+            build_neon_mul18_ops(f.n_s1, f.n_u1, "x27", f.ctx_m2, true),
+            build_neon_mul18_ops(f.n_s2, f.n_u1, "x27", f.ctx_m3, false),
+        });
+    }
+
+    fn build_mont_sqr32_s1_asm() []const u8 {
+        const f = MontFrame;
+        const pre1 = concat_ops(build_unpack8_ops(f.n_u0, "x28", 128));
+        const s1_scalar = concat_arrays(&.{
+            build_abs_diff8_ops(f.s_tmp + 64, "x28", 128, "x28", 192, null),
+            build_unpack8_ops(f.n_u1, "x28", 192),
+            build_unpack8_ops(f.n_u2, "sp", f.s_tmp + 64),
+            build_abs_diff8_ops(f.s_tmp, "x28", 0, "x28", 64, null),
+            &.{ "  mov   x0, sp", "  mov   x1, x28" },
+            build_scalar_sqr8_ops("x0", "x1"),
+            &.{ "  add   x0, sp, #128", "  add   x1, x28, #64" },
+            build_scalar_sqr8_ops("x0", "x1"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
+            },
+            build_scalar_sqr8_ops("x0", "x1"),
+            build_sub_combine16_ops(f.w, f.s_tmp2, null, null),
+        });
+        const s1_neon = concat_arrays(&.{
+            build_neon_sqr18_ops(f.n_e0, f.n_u0),
+            build_neon_sqr18_ops(f.n_e1, f.n_u1),
+            build_neon_sqr18_ops(f.n_e2, f.n_u2),
+        });
+        return pre1 ++ interleave_ops(s1_scalar, s1_neon, 5, 4);
+    }
+
+    fn build_mont_sqr32_asm() []const u8 {
+        @setEvalBranchQuota(30_000_000);
+        const f = MontFrame;
+        const pre1b = concat_ops(concat_arrays(&.{
+            build_unpack8_ops(f.n_u0, "sp", f.w),
+            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
+        }));
+        const s1b_scalar = concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
+                "  mov   x1, sp",
+                "  add   x2, x27, #256",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_abs_diff16_ops(f.d16_a, "x28", 128, "x28", 0, null),
+            build_abs_diff8_ops(f.s_tmp, "sp", f.d16_a, "sp", f.d16_a + 64, null),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a}),
+            },
+            build_scalar_sqr8_ops("x0", "x1"),
+            build_unpack8_ops(f.n_u0, "sp", f.q),
+        });
+        const pre2 = concat_ops(concat_arrays(&.{
+            build_repack_low8_add_ops(f.n_s0, f.q + 64),
+            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
+        }));
+        const s2_scalar = concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid + 128}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a + 64}),
+            },
+            build_scalar_sqr8_ops("x0", "x1"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
+            },
+            build_scalar_sqr8_ops("x0", "x1"),
+            build_sub_combine16_ops(f.t_mid, f.s_tmp2, null, null),
+            build_repack_ops(f.n_e0, f.w + 256, null),
+            build_repack_ops(f.n_e1, f.w + 384, null),
+            build_repack_ops(f.n_e2, f.s_tmp2, null),
+            build_sub_combine16_ops(f.w + 256, f.s_tmp2, null, null),
+            build_sub_combine32_ops(f.t_mid, null, null),
+            build_step1_redc_scalar(),
+        });
+        return build_mont_sqr32_s1_asm() ++
+            pre1b ++ interleave_ops(s1b_scalar, build_step1_s1b_neon(), 5, 3) ++
+            pre2 ++ interleave_ops(s2_scalar, build_step1_s2_neon(), 5, 4);
+    }
+
+    fn build_mont_mul32_s1_asm() []const u8 {
+        @setEvalBranchQuota(30_000_000);
+        const f = MontFrame;
+        const load_b = std.fmt.comptimePrint("  ldr   x25, [sp, #{d}]", .{f.save_b});
+        const pre1 = concat_ops(concat_arrays(&.{
+            build_unpack8_ops(f.n_u0, "x28", 128),
+            &.{load_b},
+            build_unpack8_ops(f.n_ub0, "x25", 128),
+        }));
+        const s1_scalar = concat_arrays(&.{
+            build_abs_diff8_ops(f.s_tmp + 64, "x28", 128, "x28", 192, f.sa_hi),
+            build_unpack8_ops(f.n_u1, "x28", 192),
+            build_unpack8_ops(f.n_u2, "sp", f.s_tmp + 64),
+            &.{load_b},
+            build_abs_diff8_ops(f.s_tmp_b + 64, "x25", 128, "x25", 192, f.sb_hi),
+            build_unpack8_ops(f.n_ub1, "x25", 192),
+            build_unpack8_ops(f.n_ub2, "sp", f.s_tmp_b + 64),
+            build_abs_diff8_ops(f.s_tmp, "x28", 0, "x28", 64, f.sa_lo),
+            &.{load_b},
+            build_abs_diff8_ops(f.s_tmp_b, "x25", 0, "x25", 64, f.sb_lo),
+            &.{
+                "  mov   x0, sp",
+                "  mov   x1, x28",
+                std.fmt.comptimePrint("  ldr   x2, [sp, #{d}]", .{f.save_b}),
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{
+                "  add   x0, sp, #128",
+                "  add   x1, x28, #64",
+                std.fmt.comptimePrint("  ldr   x2, [sp, #{d}]", .{f.save_b}),
+                "  add   x2, x2, #64",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
+                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.s_tmp_b}),
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_sub_combine16_ops(f.w, f.s_tmp2, f.sa_lo, f.sb_lo),
+        });
+        const s1_neon = concat_arrays(&.{
+            build_neon_mul18_ops(f.n_e0, f.n_u0, "sp", f.n_ub0, false),
+            build_neon_mul18_ops(f.n_e1, f.n_u1, "sp", f.n_ub1, false),
+            build_neon_mul18_ops(f.n_e2, f.n_u2, "sp", f.n_ub2, false),
+        });
+        return pre1 ++ interleave_ops(s1_scalar, s1_neon, 5, 3);
+    }
+
+    fn build_mont_mul32_asm() []const u8 {
+        @setEvalBranchQuota(30_000_000);
+        const f = MontFrame;
+        const pre1b = concat_ops(concat_arrays(&.{
+            build_unpack8_ops(f.n_u0, "sp", f.w),
+            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
+        }));
+        const s1b_scalar = concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
+                "  mov   x1, sp",
+                "  add   x2, x27, #256",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_abs_diff16_ops(f.d16_a, "x28", 0, "x28", 128, f.sa_32),
+            &.{std.fmt.comptimePrint("  ldr   x25, [sp, #{d}]", .{f.save_b})},
+            build_abs_diff16_ops(f.d16_b, "x25", 0, "x25", 128, f.sb_32),
+            build_abs_diff8_ops(f.s_tmp, "sp", f.d16_a, "sp", f.d16_a + 64, f.sd_a),
+            build_abs_diff8_ops(f.s_tmp_b, "sp", f.d16_b, "sp", f.d16_b + 64, f.sd_b),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a}),
+                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.d16_b}),
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_unpack8_ops(f.n_u0, "sp", f.q),
+        });
+        const pre2 = concat_ops(concat_arrays(&.{
+            build_repack_low8_add_ops(f.n_s0, f.q + 64),
+            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
+        }));
+        const s2_scalar = concat_arrays(&.{
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid + 128}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a + 64}),
+                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.d16_b + 64}),
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
+                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.s_tmp_b}),
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            build_sub_combine16_ops(f.t_mid, f.s_tmp2, f.sd_a, f.sd_b),
+            build_repack_ops(f.n_e0, f.w + 256, null),
+            build_repack_ops(f.n_e1, f.w + 384, null),
+            build_repack_ops(f.n_e2, f.s_tmp2, null),
+            build_sub_combine16_ops(f.w + 256, f.s_tmp2, f.sa_hi, f.sb_hi),
+            build_sub_combine32_ops(f.t_mid, f.sa_32, f.sb_32),
+            build_step1_redc_scalar(),
+        });
+        return build_mont_mul32_s1_asm() ++
+            pre1b ++ interleave_ops(s1b_scalar, build_step1_s1b_neon(), 5, 2) ++
+            pre2 ++ interleave_ops(s2_scalar, build_step1_s2_neon(), 5, 4);
     }
 
     fn gen_mul_low8_rowj(a_reg: [8][]const u8, c_reg: [8][]const u8, comptime j: usize) []const u8 {
@@ -1462,7 +2629,7 @@ const arm64_mont32 = struct {
         comptime r_a: usize,
         comptime r_b: usize,
     ) []const u8 {
-        @setEvalBranchQuota(2_000_000);
+        @setEvalBranchQuota(15_000_000);
         comptime var total_len: usize = 0;
         for (ops_a) |op| total_len += op.len + 1;
         for (ops_b) |op| total_len += op.len + 1;
@@ -1497,7 +2664,7 @@ const arm64_mont32 = struct {
     }
 
     fn concat_arrays(comptime arrs: []const []const []const u8) []const []const u8 {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(5_000_000);
         comptime var total: usize = 0;
         for (arrs) |a| total += a.len;
         comptime var out: [total][]const u8 = undefined;
@@ -1513,7 +2680,7 @@ const arm64_mont32 = struct {
     }
 
     fn concat_ops(comptime ops: []const []const u8) []const u8 {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(5_000_000);
         comptime var total_len: usize = 0;
         for (ops) |op| total_len += op.len + 1;
         comptime var buf: [total_len]u8 = undefined;
@@ -1529,22 +2696,25 @@ const arm64_mont32 = struct {
     }
 
     const asm_source = blk: {
-        @setEvalBranchQuota(5_000_000);
-        const s_step_ops = concat_arrays(&.{
-            &.{ "  add   x0, sp, #736", "  mov   x1, x28", "  add   x2, x27, #64" },
-            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
-            &.{ "  add   x0, sp, #816", "  add   x1, x28, #64", "  mov   x2, x27" },
-            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
-            &.{ "  ldr   x0, [sp, #960]", "  add   x1, x28, #64", "  add   x2, x27, #64" },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            &.{ "  ldr   x0, [sp, #968]", "  mov   x1, x28", "  add   x2, x27, #128" },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-        });
-        const n_step_ops = concat_arrays(&.{
-            build_neon_mul8_ops("sp", 0, "x27", 384, 160),
-            build_neon_mul8_ops("sp", 80, "x27", 464, 448),
-        });
-        const step_interleaved = interleave_ops(s_step_ops, n_step_ops, 5, 3);
+        @setEvalBranchQuota(100_000_000);
+        const f = MontFrame;
+        const leaf_prolog =
+            \\  stp x19, x20, [sp, #-80]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x25, x26, [sp, #48]
+            \\  stp x27, x28, [sp, #64]
+            \\
+        ;
+        const leaf_epilog = std.fmt.comptimePrint("  add sp, sp, #{d}\n", .{f.size}) ++
+            \\  ldp x27, x28, [sp, #64]
+            \\  ldp x25, x26, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #80
+            \\  ret
+            \\
+        ;
 
         break :blk text_section ++
             fn_hdr("nf_bigint_sqr_8", false) ++
@@ -2197,355 +3367,35 @@ const arm64_mont32 = struct {
             \\  ldp x19, x20, [sp], #64
             \\  ret
             \\
-        ++ fn_hdr("nf_bigint_redc_step_fused", false) ++
-            \\  stp x19, x20, [sp, #-96]!
-            \\  stp x21, x22, [sp, #16]
-            \\  stp x23, x24, [sp, #32]
-            \\  stp x25, x26, [sp, #48]
-            \\  stp x27, x28, [sp, #64]
-            \\  stp x29, x30, [sp, #80]
-            \\  sub sp, sp, #1024
-            \\  str x0, [sp, #960]
-            \\  str x1, [sp, #968]
-            \\  str x2, [sp, #976]
-            \\  str x3, [sp, #984]
-            \\  str x4, [sp, #992]
-            \\  mov x27, x4
-            \\  mov x28, x2
-            \\  ldp x0, x1, [x28]
-            \\  ldp x2, x3, [x28, #16]
-            \\  ldp x4, x5, [x28, #32]
-            \\  ldp x6, x7, [x28, #48]
-            \\  ldp x8,  x9,  [x28, #64]
-            \\  ldp x10, x11, [x28, #80]
-            \\  ldp x12, x13, [x28, #96]
-            \\  ldp x14, x15, [x28, #112]
-            \\  adds x0, x0, x8
-            \\  adcs x1, x1, x9
-            \\  adcs x2, x2, x10
-            \\  adcs x3, x3, x11
-            \\  adcs x4, x4, x12
-            \\  adcs x5, x5, x13
-            \\  adcs x6, x6, x14
-            \\  adcs x7, x7, x15
-            \\  cset x19, hs
-            \\  add x20, sp, #896
-            \\  stp x0, x1, [x20]
-            \\  stp x2, x3, [x20, #16]
-            \\  stp x4, x5, [x20, #32]
-            \\  stp x6, x7, [x20, #48]
-            \\  add x20, x28, #64
+        ++ fn_hdr("nf_bigint_mont_redc_tail", false) ++
+            build_redc_tail_asm() ++
+            leaf_epilog ++
+            fn_hdr("nf_bigint_mont_sqr_32", true) ++
+            leaf_prolog ++
+            std.fmt.comptimePrint(
+                "  sub sp, sp, #{d}\n  str x0, [sp, #{d}]\n  str x1, [sp, #{d}]\n",
+                .{ f.size, f.save_out, f.save_a },
+            ) ++
+            \\  mov x28, x1
+            \\  mov x27, x2
             \\
-        ++ gen_unpack_gp("x20", 0, null) ++
-            \\  add x20, sp, #896
+        ++ build_mont_sqr32_asm() ++
+            "  b " ++ sym("nf_bigint_mont_redc_tail") ++ "\n" ++
+            fn_hdr("nf_bigint_mont_mul_32", true) ++
+            leaf_prolog ++
+            std.fmt.comptimePrint(
+                "  sub sp, sp, #{d}\n  str x0, [sp, #{d}]\n",
+                .{ f.size, f.save_out },
+            ) ++
+            std.fmt.comptimePrint(
+                "  str x1, [sp, #{d}]\n  str x2, [sp, #{d}]\n",
+                .{ f.save_a, f.save_b },
+            ) ++
+            \\  mov x28, x1
+            \\  mov x27, x3
             \\
-        ++ gen_unpack_gp("x20", 80, "x19") ++
-            step_interleaved ++
-            \\  ldr x20, [sp, #968]
-            \\  add x20, x20, #128
-            \\
-        ++ gen_repack_abc_fast(160, "x20", null) ++
-            \\  add x20, sp, #160
-            \\
-        ++ gen_repack_abc_fast(448, "x20", "x21") ++
-            \\  ldr x0, [sp, #968]
-            \\  add x1, sp, #160
-            \\  mov x2, x21
-            \\  bl  
-        ++ sym("nf_bigint_combine_16") ++ "\n" ++
-            \\  ldr x19, [sp, #960]
-            \\  ldr x22, [sp, #984]
-            \\  ldp x0, x1, [x22]
-            \\  ldp x2, x3, [x22, #16]
-            \\  ldp x4, x5, [x22, #32]
-            \\  ldp x6, x7, [x22, #48]
-            \\  orr x0, x0, x1
-            \\  orr x2, x2, x3
-            \\  orr x4, x4, x5
-            \\  orr x6, x6, x7
-            \\  orr x0, x0, x2
-            \\  orr x4, x4, x6
-            \\  orr x0, x0, x4
-            \\  ldp x1, x2, [x22, #64]
-            \\  ldp x3, x4, [x22, #80]
-            \\  ldp x5, x6, [x22, #96]
-            \\  ldp x7, x8, [x22, #112]
-            \\  orr x1, x1, x2
-            \\  orr x3, x3, x4
-            \\  orr x5, x5, x6
-            \\  orr x0, x0, x1
-            \\  orr x3, x3, x5
-            \\  orr x0, x0, x3
-            \\  orr x0, x0, x7
-            \\  cmp x0, #0
-            \\  cset x9, ne
-            \\  orr x10, x0, x8
-            \\  cmp x10, #0
-            \\  cset x10, ne
-            \\  neg x11, x8
-            \\  sub x11, x11, x9
-            \\  ldr x12, [x28, #56]
-            \\  ldr x13, [x27, #56]
-            \\  umulh x12, x12, x13
-            \\  ldr x0, [sp, #736]
-            \\  ldr x1, [sp, #816]
-            \\  adds x0, x0, x1
-            \\  adc  x13, xzr, xzr
-            \\  adds x0, x0, x12
-            \\  adc  x13, x13, xzr
-            \\  cmp  x11, x0
-            \\  cset x14, lo
-            \\  add  x13, x13, x14
-            \\  add  x13, x13, x10
-            \\  ldp x0, x1, [x19]
-            \\  ldp x2, x3, [x19, #16]
-            \\  ldp x4, x5, [x19, #32]
-            \\  ldp x6, x7, [x19, #48]
-            \\  adds x0, x0, x13
-            \\  adcs x1, x1, xzr
-            \\  adcs x2, x2, xzr
-            \\  adcs x3, x3, xzr
-            \\  adcs x4, x4, xzr
-            \\  adcs x5, x5, xzr
-            \\  adcs x6, x6, xzr
-            \\  adcs x7, x7, xzr
-            \\  adc  x13, xzr, xzr
-            \\  add x20, sp, #744
-            \\  ldp x8,  x9,  [x20]
-            \\  ldp x10, x11, [x20, #16]
-            \\  ldp x12, x14, [x20, #32]
-            \\  ldp x15, x16, [x20, #48]
-            \\  adds x0, x0, x8
-            \\  adcs x1, x1, x9
-            \\  adcs x2, x2, x10
-            \\  adcs x3, x3, x11
-            \\  adcs x4, x4, x12
-            \\  adcs x5, x5, x14
-            \\  adcs x6, x6, x15
-            \\  adcs x7, x7, x16
-            \\  adc  x13, x13, xzr
-            \\  add x20, sp, #824
-            \\  ldp x8,  x9,  [x20]
-            \\  ldp x10, x11, [x20, #16]
-            \\  ldp x12, x14, [x20, #32]
-            \\  ldp x15, x16, [x20, #48]
-            \\  adds x0, x0, x8
-            \\  adcs x1, x1, x9
-            \\  adcs x2, x2, x10
-            \\  adcs x3, x3, x11
-            \\  adcs x4, x4, x12
-            \\  adcs x5, x5, x14
-            \\  adcs x6, x6, x15
-            \\  adcs x7, x7, x16
-            \\  adc  x13, x13, xzr
-            \\  stp x0, x1, [x19]
-            \\  stp x2, x3, [x19, #16]
-            \\  stp x4, x5, [x19, #32]
-            \\  stp x6, x7, [x19, #48]
-            \\  ldp x0, x1, [x19, #64]
-            \\  ldp x2, x3, [x19, #80]
-            \\  ldp x4, x5, [x19, #96]
-            \\  ldp x6, x7, [x19, #112]
-            \\  adds x0, x0, x13
-            \\  adcs x1, x1, xzr
-            \\  adcs x2, x2, xzr
-            \\  adcs x3, x3, xzr
-            \\  adcs x4, x4, xzr
-            \\  adcs x5, x5, xzr
-            \\  adcs x6, x6, xzr
-            \\  adc  x7, x7, xzr
-            \\  stp x0, x1, [x19, #64]
-            \\  stp x2, x3, [x19, #80]
-            \\  stp x4, x5, [x19, #96]
-            \\  stp x6, x7, [x19, #112]
-            \\  add sp, sp, #1024
-            \\  ldp x29, x30, [sp, #80]
-            \\  ldp x27, x28, [sp, #64]
-            \\  ldp x25, x26, [sp, #48]
-            \\  ldp x23, x24, [sp, #32]
-            \\  ldp x21, x22, [sp, #16]
-            \\  ldp x19, x20, [sp], #96
-            \\  ret
-            \\
-        ++ fn_hdr("nf_bigint_redc_32_hybrid", true) ++
-            \\  stp x19, x20, [sp, #-64]!
-            \\  stp x21, x22, [sp, #16]
-            \\  stp x23, x24, [sp, #32]
-            \\  stp x29, x30, [sp, #48]
-            \\  sub sp, sp, #512
-            \\  mov x19, x0
-            \\  mov x20, x1
-            \\  mov x21, x2
-            \\  mov x0, sp
-            \\  mov x1, x20
-            \\  add x2, x21, #256
-            \\  bl  
-        ++ sym("nf_bigint_mul_low_16") ++ "\n" ++
-            \\  add x0, sp, #128
-            \\  add x1, sp, #256
-            \\  mov x2, sp
-            \\  mov x3, x20
-            \\  mov x4, x21
-            \\  bl  
-        ++ sym("nf_bigint_redc_step_fused") ++ "\n" ++
-            \\  add x3, sp, #256
-            \\  add x4, sp, #128
-            \\  mov x6, #4
-            \\  adds xzr, xzr, xzr
-            \\L_nf_r1_hq:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  ldp x12, x13, [x4], #16
-            \\  ldp x14, x15, [x4], #16
-            \\  adcs x8,  x8,  x12
-            \\  adcs x9,  x9,  x13
-            \\  adcs x10, x10, x14
-            \\  adcs x11, x11, x15
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r1_hq
-            \\  mov x6, #4
-            \\L_nf_r1_hp:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  adcs x8,  x8,  xzr
-            \\  adcs x9,  x9,  xzr
-            \\  adcs x10, x10, xzr
-            \\  adcs x11, x11, xzr
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r1_hp
-            \\  add x3, x20, #128
-            \\  add x4, sp, #256
-            \\  mov x6, #8
-            \\  adds xzr, xzr, xzr
-            \\L_nf_r1_add:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  ldp x12, x13, [x4], #16
-            \\  ldp x14, x15, [x4], #16
-            \\  adcs x8,  x8,  x12
-            \\  adcs x9,  x9,  x13
-            \\  adcs x10, x10, x14
-            \\  adcs x11, x11, x15
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r1_add
-            \\  mov x6, #4
-            \\L_nf_r1_prop:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  adcs x8,  x8,  xzr
-            \\  adcs x9,  x9,  xzr
-            \\  adcs x10, x10, xzr
-            \\  adcs x11, x11, xzr
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r1_prop
-            \\  adc x23, xzr, xzr
-            \\  mov x0, sp
-            \\  add x1, x20, #128
-            \\  add x2, x21, #256
-            \\  bl  
-        ++ sym("nf_bigint_mul_low_16") ++ "\n" ++
-            \\  add x0, sp, #128
-            \\  add x1, sp, #256
-            \\  mov x2, sp
-            \\  add x3, x20, #128
-            \\  mov x4, x21
-            \\  bl  
-        ++ sym("nf_bigint_redc_step_fused") ++ "\n" ++
-            \\  add x3, sp, #256
-            \\  add x4, sp, #128
-            \\  mov x6, #4
-            \\  adds xzr, xzr, xzr
-            \\L_nf_r2_hq:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  ldp x12, x13, [x4], #16
-            \\  ldp x14, x15, [x4], #16
-            \\  adcs x8,  x8,  x12
-            \\  adcs x9,  x9,  x13
-            \\  adcs x10, x10, x14
-            \\  adcs x11, x11, x15
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r2_hq
-            \\  mov x6, #4
-            \\L_nf_r2_hp:
-            \\  ldp x8,  x9,  [x3]
-            \\  ldp x10, x11, [x3, #16]
-            \\  adcs x8,  x8,  xzr
-            \\  adcs x9,  x9,  xzr
-            \\  adcs x10, x10, xzr
-            \\  adcs x11, x11, xzr
-            \\  stp x8,  x9,  [x3], #16
-            \\  stp x10, x11, [x3], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r2_hp
-            \\  add x3, x20, #256
-            \\  add x4, sp, #256
-            \\  mov x5, x19
-            \\  mov x6, #8
-            \\  adds xzr, xzr, xzr
-            \\L_nf_r2_add:
-            \\  ldp x8,  x9,  [x3], #16
-            \\  ldp x10, x11, [x3], #16
-            \\  ldp x12, x13, [x4], #16
-            \\  ldp x14, x15, [x4], #16
-            \\  adcs x8,  x8,  x12
-            \\  adcs x9,  x9,  x13
-            \\  adcs x10, x10, x14
-            \\  adcs x11, x11, x15
-            \\  stp x8,  x9,  [x5], #16
-            \\  stp x10, x11, [x5], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r2_add
-            \\  adc x23, x23, xzr
-            \\  mov x3, x19
-            \\  mov x4, x21
-            \\  mov x5, sp
-            \\  mov x6, #8
-            \\  subs xzr, xzr, xzr
-            \\L_nf_r2_sub:
-            \\  ldp x8,  x9,  [x3], #16
-            \\  ldp x10, x11, [x3], #16
-            \\  ldp x12, x13, [x4], #16
-            \\  ldp x14, x15, [x4], #16
-            \\  sbcs x8,  x8,  x12
-            \\  sbcs x9,  x9,  x13
-            \\  sbcs x10, x10, x14
-            \\  sbcs x11, x11, x15
-            \\  stp x8,  x9,  [x5], #16
-            \\  stp x10, x11, [x5], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r2_sub
-            \\  sbcs xzr, x23, xzr
-            \\  b.lo L_nf_r2_done
-            \\  mov x3, sp
-            \\  mov x4, x19
-            \\  mov x6, #8
-            \\L_nf_r2_cp:
-            \\  ldp x8,  x9,  [x3], #16
-            \\  ldp x10, x11, [x3], #16
-            \\  stp x8,  x9,  [x4], #16
-            \\  stp x10, x11, [x4], #16
-            \\  sub x6, x6, #1
-            \\  cbnz x6, L_nf_r2_cp
-            \\L_nf_r2_done:
-            \\  add sp, sp, #512
-            \\  ldp x29, x30, [sp, #48]
-            \\  ldp x23, x24, [sp, #32]
-            \\  ldp x21, x22, [sp, #16]
-            \\  ldp x19, x20, [sp], #64
-            \\  ret
-            \\
-        ;
+        ++ build_mont_mul32_asm() ++
+            "  b " ++ sym("nf_bigint_mont_redc_tail") ++ "\n";
     };
 };
 
@@ -2948,6 +3798,14 @@ test "bigint: arm64 32-limb Montgomery context matches reference" {
         ctx.mont_mul(&got_mul, &got_mul, &b);
         montgomery_mul(&want_mul, &a, &b, &m, constant, &scratch);
         try testing.expectEqualSlices(Limb, &want_mul, &got_mul);
+
+        var got_mul_b: [32]Limb = b;
+        ctx.mont_mul(&got_mul_b, &a, &got_mul_b);
+        try testing.expectEqualSlices(Limb, &want_mul, &got_mul_b);
+
+        var got_mul_self: [32]Limb = undefined;
+        ctx.mont_mul(&got_mul_self, &a, &a);
+        try testing.expectEqualSlices(Limb, &want_sqr, &got_mul_self);
 
         var one: [32]Limb = @splat(0);
         one[0] = 1;
