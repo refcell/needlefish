@@ -361,6 +361,82 @@ fn window_for_32(bits: u64) u6 {
     return window_for(bits);
 }
 
+/// Scans the sliding-window decomposition of `exponent` and returns a 32-bit mask of which
+/// odd powers `2 * idx + 1` appear at least once.
+fn used_windows_32(exponent: Padded, bits: u64, window: u6) u32 {
+    assert(bits > 0 and exponent.bit(bits - 1));
+    assert(window >= 1 and window <= 6);
+    var mask: u32 = 0;
+    var end = bits;
+    while (end > 0) {
+        const top = end - 1;
+        if (!exponent.bit(top)) {
+            end -= 1;
+            continue;
+        }
+        var low: u64 = if (top + 1 >= window) top + 1 - window else 0;
+        while (!exponent.bit(low)) low += 1;
+        var value: usize = 0;
+        var cursor = top + 1;
+        while (cursor > low) {
+            cursor -= 1;
+            value = (value << 1) | @intFromBool(exponent.bit(cursor));
+        }
+        assert(value & 1 == 1 and value < (@as(usize, 1) << window));
+        mask |= @as(u32, 1) << @intCast(value >> 1);
+        end = low;
+    }
+    assert(mask != 0);
+    return mask;
+}
+
+/// Populates every entry of `table` marked in `used_mask` (with `table[0] = base_mont` already
+/// initialized). Sparse exponents compute only the used odd powers via binary powers of `base`;
+/// dense exponents use a sequential `base^2` chain up to the highest used odd index.
+fn populate_table_32(
+    table: *[32][32]Limb,
+    used_mask: u32,
+    ctx: *const bigint.MontgomeryCtx32,
+) void {
+    assert(used_mask != 0);
+    if (used_mask == 1) return;
+    const max_idx: usize = 31 - @clz(used_mask);
+    assert(max_idx > 0 and max_idx < 32);
+    if (@popCount(used_mask) <= 4) {
+        var pow2: [6][32]Limb = undefined;
+        pow2[0] = table[0];
+        const max_val = 2 * max_idx + 1;
+        var max_bit: usize = 0;
+        while ((@as(usize, 1) << @intCast(max_bit + 1)) <= max_val) : (max_bit += 1) {
+            ctx.mont_sqr(&pow2[max_bit + 1], &pow2[max_bit]);
+        }
+        var have: u32 = 1;
+        var idx: usize = max_idx + 1;
+        while (idx > 1) {
+            idx -= 1;
+            const bit_idx = @as(u32, 1) << @intCast(idx);
+            if ((used_mask & bit_idx) == 0 or (have & bit_idx) != 0) continue;
+            const val = 2 * idx + 1;
+            var cur = table[0];
+            var cur_val: usize = 1;
+            for (1..max_bit + 1) |b| {
+                if (((val >> @intCast(b)) & 1) == 0) continue;
+                ctx.mont_mul(&cur, &cur, &pow2[b]);
+                cur_val |= @as(usize, 1) << @intCast(b);
+                table[cur_val >> 1] = cur;
+                have |= @as(u32, 1) << @intCast(cur_val >> 1);
+            }
+        }
+        assert((have & used_mask) == used_mask);
+        return;
+    }
+    var squared: [32]Limb = undefined;
+    ctx.mont_sqr(&squared, &table[0]);
+    for (1..max_idx + 1) |index| {
+        ctx.mont_mul(&table[index], &table[index - 1], &squared);
+    }
+}
+
 /// Dedicated 32-limb (2048-bit) odd-modulus path using the AArch64 fused Montgomery context
 /// and up to 6-bit sliding window (8 KiB stack table, keeping `workspace_limbs` unchanged).
 fn pow_odd_32(
@@ -378,11 +454,8 @@ fn pow_odd_32(
     const bits = exponent.bit_length();
     const window = window_for_32(bits);
     if (window > 1) {
-        var squared: [32]Limb = undefined;
-        ctx.mont_sqr(&squared, &table[0]);
-        for (1..(@as(usize, 1) << (window - 1))) |index| {
-            ctx.mont_mul(&table[index], &table[index - 1], &squared);
-        }
+        const used_mask = used_windows_32(exponent, bits, window);
+        populate_table_32(&table, used_mask, &ctx);
     }
     var acc: [32]Limb = undefined;
     exponentiate_32(&acc, &table, exponent, bits, window, &ctx);
@@ -402,11 +475,12 @@ fn exponentiate_32(
     assert(window >= 1 and window <= 6);
     var started = false;
     var end = bits;
+    var pending_sqrs: usize = 0;
     while (end > 0) {
         const top = end - 1;
         if (!exponent.bit(top)) {
             assert(started);
-            ctx.mont_sqr(acc, acc);
+            pending_sqrs += 1;
             end -= 1;
             continue;
         }
@@ -421,7 +495,9 @@ fn exponentiate_32(
         assert(value & 1 == 1 and value < (@as(usize, 1) << window));
         const entry = &table[value >> 1];
         if (started) {
-            for (0..top - low + 1) |_| ctx.mont_sqr(acc, acc);
+            const sqrs = pending_sqrs + @as(usize, @intCast(top - low + 1));
+            pending_sqrs = 0;
+            ctx.mont_sqr_n(acc, acc, sqrs);
             ctx.mont_mul(acc, acc, entry);
         } else {
             acc.* = entry.*;
@@ -429,6 +505,7 @@ fn exponentiate_32(
         }
         end = low;
     }
+    if (pending_sqrs > 0) ctx.mont_sqr_n(acc, acc, pending_sqrs);
     assert(started);
 }
 

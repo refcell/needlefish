@@ -629,6 +629,7 @@ fn sqr_wide_32(a: *const [32]Limb) [64]Limb {
 pub const MontgomeryCtx32 = extern struct {
     m: [32]Limb,
     mu16: [16]Limb,
+    m1_r29: [20]u32,
     m2_r29: [20]u32,
     m3_r29: [20]u32,
     mu0_r29: [20]u32,
@@ -637,11 +638,12 @@ pub const MontgomeryCtx32 = extern struct {
     comptime {
         assert(@offsetOf(MontgomeryCtx32, "m") == 0);
         assert(@offsetOf(MontgomeryCtx32, "mu16") == 256);
-        assert(@offsetOf(MontgomeryCtx32, "m2_r29") == 384);
-        assert(@offsetOf(MontgomeryCtx32, "m3_r29") == 464);
-        assert(@offsetOf(MontgomeryCtx32, "mu0_r29") == 544);
-        assert(@offsetOf(MontgomeryCtx32, "mu1_r29") == 624);
-        assert(@sizeOf(MontgomeryCtx32) == 704);
+        assert(@offsetOf(MontgomeryCtx32, "m1_r29") == 384);
+        assert(@offsetOf(MontgomeryCtx32, "m2_r29") == 464);
+        assert(@offsetOf(MontgomeryCtx32, "m3_r29") == 544);
+        assert(@offsetOf(MontgomeryCtx32, "mu0_r29") == 624);
+        assert(@offsetOf(MontgomeryCtx32, "mu1_r29") == 704);
+        assert(@sizeOf(MontgomeryCtx32) == 784);
     }
 
     pub fn init(m: *const [32]Limb) MontgomeryCtx32 {
@@ -676,6 +678,7 @@ pub const MontgomeryCtx32 = extern struct {
             borrow = @as(u64, d1[1]) + d2[1];
         }
         assert(m[0] *% ctx.mu16[0] == std.math.maxInt(Limb));
+        unpack_8_to_r29(&ctx.m1_r29, m[8..16], 0);
 
         unpack_8_to_r29(&ctx.m2_r29, m[16..24], 0);
         unpack_8_to_r29(&ctx.m3_r29, m[24..32], 0);
@@ -686,9 +689,20 @@ pub const MontgomeryCtx32 = extern struct {
 
     /// out = a * a * 2^-2048 mod m. `out` may alias `a`.
     pub fn mont_sqr(self: *const MontgomeryCtx32, out: *[32]Limb, a: *const [32]Limb) void {
+        self.mont_sqr_n(out, a, 1);
+    }
+
+    /// Repeated Montgomery squaring (`count >= 1`): out = a^(2^count) * R^(1 - 2^count) mod m.
+    /// `out` may alias `a`.
+    pub fn mont_sqr_n(
+        self: *const MontgomeryCtx32,
+        out: *[32]Limb,
+        a: *const [32]Limb,
+        count: usize,
+    ) void {
         assert(has_arm64_mont32);
-        assert(compare(a, &self.m) == .lt);
-        arm64_mont32.mont_sqr_32(out, a, self);
+        assert(count > 0 and compare(a, &self.m) == .lt);
+        arm64_mont32.mont_sqr_n_32(out, a, self, count);
         assert(compare(out, &self.m) == .lt);
     }
 
@@ -762,10 +776,11 @@ const arm64_mont32 = struct {
         a: *const [32]Limb,
         b: *const [32]Limb,
     ) callconv(.c) void;
-    extern fn nf_bigint_mont_sqr_32(
+    extern fn nf_bigint_mont_sqr_n_32(
         out: *[32]Limb,
         a: *const [32]Limb,
         ctx: *const MontgomeryCtx32,
+        count: usize,
     ) callconv(.c) void;
     extern fn nf_bigint_mont_mul_32(
         out: *[32]Limb,
@@ -789,8 +804,13 @@ const arm64_mont32 = struct {
     fn mul_32(out: *[64]Limb, a: *const [32]Limb, b: *const [32]Limb) void {
         if (comptime has_arm64_mont32) nf_bigint_mul_32(out, a, b) else unreachable;
     }
-    fn mont_sqr_32(out: *[32]Limb, a: *const [32]Limb, ctx: *const MontgomeryCtx32) void {
-        if (comptime has_arm64_mont32) nf_bigint_mont_sqr_32(out, a, ctx) else unreachable;
+    fn mont_sqr_n_32(
+        out: *[32]Limb,
+        a: *const [32]Limb,
+        ctx: *const MontgomeryCtx32,
+        count: usize,
+    ) void {
+        if (comptime has_arm64_mont32) nf_bigint_mont_sqr_n_32(out, a, ctx, count) else unreachable;
     }
     fn mont_mul_32(
         out: *[32]Limb,
@@ -1132,8 +1152,12 @@ const arm64_mont32 = struct {
         const save_out: usize = 4032;
         const save_a: usize = 4040;
         const save_b: usize = 4048;
+        const save_cnt: usize = 4056;
         const size: usize = 4064;
+        const diff_buf: usize = 4064;
+        const extra_size: usize = 256;
 
+        const c_p: usize = scal + 0;
         const c1: usize = scal + 8;
         const c16: usize = scal + 16;
         const k8: usize = scal + 24;
@@ -1143,13 +1167,11 @@ const arm64_mont32 = struct {
         const step2_c: usize = scal + 56;
         const sa_lo: usize = scal + 64;
         const sb_lo: usize = scal + 72;
-        const sa_hi: usize = scal + 80;
-        const sb_hi: usize = scal + 88;
         const sa_32: usize = scal + 96;
         const sb_32: usize = scal + 104;
-        const sd_a: usize = scal + 112;
-        const sd_b: usize = scal + 120;
+        const b_sub: usize = scal + 64;
 
+        const ctx_m1: usize = @offsetOf(MontgomeryCtx32, "m1_r29");
         const ctx_m2: usize = @offsetOf(MontgomeryCtx32, "m2_r29");
         const ctx_m3: usize = @offsetOf(MontgomeryCtx32, "m3_r29");
         const ctx_mu0: usize = @offsetOf(MontgomeryCtx32, "mu0_r29");
@@ -1726,127 +1748,116 @@ const arm64_mont32 = struct {
         }
     }
 
-    fn emit_neon_sqr_even(
-        ops: *[300][]const u8,
-        n: *usize,
-        e_off: usize,
-        w: *[9][]const u8,
-        q: *[9][]const u8,
-    ) void {
-        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
-        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
-        comptime var ev_init: [17]bool = @splat(false);
-        inline for (0..8) |r| {
-            const j = 2 * r;
-            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ j / 4, j % 4 });
-            const base_idx = 2 * r + 1;
-            inline for (r + 1..9) |p| {
-                const idx = r + p;
-                const slot = idx - base_idx;
-                const mnem = if (!ev_init[idx])
-                    (if (a_hi[p]) "umull2" else "umull ")
-                else
-                    (if (a_hi[p]) "umlal2" else "umlal ");
-                const suf = if (a_hi[p]) ".4s" else ".2s";
-                ops[n.*] = "  " ++ mnem ++ " " ++ w[slot] ++ ".2d, " ++
-                    a_vec[p] ++ suf ++ ", " ++ b_v;
-                n.* += 1;
-                ev_init[idx] = true;
-            }
-            ops[n.*] = std.fmt.comptimePrint(
-                "  str   {s}, [sp, #{d}]",
-                .{ q[0], e_off + base_idx * 16 },
-            );
-            n.* += 1;
-            if (base_idx + 1 <= 15) {
-                ops[n.*] = std.fmt.comptimePrint(
-                    "  str   {s}, [sp, #{d}]",
-                    .{ q[1], e_off + (base_idx + 1) * 16 },
-                );
-                n.* += 1;
-            }
-            rotate_ring(2, w, q);
-        }
-    }
-
-    const neon_d_vec = [9][]const u8{
-        "v16", "v16", "v17", "v17", "v18", "v18", "v19", "v19", "v20",
+    const neon_a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+    const neon_d_vec = [9][]const u8{ "v5", "v5", "v6", "v6", "v7", "v7", "v8", "v8", "v9" };
+    const neon_a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+    const neon_ew_init = [9][]const u8{
+        "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
+    };
+    const neon_eq_init = [9][]const u8{
+        "q10", "q11", "q12", "q13", "q14", "q15", "q16", "q17", "q18",
+    };
+    const neon_ow_init = [9][]const u8{
+        "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+    };
+    const neon_oq_init = [9][]const u8{
+        "q19", "q20", "q21", "q22", "q23", "q24", "q25", "q26", "q27",
     };
 
-    fn emit_neon_sqr_odd(
-        ops: *[300][]const u8,
+    fn emit_zs_sqr18_row(
+        ops: *[260][]const u8,
         n: *usize,
         e_off: usize,
-        w: *[9][]const u8,
-        q: *[9][]const u8,
+        ew: *[9][]const u8,
+        eq: *[9][]const u8,
+        ow: *[9][]const u8,
+        oq: *[9][]const u8,
+        ev_init: *[17]bool,
+        od_init: *[17]bool,
+        comptime r: usize,
     ) void {
-        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
-        const d_vec = neon_d_vec;
-        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
-        comptime var od_init: [17]bool = @splat(false);
-        ops[n.*] = "  movi  v30.2d, #0";
-        n.* += 1;
-        inline for (0..18) |idx| {
-            if (idx >= 1 and idx % 2 == 1 and idx <= 15) {
-                const r = (idx - 1) / 2;
-                const j = 2 * r + 1;
-                const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ j / 4, j % 4 });
-                inline for (r + 1..9) |p| {
-                    const oidx = r + p;
-                    const slot = oidx - (2 * r + 1);
-                    const mnem = if (!od_init[oidx])
-                        (if (a_hi[p]) "umull2" else "umull ")
-                    else
-                        (if (a_hi[p]) "umlal2" else "umlal ");
-                    const suf = if (a_hi[p]) ".4s" else ".2s";
-                    const dst = w[slot] ++ ".2d, " ++ a_vec[p] ++ suf;
-                    ops[n.*] = "  " ++ mnem ++ " " ++ dst ++ ", " ++ b_v;
-                    n.* += 1;
-                    od_init[oidx] = true;
-                }
-            }
-            const pr = idx / 2;
-            if (idx % 2 == 0) {
-                const suf = if (a_hi[pr]) ".4s" else ".2s";
-                const um = if (a_hi[pr]) "umull2" else "umull ";
-                const aj = std.fmt.comptimePrint("v{d}.s[{d}]", .{ (2 * pr) / 4, (2 * pr) % 4 });
-                ops[n.*] = "  " ++ um ++ " v7.2d, " ++ a_vec[pr] ++ suf ++ ", " ++ a_vec[pr] ++ suf;
-                ops[n.* + 1] = "  " ++ um ++ " v6.2d, " ++ d_vec[pr] ++ suf ++ ", " ++ aj;
-                ops[n.* + 2] = "  ins   v6.d[0], v7.d[0]";
-                n.* += 3;
-            } else {
-                ops[n.*] = "  movi  v6.2d, #0";
-                ops[n.* + 1] = "  ext   v6.16b, v7.16b, v6.16b, #8";
-                n.* += 2;
-            }
-            if (idx == 0 or idx == 17) {
-                ops[n.*] = std.fmt.comptimePrint("  str   q6, [sp, #{d}]", .{e_off + idx * 16});
-                n.* += 1;
-            } else if (idx <= 15) {
-                const cur_w = if (idx % 2 == 1) w[0] else w[1];
-                ops[n.*] = "  ext   v31.16b, v30.16b, " ++ cur_w ++ ".16b, #8";
-                ops[n.* + 1] = "  mov   v30.16b, " ++ cur_w ++ ".16b";
-                ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + idx * 16});
-                ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
-                ops[n.* + 4] = "  add   v5.2d, v5.2d, v5.2d";
-                ops[n.* + 5] = "  add   v5.2d, v5.2d, v6.2d";
-                ops[n.* + 6] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + idx * 16});
-                n.* += 7;
-                if (idx % 2 == 0) rotate_ring(2, w, q);
-            } else {
-                ops[n.*] = "  movi  v31.2d, #0";
-                ops[n.* + 1] = "  ext   v5.16b, v30.16b, v31.16b, #8";
-                ops[n.* + 2] = "  add   v5.2d, v5.2d, v5.2d";
-                ops[n.* + 3] = "  add   v5.2d, v5.2d, v6.2d";
-                ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + 256});
-                n.* += 5;
-            }
+        const be = std.fmt.comptimePrint("v{d}.s[{d}]", .{ (2 * r) / 4, (2 * r) % 4 });
+        const bo = std.fmt.comptimePrint("v{d}.s[{d}]", .{ (2 * r + 1) / 4, (2 * r + 1) % 4 });
+        const base_idx = 2 * r + 1;
+        inline for (r + 1..9) |p| {
+            const idx = r + p;
+            const slot = idx - base_idx;
+            const mne = if (!ev_init[idx])
+                (if (neon_a_hi[p]) "umull2" else "umull ")
+            else
+                (if (neon_a_hi[p]) "umlal2" else "umlal ");
+            const mno = if (!od_init[idx])
+                (if (neon_a_hi[p]) "umull2" else "umull ")
+            else
+                (if (neon_a_hi[p]) "umlal2" else "umlal ");
+            const sf = if (neon_a_hi[p]) ".4s" else ".2s";
+            ops[n.*] = "  " ++ mne ++ " " ++ ew[slot] ++ ".2d, " ++
+                neon_a_vec[p] ++ sf ++ ", " ++ be;
+            ops[n.* + 1] = "  " ++ mno ++ " " ++ ow[slot] ++ ".2d, " ++
+                neon_a_vec[p] ++ sf ++ ", " ++ bo;
+            n.* += 2;
+            ev_init[idx] = true;
+            od_init[idx] = true;
+        }
+        ops[n.*] = "  movi  v29.2d, #0";
+        ops[n.* + 1] = "  ext   v29.16b, v30.16b, v29.16b, #8";
+        ops[n.* + 2] = "  ext   v31.16b, v28.16b, " ++ ow[0] ++ ".16b, #8";
+        ops[n.* + 3] = "  mov   v28.16b, " ++ ow[0] ++ ".16b";
+        ops[n.* + 4] = "  add   " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d, v31.2d";
+        ops[n.* + 5] = "  add   " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d";
+        ops[n.* + 6] = "  add   " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d, v29.2d";
+        ops[n.* + 7] = std.fmt.comptimePrint(
+            "  str   {s}, [sp, #{d}]",
+            .{ eq[0], e_off + base_idx * 16 },
+        );
+        n.* += 8;
+        emit_zs_sqr18_diag(ops, n, e_off, ew, eq, ow, base_idx, r + 1);
+        rotate_ring(2, ew, eq);
+        rotate_ring(2, ow, oq);
+    }
+
+    fn emit_zs_sqr18_diag(
+        ops: *[260][]const u8,
+        n: *usize,
+        e_off: usize,
+        ew: *[9][]const u8,
+        eq: *[9][]const u8,
+        ow: *[9][]const u8,
+        comptime base_idx: usize,
+        comptime pr: usize,
+    ) void {
+        const sf = if (neon_a_hi[pr]) ".4s" else ".2s";
+        const um = if (neon_a_hi[pr]) "umull2" else "umull ";
+        const aj = std.fmt.comptimePrint("v{d}.s[{d}]", .{ (2 * pr) / 4, (2 * pr) % 4 });
+        ops[n.*] = "  " ++ um ++ " v30.2d, " ++
+            neon_a_vec[pr] ++ sf ++ ", " ++ neon_a_vec[pr] ++ sf;
+        ops[n.* + 1] = "  " ++ um ++ " v29.2d, " ++ neon_d_vec[pr] ++ sf ++ ", " ++ aj;
+        ops[n.* + 2] = "  ins   v29.d[0], v30.d[0]";
+        n.* += 3;
+        if (base_idx + 1 <= 15) {
+            ops[n.*] = "  ext   v31.16b, v28.16b, " ++ ow[1] ++ ".16b, #8";
+            ops[n.* + 1] = "  mov   v28.16b, " ++ ow[1] ++ ".16b";
+            ops[n.* + 2] = "  add   " ++ ew[1] ++ ".2d, " ++ ew[1] ++ ".2d, v31.2d";
+            ops[n.* + 3] = "  add   " ++ ew[1] ++ ".2d, " ++ ew[1] ++ ".2d, " ++ ew[1] ++ ".2d";
+            ops[n.* + 4] = "  add   " ++ ew[1] ++ ".2d, " ++ ew[1] ++ ".2d, v29.2d";
+            ops[n.* + 5] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ eq[1], e_off + (base_idx + 1) * 16 },
+            );
+            n.* += 6;
+        } else {
+            ops[n.*] = "  movi  v31.2d, #0";
+            ops[n.* + 1] = "  ext   v31.16b, v28.16b, v31.16b, #8";
+            ops[n.* + 2] = "  add   v31.2d, v31.2d, v31.2d";
+            ops[n.* + 3] = "  add   v31.2d, v31.2d, v29.2d";
+            ops[n.* + 4] = std.fmt.comptimePrint("  str   q31, [sp, #{d}]", .{e_off + 256});
+            n.* += 5;
         }
     }
 
-    fn build_neon_sqr18_ops(e_off: usize, a_off: usize) []const []const u8 {
-        @setEvalBranchQuota(1_000_000);
-        comptime var ops: [300][]const u8 = undefined;
+    fn build_zs_sqr18_ops(e_off: usize, a_off: usize) []const []const u8 {
+        @setEvalBranchQuota(2_000_000);
+        comptime var ops: [260][]const u8 = undefined;
         comptime var n: usize = 0;
         inline for (0..5) |i| {
             ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
@@ -1854,135 +1865,40 @@ const arm64_mont32 = struct {
         inline for (0..5) |i| {
             ops[n + 5 + i] = std.fmt.comptimePrint(
                 "  add   v{d}.4s, v{d}.4s, v{d}.4s",
-                .{ 16 + i, i, i },
+                .{ 5 + i, i, i },
             );
         }
-        n += 10;
-        comptime var w = [9][]const u8{
-            "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
-        };
-        comptime var q = [9][]const u8{
-            "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29",
-        };
-        emit_neon_sqr_even(&ops, &n, e_off, &w, &q);
-        emit_neon_sqr_odd(&ops, &n, e_off, &w, &q);
+        ops[n + 10] = "  movi  v28.2d, #0";
+        ops[n + 11] = "  umull v30.2d, v0.2s, v0.2s";
+        ops[n + 12] = "  umull v29.2d, v5.2s, v0.s[0]";
+        ops[n + 13] = "  ins   v29.d[0], v30.d[0]";
+        ops[n + 14] = std.fmt.comptimePrint("  str   q29, [sp, #{d}]", .{e_off});
+        n += 15;
+        comptime var ew = neon_ew_init;
+        comptime var eq = neon_eq_init;
+        comptime var ow = neon_ow_init;
+        comptime var oq = neon_oq_init;
+        comptime var ev_init: [17]bool = @splat(false);
+        comptime var od_init: [17]bool = @splat(false);
+        inline for (0..8) |r| {
+            emit_zs_sqr18_row(&ops, &n, e_off, &ew, &eq, &ow, &oq, &ev_init, &od_init, r);
+        }
+        ops[n] = "  movi  v29.2d, #0";
+        ops[n + 1] = "  ext   v29.16b, v30.16b, v29.16b, #8";
+        ops[n + 2] = std.fmt.comptimePrint("  str   q29, [sp, #{d}]", .{e_off + 272});
+        n += 3;
         const res = ops[0..n].*;
         return &res;
     }
 
-    fn emit_neon_mul_pass0(
-        ops: *[450][]const u8,
-        n: *usize,
-        e_off: usize,
-        w: *[9][]const u8,
-        q: *[9][]const u8,
-        comptime acc: bool,
-    ) void {
-        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
-        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
-        inline for (0..9) |r| {
-            const j = 2 * r;
-            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
-            inline for (0..9) |p| {
-                const mnem = if (r == 0 or p == 8)
-                    (if (a_hi[p]) "umull2" else "umull ")
-                else
-                    (if (a_hi[p]) "umlal2" else "umlal ");
-                const suf = if (a_hi[p]) ".4s" else ".2s";
-                ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
-                n.* += 1;
-            }
-            const off = e_off + r * 16;
-            if (acc) {
-                ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-                ops[n.* + 1] = "  add   v5.2d, v5.2d, " ++ w[0] ++ ".2d";
-                ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
-                n.* += 3;
-            } else {
-                ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[0], off });
-                n.* += 1;
-            }
-            rotate_ring(1, w, q);
-        }
-        inline for (0..8) |k| {
-            const off = e_off + (9 + k) * 16;
-            if (acc) {
-                ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-                ops[n.* + 1] = "  add   v5.2d, v5.2d, " ++ w[k] ++ ".2d";
-                ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
-                n.* += 3;
-            } else {
-                ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[k], off });
-                n.* += 1;
-            }
-        }
-    }
-
-    fn emit_neon_mul_pass1(
-        ops: *[450][]const u8,
-        n: *usize,
-        e_off: usize,
-        w: *[9][]const u8,
-        q: *[9][]const u8,
-        comptime acc: bool,
-    ) void {
-        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
-        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
-        ops[n.*] = "  movi  v30.2d, #0";
-        n.* += 1;
-        inline for (0..9) |r| {
-            const j = 2 * r + 1;
-            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
-            inline for (0..9) |p| {
-                const mnem = if (r == 0 or p == 8)
-                    (if (a_hi[p]) "umull2" else "umull ")
-                else
-                    (if (a_hi[p]) "umlal2" else "umlal ");
-                const suf = if (a_hi[p]) ".4s" else ".2s";
-                ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
-                n.* += 1;
-            }
-            const off = e_off + r * 16;
-            ops[n.*] = "  ext   v31.16b, v30.16b, " ++ w[0] ++ ".16b, #8";
-            ops[n.* + 1] = "  mov   v30.16b, " ++ w[0] ++ ".16b";
-            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-            ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
-            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
-            n.* += 5;
-            rotate_ring(1, w, q);
-        }
-        inline for (0..8) |k| {
-            const off = e_off + (9 + k) * 16;
-            ops[n.*] = "  ext   v31.16b, v30.16b, " ++ w[k] ++ ".16b, #8";
-            ops[n.* + 1] = "  mov   v30.16b, " ++ w[k] ++ ".16b";
-            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-            ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
-            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
-            n.* += 5;
-        }
-        ops[n.*] = "  movi  v31.2d, #0";
-        ops[n.* + 1] = "  ext   v31.16b, v30.16b, v31.16b, #8";
-        n.* += 2;
-        if (acc) {
-            ops[n.*] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + 272});
-            ops[n.* + 1] = "  add   v5.2d, v5.2d, v31.2d";
-            ops[n.* + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + 272});
-            n.* += 3;
-        } else {
-            ops[n.*] = std.fmt.comptimePrint("  str   q31, [sp, #{d}]", .{e_off + 272});
-            n.* += 1;
-        }
-    }
-
-    fn build_neon_mul18_ops(
+    fn build_zs_mul18_ops(
         e_off: usize,
         a_off: usize,
         b_base: []const u8,
         b_off: usize,
-        comptime acc: bool,
     ) []const []const u8 {
-        @setEvalBranchQuota(1_000_000);
-        comptime var ops: [450][]const u8 = undefined;
+        @setEvalBranchQuota(2_000_000);
+        comptime var ops: [320][]const u8 = undefined;
         comptime var n: usize = 0;
         inline for (0..5) |i| {
             ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
@@ -1990,93 +1906,253 @@ const arm64_mont32 = struct {
         inline for (0..5) |i| {
             ops[n + 5 + i] = std.fmt.comptimePrint(
                 "  ldr   q{d}, [{s}, #{d}]",
-                .{ 16 + i, b_base, b_off + i * 16 },
+                .{ 5 + i, b_base, b_off + i * 16 },
             );
         }
-        n += 10;
-        comptime var w = [9][]const u8{
-            "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
-        };
-        comptime var q = [9][]const u8{
-            "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29",
-        };
-        emit_neon_mul_pass0(&ops, &n, e_off, &w, &q, acc);
-        emit_neon_mul_pass1(&ops, &n, e_off, &w, &q, acc);
+        ops[n + 10] = "  movi  v28.2d, #0";
+        n += 11;
+        comptime var ew = neon_ew_init;
+        comptime var eq = neon_eq_init;
+        comptime var ow = neon_ow_init;
+        comptime var oq = neon_oq_init;
+        inline for (0..9) |r| {
+            const be = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 5 + (2 * r) / 4, (2 * r) % 4 });
+            const bo = std.fmt.comptimePrint(
+                "v{d}.s[{d}]",
+                .{ 5 + (2 * r + 1) / 4, (2 * r + 1) % 4 },
+            );
+            inline for (0..9) |p| {
+                const mn = if (r == 0 or p == 8)
+                    (if (neon_a_hi[p]) "umull2" else "umull ")
+                else
+                    (if (neon_a_hi[p]) "umlal2" else "umlal ");
+                const sf = if (neon_a_hi[p]) ".4s" else ".2s";
+                ops[n] = "  " ++ mn ++ " " ++ ew[p] ++ ".2d, " ++ neon_a_vec[p] ++ sf ++ ", " ++ be;
+                ops[n + 1] = "  " ++ mn ++ " " ++ ow[p] ++ ".2d, " ++
+                    neon_a_vec[p] ++ sf ++ ", " ++ bo;
+                n += 2;
+            }
+            ops[n] = "  ext   v29.16b, v28.16b, " ++ ow[0] ++ ".16b, #8";
+            ops[n + 1] = "  mov   v28.16b, " ++ ow[0] ++ ".16b";
+            ops[n + 2] = "  add   " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d, v29.2d";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ eq[0], e_off + r * 16 },
+            );
+            n += 4;
+            rotate_ring(1, &ew, &eq);
+            rotate_ring(1, &ow, &oq);
+        }
+        emit_zs_mul18_tail(&ops, &n, e_off, ew, eq, ow, "v29", "q29");
         const res = ops[0..n].*;
         return &res;
     }
 
-    fn emit_neon_mul_low18_pass(
-        ops: *[250][]const u8,
+    fn emit_zs_mul18_tail(
+        ops: anytype,
         n: *usize,
-        comptime odd: bool,
+        e_off: usize,
+        ew: [9][]const u8,
+        eq: [9][]const u8,
+        ow: [9][]const u8,
+        tmp_v: []const u8,
+        tmp_q: []const u8,
     ) void {
-        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
-        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
-        const w = [9][]const u8{ "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29" };
-        inline for (0..9) |r| {
-            const j = 2 * r + @as(usize, @intFromBool(odd));
-            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
-            inline for (0..9 - r) |p| {
-                const col = r + p;
-                const mnem = if (r == 0)
-                    (if (a_hi[p]) "umull2" else "umull ")
-                else
-                    (if (a_hi[p]) "umlal2" else "umlal ");
-                const suf = if (a_hi[p]) ".4s" else ".2s";
-                ops[n.*] = "  " ++ mnem ++ " " ++ w[col] ++ ".2d, " ++
-                    a_vec[p] ++ suf ++ ", " ++ b_v;
-                n.* += 1;
-            }
+        inline for (0..8) |k| {
+            ops[n.*] = "  ext   " ++ tmp_v ++ ".16b, v28.16b, " ++ ow[k] ++ ".16b, #8";
+            ops[n.* + 1] = "  mov   v28.16b, " ++ ow[k] ++ ".16b";
+            ops[n.* + 2] = "  add   " ++ ew[k] ++ ".2d, " ++ ew[k] ++ ".2d, " ++ tmp_v ++ ".2d";
+            ops[n.* + 3] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ eq[k], e_off + (9 + k) * 16 },
+            );
+            n.* += 4;
         }
+        ops[n.*] = "  movi  " ++ tmp_v ++ ".2d, #0";
+        ops[n.* + 1] = "  ext   " ++ tmp_v ++ ".16b, v28.16b, " ++ tmp_v ++ ".16b, #8";
+        ops[n.* + 2] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ tmp_q, e_off + 272 });
+        n.* += 3;
     }
 
-    fn build_neon_mul_low18_ops(
+    fn build_zs_mul18_pair_ops(
         e_off: usize,
-        a_off: usize,
-        b_base: []const u8,
-        b_off: usize,
-        comptime acc: bool,
+        a0_off: usize,
+        b0_base: []const u8,
+        b0_off: usize,
+        a1_off: usize,
+        b1_base: []const u8,
+        b1_off: usize,
     ) []const []const u8 {
-        @setEvalBranchQuota(1_000_000);
-        comptime var ops: [250][]const u8 = undefined;
+        @setEvalBranchQuota(4_000_000);
+        comptime var ops: [500][]const u8 = undefined;
         comptime var n: usize = 0;
-        const w = [9][]const u8{ "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29" };
-        const q = [9][]const u8{ "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29" };
         inline for (0..5) |i| {
-            ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a_off + i * 16 });
-        }
-        inline for (0..5) |i| {
+            ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, a0_off + i * 16 });
             ops[n + 5 + i] = std.fmt.comptimePrint(
-                "  ldr   q{d}, [{s}, #{d}]",
-                .{ 16 + i, b_base, b_off + i * 16 },
+                "  ldr   q{d}, [sp, #{d}]",
+                .{ 5 + i, a1_off + i * 16 },
             );
         }
-        n += 10;
-        emit_neon_mul_low18_pass(&ops, &n, false);
-        inline for (0..9) |col| {
-            const off = e_off + col * 16;
-            if (acc) {
-                ops[n] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-                ops[n + 1] = "  add   v5.2d, v5.2d, " ++ w[col] ++ ".2d";
-                ops[n + 2] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
-                n += 3;
-            } else {
-                ops[n] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[col], off });
-                n += 1;
+        ops[n + 10] = "  movi  v28.2d, #0";
+        n += 11;
+        comptime var ew = neon_ew_init;
+        comptime var eq = neon_eq_init;
+        comptime var ow = neon_ow_init;
+        comptime var oq = neon_oq_init;
+        inline for (0..9) |r| {
+            ops[n] = std.fmt.comptimePrint(
+                "  ldr   d29, [{s}, #{d}]",
+                .{ b0_base, b0_off + r * 8 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint(
+                "  ldr   d30, [{s}, #{d}]",
+                .{ b1_base, b1_off + r * 8 },
+            );
+            n += 2;
+            inline for (0..9) |p| {
+                const mn0 = if (r == 0 or p == 8)
+                    (if (neon_a_hi[p]) "umull2" else "umull ")
+                else
+                    (if (neon_a_hi[p]) "umlal2" else "umlal ");
+                const mn1 = if (neon_a_hi[p]) "umlal2" else "umlal ";
+                const sf = if (neon_a_hi[p]) ".4s" else ".2s";
+                ops[n] = "  " ++ mn0 ++ " " ++ ew[p] ++ ".2d, " ++
+                    neon_a_vec[p] ++ sf ++ ", v29.s[0]";
+                ops[n + 1] = "  " ++ mn0 ++ " " ++ ow[p] ++ ".2d, " ++
+                    neon_a_vec[p] ++ sf ++ ", v29.s[1]";
+                ops[n + 2] = "  " ++ mn1 ++ " " ++ ew[p] ++ ".2d, " ++
+                    neon_d_vec[p] ++ sf ++ ", v30.s[0]";
+                ops[n + 3] = "  " ++ mn1 ++ " " ++ ow[p] ++ ".2d, " ++
+                    neon_d_vec[p] ++ sf ++ ", v30.s[1]";
+                n += 4;
+            }
+            ops[n] = "  ext   v31.16b, v28.16b, " ++ ow[0] ++ ".16b, #8";
+            ops[n + 1] = "  mov   v28.16b, " ++ ow[0] ++ ".16b";
+            ops[n + 2] = "  add   " ++ ew[0] ++ ".2d, " ++ ew[0] ++ ".2d, v31.2d";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ eq[0], e_off + r * 16 },
+            );
+            n += 4;
+            rotate_ring(1, &ew, &eq);
+            rotate_ring(1, &ow, &oq);
+        }
+        emit_zs_mul18_tail(&ops, &n, e_off, ew, eq, ow, "v31", "q31");
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_zs_mul_low18_pair_ops(
+        e_off: usize,
+        a0_off: usize,
+        b0_base: []const u8,
+        b0_off: usize,
+        a1_off: usize,
+        b1_base: []const u8,
+        b1_off: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(2_000_000);
+        comptime var ops: [260][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const ew = neon_ew_init;
+        const eq = neon_eq_init;
+        const ow = neon_ow_init;
+        inline for (0..2) |pair| {
+            const ao = if (pair == 0) a0_off else a1_off;
+            const bb = if (pair == 0) b0_base else b1_base;
+            const bo_off = if (pair == 0) b0_off else b1_off;
+            inline for (0..5) |i| {
+                ops[n + i] = std.fmt.comptimePrint("  ldr   q{d}, [sp, #{d}]", .{ i, ao + i * 16 });
+                ops[n + 5 + i] = std.fmt.comptimePrint(
+                    "  ldr   q{d}, [{s}, #{d}]",
+                    .{ 5 + i, bb, bo_off + i * 16 },
+                );
+            }
+            n += 10;
+            inline for (0..9) |r| {
+                const be = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 5 + (2 * r) / 4, (2 * r) % 4 });
+                const bo = std.fmt.comptimePrint(
+                    "v{d}.s[{d}]",
+                    .{ 5 + (2 * r + 1) / 4, (2 * r + 1) % 4 },
+                );
+                inline for (0..9 - r) |p| {
+                    const col = r + p;
+                    const mn = if (pair == 0 and r == 0)
+                        (if (neon_a_hi[p]) "umull2" else "umull ")
+                    else
+                        (if (neon_a_hi[p]) "umlal2" else "umlal ");
+                    const sf = if (neon_a_hi[p]) ".4s" else ".2s";
+                    ops[n] = "  " ++ mn ++ " " ++ ew[col] ++ ".2d, " ++
+                        neon_a_vec[p] ++ sf ++ ", " ++ be;
+                    ops[n + 1] = "  " ++ mn ++ " " ++ ow[col] ++ ".2d, " ++
+                        neon_a_vec[p] ++ sf ++ ", " ++ bo;
+                    n += 2;
+                }
             }
         }
-        ops[n] = "  movi  v30.2d, #0";
+        ops[n] = "  movi  v28.2d, #0";
         n += 1;
-        emit_neon_mul_low18_pass(&ops, &n, true);
         inline for (0..9) |col| {
-            const off = e_off + col * 16;
-            ops[n] = "  ext   v31.16b, v30.16b, " ++ w[col] ++ ".16b, #8";
-            ops[n + 1] = "  mov   v30.16b, " ++ w[col] ++ ".16b";
-            ops[n + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
-            ops[n + 3] = "  add   v5.2d, v5.2d, v31.2d";
-            ops[n + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+            ops[n] = "  ext   v29.16b, v28.16b, " ++ ow[col] ++ ".16b, #8";
+            ops[n + 1] = "  mov   v28.16b, " ++ ow[col] ++ ".16b";
+            ops[n + 2] = "  add   " ++ ew[col] ++ ".2d, " ++ ew[col] ++ ".2d, v29.2d";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ eq[col], e_off + col * 16 },
+            );
+            n += 4;
+        }
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn build_school16_combine_ops(
+        out_off: usize,
+        mid_off: usize,
+        c1_off: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [80][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const r = [8][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7" };
+        ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{out_off + 64});
+        ops[n + 1] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{mid_off});
+        n += 2;
+        inline for (0..8) |p| {
+            const op = if (p == 0) "  adds  " else "  adcs  ";
+            const ri = (p % 4) * 2;
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ r[ri], r[ri + 1], p * 16 },
+            );
+            ops[n + 1] = std.fmt.comptimePrint("  ldp   x8, x9, [x20, #{d}]", .{p * 16});
+            ops[n + 2] = op ++ r[ri] ++ ", " ++ r[ri] ++ ", x8";
+            ops[n + 3] = "  adcs  " ++ r[ri + 1] ++ ", " ++ r[ri + 1] ++ ", x9";
+            ops[n + 4] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ r[ri], r[ri + 1], p * 16 },
+            );
             n += 5;
+        }
+        ops[n] = std.fmt.comptimePrint("  ldr   x8, [sp, #{d}]", .{c1_off});
+        ops[n + 1] = "  adc   x8, x8, xzr";
+        n += 2;
+        inline for (0..4) |p| {
+            const op0 = if (p == 0) "  adds  " else "  adcs  ";
+            const op1 = if (p < 3) "  adcs  " else "  adc   ";
+            const off = 128 + p * 16;
+            ops[n] = std.fmt.comptimePrint(
+                "  ldp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], off },
+            );
+            ops[n + 1] = op0 ++ r[2 * p] ++ ", " ++ r[2 * p] ++ ", " ++
+                (if (p == 0) "x8" else "xzr");
+            ops[n + 2] = op1 ++ r[2 * p + 1] ++ ", " ++ r[2 * p + 1] ++ ", xzr";
+            ops[n + 3] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [x19, #{d}]",
+                .{ r[2 * p], r[2 * p + 1], off },
+            );
+            n += 4;
         }
         const res = ops[0..n].*;
         return &res;
@@ -2138,15 +2214,68 @@ const arm64_mont32 = struct {
         };
     }
 
+    fn emit_add8_sub_chunk(
+        ops: *[220][]const u8,
+        n: *usize,
+        comptime ch: usize,
+    ) void {
+        const f = MontFrame;
+        const m_off = ch * 64;
+        ops[n.*] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{f.diff_buf});
+        n.* += 1;
+        if (ch > 0) {
+            ops[n.*] = std.fmt.comptimePrint("  add   x20, x20, #{d}", .{ch * 64});
+            n.* += 1;
+        }
+        ops[n.*] = std.fmt.comptimePrint("  ldp   x8,  x9,  [x27, #{d}]", .{m_off});
+        ops[n.* + 1] = std.fmt.comptimePrint("  ldp   x10, x11, [x27, #{d}]", .{m_off + 16});
+        ops[n.* + 2] = std.fmt.comptimePrint("  ldp   x12, x13, [x27, #{d}]", .{m_off + 32});
+        ops[n.* + 3] = std.fmt.comptimePrint("  ldp   x14, x15, [x27, #{d}]", .{m_off + 48});
+        n.* += 4;
+        if (ch == 0) {
+            ops[n.*] = "  subs  x0, x0, x8";
+            n.* += 1;
+        } else {
+            ops[n.*] = std.fmt.comptimePrint("  ldr   x21, [sp, #{d}]", .{f.b_sub});
+            ops[n.* + 1] = "  subs  xzr, x21, #1";
+            ops[n.* + 2] = "  sbcs  x0, x0, x8";
+            n.* += 3;
+        }
+        ops[n.*] = "  sbcs  x1, x1, x9";
+        ops[n.* + 1] = "  sbcs  x2, x2, x10";
+        ops[n.* + 2] = "  sbcs  x3, x3, x11";
+        ops[n.* + 3] = "  sbcs  x4, x4, x12";
+        ops[n.* + 4] = "  sbcs  x5, x5, x13";
+        ops[n.* + 5] = "  sbcs  x6, x6, x14";
+        ops[n.* + 6] = "  sbcs  x7, x7, x15";
+        ops[n.* + 7] = "  stp   x0, x1, [x20]";
+        ops[n.* + 8] = "  stp   x2, x3, [x20, #16]";
+        ops[n.* + 9] = "  stp   x4, x5, [x20, #32]";
+        ops[n.* + 10] = "  stp   x6, x7, [x20, #48]";
+        n.* += 11;
+        if (ch < 3) {
+            ops[n.*] = "  cset  x21, hs";
+            ops[n.* + 1] = std.fmt.comptimePrint("  str   x21, [sp, #{d}]", .{f.b_sub});
+            n.* += 2;
+        } else {
+            ops[n.*] = "  sbcs  xzr, x22, xzr";
+            ops[n.* + 1] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{f.w + 256});
+            ops[n.* + 2] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{f.diff_buf});
+            ops[n.* + 3] = "  csel  x19, x20, x19, hs";
+            n.* += 4;
+        }
+    }
+
     fn build_add8_accum_ops(
         dst_off: usize,
         src_offs: []const usize,
         carry_in_off: ?usize,
         extra_carry_off: ?usize,
         carry_out_off: usize,
+        comptime sub_chunk: ?usize,
     ) []const []const u8 {
         @setEvalBranchQuota(200_000);
-        comptime var ops: [130][]const u8 = undefined;
+        comptime var ops: [220][]const u8 = undefined;
         comptime var n: usize = 0;
         const r = [8][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7" };
         ops[n] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{dst_off});
@@ -2176,13 +2305,10 @@ const arm64_mont32 = struct {
             ops[n + 3] = "  ldp   x12, x13, [x20, #32]";
             ops[n + 4] = "  ldp   x14, x15, [x20, #48]";
             ops[n + 5] = "  adds  x0, x0, x8";
-            ops[n + 6] = "  adcs  x1, x1, x9";
-            ops[n + 7] = "  adcs  x2, x2, x10";
-            ops[n + 8] = "  adcs  x3, x3, x11";
-            ops[n + 9] = "  adcs  x4, x4, x12";
-            ops[n + 10] = "  adcs  x5, x5, x13";
-            ops[n + 11] = "  adcs  x6, x6, x14";
-            ops[n + 12] = "  adcs  x7, x7, x15";
+            inline for (1..8) |i| {
+                ops[n + 5 + i] = "  adcs  " ++ r[i] ++ ", " ++ r[i] ++ ", x" ++
+                    std.fmt.comptimePrint("{d}", .{8 + i});
+            }
             ops[n + 13] = "  adc   x22, x22, xzr";
             n += 14;
         }
@@ -2192,42 +2318,7 @@ const arm64_mont32 = struct {
         ops[n + 3] = "  stp   x6,  x7,  [x19, #48]";
         ops[n + 4] = std.fmt.comptimePrint("  str   x22, [sp, #{d}]", .{carry_out_off});
         n += 5;
-        const res = ops[0..n].*;
-        return &res;
-    }
-
-    fn build_final_sub_ops(
-        w_off: usize,
-        tmp_off: usize,
-        carry_off: usize,
-        save_out: usize,
-    ) []const []const u8 {
-        @setEvalBranchQuota(200_000);
-        comptime var ops: [110][]const u8 = undefined;
-        comptime var n: usize = 0;
-        ops[n] = std.fmt.comptimePrint("  ldr   x26, [sp, #{d}]", .{carry_off});
-        ops[n + 1] = std.fmt.comptimePrint("  add   x19, sp, #{d}", .{w_off});
-        ops[n + 2] = std.fmt.comptimePrint("  add   x20, sp, #{d}", .{tmp_off});
-        ops[n + 3] = "  mov   x21, x27";
-        ops[n + 4] = "  subs  xzr, xzr, xzr";
-        n += 5;
-        inline for (0..16) |p| {
-            ops[n] = std.fmt.comptimePrint("  ldp   x0, x1, [x19, #{d}]", .{p * 16});
-            ops[n + 1] = std.fmt.comptimePrint("  ldp   x2, x3, [x21, #{d}]", .{p * 16});
-            ops[n + 2] = "  sbcs  x0, x0, x2";
-            ops[n + 3] = "  sbcs  x1, x1, x3";
-            ops[n + 4] = std.fmt.comptimePrint("  stp   x0, x1, [x20, #{d}]", .{p * 16});
-            n += 5;
-        }
-        ops[n] = "  sbcs  xzr, x26, xzr";
-        ops[n + 1] = "  csel  x19, x20, x19, hs";
-        ops[n + 2] = std.fmt.comptimePrint("  ldr   x20, [sp, #{d}]", .{save_out});
-        n += 3;
-        inline for (0..8) |p| {
-            ops[n] = std.fmt.comptimePrint("  ldp   q0, q1, [x19, #{d}]", .{p * 32});
-            ops[n + 1] = std.fmt.comptimePrint("  stp   q0, q1, [x20, #{d}]", .{p * 32});
-            n += 2;
-        }
+        if (sub_chunk) |ch| emit_add8_sub_chunk(&ops, &n, ch);
         const res = ops[0..n].*;
         return &res;
     }
@@ -2236,6 +2327,12 @@ const arm64_mont32 = struct {
         const f = MontFrame;
         const s4_scalar = concat_arrays(&.{
             &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r2}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  add   x2, x27, #192",
+            },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{
                 std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
                 std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
                 "  add   x2, x27, #64",
@@ -2247,125 +2344,56 @@ const arm64_mont32 = struct {
                 "  mov   x2, x27",
             },
             build_scalar_mul_hi9_ops("x0", "x1", "x2"),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r0}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
-                "  add   x2, x27, #64",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r2}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
-                "  add   x2, x27, #128",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
             build_compute_c16_ops(f.w + 128, f.q, f.s_hi0, f.s_hi1, f.c16),
-            build_repack_ops(f.n_e0, f.r1, f.c1),
+            build_repack_ops(f.n_s0, f.r0, f.c_p),
+            build_add8_accum_ops(
+                f.w + 256,
+                &.{ f.r0, f.s_hi0 + 8, f.s_hi1 + 8 },
+                f.c16,
+                null,
+                f.k8,
+                0,
+            ),
+            &.{
+                std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]", .{f.step1_c}),
+                std.fmt.comptimePrint("  ldr   x17, [sp, #{d}]", .{f.c_p}),
+                "  add   x16, x16, x17",
+                std.fmt.comptimePrint("  str   x16, [sp, #{d}]", .{f.step1_c}),
+            },
+            build_repack_ops(f.n_s1, f.r1, f.c1),
+            build_add8_accum_ops(f.w + 320, &.{ f.r0 + 64, f.r1 }, f.k8, null, f.k16, 1),
         });
         const s4_neon = concat_arrays(&.{
-            build_neon_mul18_ops(f.n_e0, f.n_u0, "x27", f.ctx_m3, false),
-            build_neon_mul18_ops(f.n_e0, f.n_u1, "x27", f.ctx_m2, true),
-            build_neon_mul18_ops(f.n_e1, f.n_u1, "x27", f.ctx_m3, false),
+            build_zs_mul18_pair_ops(f.n_s0, f.n_ub0, "x27", f.ctx_m2, f.n_ub1, "x27", f.ctx_m1),
+            build_zs_mul18_pair_ops(f.n_s1, f.n_ub0, "x27", f.ctx_m3, f.n_ub1, "x27", f.ctx_m2),
         });
-        return interleave_ops(s4_scalar, s4_neon, 5, 4);
+        return interleave_ops(s4_scalar, s4_neon, 4, 4);
     }
 
     fn build_redc_tail_asm() []const u8 {
-        @setEvalBranchQuota(30_000_000);
+        @setEvalBranchQuota(60_000_000);
         const f = MontFrame;
-        const pre3 = concat_ops(concat_arrays(&.{
-            build_repack_ops(f.n_s0, f.r0, null),
-            build_compute_c16_ops(f.w, f.q, f.s_hi0, f.s_hi1, f.c16),
-            build_add8_accum_ops(
-                f.w + 128,
-                &.{ f.r0, f.r2, f.s_hi0 + 8, f.s_hi1 + 8 },
-                f.c16,
-                null,
-                f.k8,
-            ),
-            build_unpack8_ops(f.n_u0, "sp", f.w + 128),
-        }));
         const s3a_scalar = concat_arrays(&.{
             build_repack_ops(f.n_s1, f.r1, f.c1),
-            build_add8_accum_ops(f.w + 192, &.{ f.r0 + 64, f.r2 + 64, f.r1 }, f.k8, null, f.k16),
+            build_add8_accum_ops(f.w + 192, &.{ f.r0 + 64, f.r1 }, f.k8, null, f.k16, null),
             build_unpack8_ops(f.n_u1, "sp", f.w + 192),
-            build_repack_ops(f.n_s2, f.r2, null),
-            build_add8_accum_ops(f.w + 256, &.{ f.r1 + 64, f.r2 }, f.k16, null, f.k24),
-            build_add8_accum_ops(f.w + 320, &.{f.r2 + 64}, f.k24, f.c1, f.step1_c),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.w + 128}),
-                "  add   x2, x27, #256",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            build_unpack8_ops(f.n_u0, "sp", f.q),
+            build_repack_ops(f.n_e0, f.r2, null),
+            build_add8_accum_ops(f.w + 256, &.{ f.r1 + 64, f.r2 }, f.k16, f.c_p, f.k24, null),
+            build_add8_accum_ops(f.w + 320, &.{f.r2 + 64}, f.k24, f.c1, f.step1_c, null),
+            build_repack_ops(f.n_e2, f.q, null),
+            build_unpack8_ops(f.n_ub0, "sp", f.q),
+            build_repack_low8_add_ops(f.n_e1, f.q + 64),
+            build_unpack8_ops(f.n_ub1, "sp", f.q + 64),
         });
         const s3a_neon = concat_arrays(&.{
-            build_neon_mul_low18_ops(f.n_e0, f.n_u0, "x27", f.ctx_mu1, false),
-            build_neon_mul_low18_ops(f.n_e0, f.n_u1, "x27", f.ctx_mu0, true),
+            build_zs_mul18_ops(f.n_e2, f.n_u0, "x27", f.ctx_mu0),
+            build_zs_mul_low18_pair_ops(f.n_e1, f.n_u0, "x27", f.ctx_mu1, f.n_u1, "x27", f.ctx_mu0),
         });
-        const pre4 = concat_ops(concat_arrays(&.{
-            build_repack_low8_add_ops(f.n_e0, f.q + 64),
-            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
-        }));
         const s5 = concat_ops(concat_arrays(&.{
-            build_add8_accum_ops(
-                f.w + 256,
-                &.{ f.r0, f.r2, f.s_hi0 + 8, f.s_hi1 + 8 },
-                f.c16,
-                null,
-                f.k8,
-            ),
-            build_add8_accum_ops(f.w + 320, &.{ f.r0 + 64, f.r2 + 64, f.r1 }, f.k8, null, f.k16),
-            build_repack_ops(f.n_e1, f.r0, null),
-            build_add8_accum_ops(f.w + 384, &.{ f.r1 + 64, f.r0 }, f.k16, f.step1_c, f.k24),
-            build_add8_accum_ops(f.w + 448, &.{f.r0 + 64}, f.k24, f.c1, f.step2_c),
-            build_final_sub_ops(f.w + 256, f.r0, f.step2_c, f.save_out),
+            build_add8_accum_ops(f.w + 384, &.{ f.r1 + 64, f.r2 }, f.k16, f.step1_c, f.k24, 2),
+            build_add8_accum_ops(f.w + 448, &.{f.r2 + 64}, f.k24, f.c1, f.step2_c, 3),
         }));
-        return pre3 ++ interleave_ops(s3a_scalar, s3a_neon, 5, 2) ++
-            pre4 ++ build_redc_s4_asm() ++ s5;
-    }
-
-    fn build_step1_redc_scalar() []const []const u8 {
-        const f = MontFrame;
-        return concat_arrays(&.{
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
-                "  add   x2, x27, #64",
-            },
-            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi1}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
-                "  mov   x2, x27",
-            },
-            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.r2}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
-                "  add   x2, x27, #64",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-        });
-    }
-
-    fn build_step1_s1b_neon() []const []const u8 {
-        const f = MontFrame;
-        return concat_arrays(&.{
-            build_neon_mul_low18_ops(f.n_s0, f.n_u0, "x27", f.ctx_mu1, false),
-            build_neon_mul_low18_ops(f.n_s0, f.n_u1, "x27", f.ctx_mu0, true),
-        });
-    }
-
-    fn build_step1_s2_neon() []const []const u8 {
-        const f = MontFrame;
-        return concat_arrays(&.{
-            build_neon_mul18_ops(f.n_s0, f.n_u0, "x27", f.ctx_m2, false),
-            build_neon_mul18_ops(f.n_s1, f.n_u0, "x27", f.ctx_m3, false),
-            build_neon_mul18_ops(f.n_s1, f.n_u1, "x27", f.ctx_m2, true),
-            build_neon_mul18_ops(f.n_s2, f.n_u1, "x27", f.ctx_m3, false),
-        });
+        return interleave_ops(s3a_scalar, s3a_neon, 5, 4) ++ build_redc_s4_asm() ++ s5;
     }
 
     fn build_mont_sqr32_s1_asm() []const u8 {
@@ -2386,29 +2414,21 @@ const arm64_mont32 = struct {
             },
             build_scalar_sqr8_ops("x0", "x1"),
             build_sub_combine16_ops(f.w, f.s_tmp2, null, null),
+            build_unpack8_ops(f.n_u0, "sp", f.w),
+            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
         });
         const s1_neon = concat_arrays(&.{
-            build_neon_sqr18_ops(f.n_e0, f.n_u0),
-            build_neon_sqr18_ops(f.n_e1, f.n_u1),
-            build_neon_sqr18_ops(f.n_e2, f.n_u2),
+            build_zs_sqr18_ops(f.n_e0, f.n_u0),
+            build_zs_sqr18_ops(f.n_e1, f.n_u1),
+            build_zs_sqr18_ops(f.n_e2, f.n_u2),
         });
         return pre1 ++ interleave_ops(s1_scalar, s1_neon, 5, 4);
     }
 
     fn build_mont_sqr32_asm() []const u8 {
-        @setEvalBranchQuota(30_000_000);
+        @setEvalBranchQuota(60_000_000);
         const f = MontFrame;
-        const pre1b = concat_ops(concat_arrays(&.{
-            build_unpack8_ops(f.n_u0, "sp", f.w),
-            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
-        }));
         const s1b_scalar = concat_arrays(&.{
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
-                "  mov   x1, sp",
-                "  add   x2, x27, #256",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
             build_abs_diff16_ops(f.d16_a, "x28", 128, "x28", 0, null),
             build_abs_diff8_ops(f.s_tmp, "sp", f.d16_a, "sp", f.d16_a + 64, null),
             &.{
@@ -2416,18 +2436,21 @@ const arm64_mont32 = struct {
                 std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a}),
             },
             build_scalar_sqr8_ops("x0", "x1"),
-            build_unpack8_ops(f.n_u0, "sp", f.q),
-        });
-        const pre2 = concat_ops(concat_arrays(&.{
-            build_repack_low8_add_ops(f.n_s0, f.q + 64),
-            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
-        }));
-        const s2_scalar = concat_arrays(&.{
             &.{
                 std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid + 128}),
                 std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a + 64}),
             },
             build_scalar_sqr8_ops("x0", "x1"),
+            build_repack_ops(f.n_s0, f.q, null),
+            build_unpack8_ops(f.n_ub0, "sp", f.q),
+            build_repack_low8_add_ops(f.n_s2, f.q + 64),
+            build_unpack8_ops(f.n_ub1, "sp", f.q + 64),
+        });
+        const s1b_neon = concat_arrays(&.{
+            build_zs_mul18_ops(f.n_s0, f.n_u0, "x27", f.ctx_mu0),
+            build_zs_mul_low18_pair_ops(f.n_s2, f.n_u0, "x27", f.ctx_mu1, f.n_u1, "x27", f.ctx_mu0),
+        });
+        const s2_scalar = concat_arrays(&.{
             &.{
                 std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
                 std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
@@ -2439,15 +2462,42 @@ const arm64_mont32 = struct {
             build_repack_ops(f.n_e2, f.s_tmp2, null),
             build_sub_combine16_ops(f.w + 256, f.s_tmp2, null, null),
             build_sub_combine32_ops(f.t_mid, null, null),
-            build_step1_redc_scalar(),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi1}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  mov   x2, x27",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            build_repack_ops(f.n_s0, f.r0, f.c_p),
+            build_compute_c16_ops(f.w, f.q, f.s_hi0, f.s_hi1, f.c16),
+            build_add8_accum_ops(
+                f.w + 128,
+                &.{ f.r0, f.s_hi0 + 8, f.s_hi1 + 8 },
+                f.c16,
+                null,
+                f.k8,
+                null,
+            ),
+            build_unpack8_ops(f.n_u0, "sp", f.w + 128),
+        });
+        const s2_neon = concat_arrays(&.{
+            build_zs_mul18_pair_ops(f.n_s0, f.n_ub0, "x27", f.ctx_m2, f.n_ub1, "x27", f.ctx_m1),
+            build_zs_mul18_pair_ops(f.n_s1, f.n_ub0, "x27", f.ctx_m3, f.n_ub1, "x27", f.ctx_m2),
+            build_zs_mul18_ops(f.n_e0, f.n_ub1, "x27", f.ctx_m3),
         });
         return build_mont_sqr32_s1_asm() ++
-            pre1b ++ interleave_ops(s1b_scalar, build_step1_s1b_neon(), 5, 3) ++
-            pre2 ++ interleave_ops(s2_scalar, build_step1_s2_neon(), 5, 4);
+            interleave_ops(s1b_scalar, s1b_neon, 5, 4) ++
+            interleave_ops(s2_scalar, s2_neon, 7, 4);
     }
 
     fn build_mont_mul32_s1_asm() []const u8 {
-        @setEvalBranchQuota(30_000_000);
+        @setEvalBranchQuota(60_000_000);
         const f = MontFrame;
         const load_b = std.fmt.comptimePrint("  ldr   x25, [sp, #{d}]", .{f.save_b});
         const pre1 = concat_ops(concat_arrays(&.{
@@ -2456,13 +2506,9 @@ const arm64_mont32 = struct {
             build_unpack8_ops(f.n_ub0, "x25", 128),
         }));
         const s1_scalar = concat_arrays(&.{
-            build_abs_diff8_ops(f.s_tmp + 64, "x28", 128, "x28", 192, f.sa_hi),
             build_unpack8_ops(f.n_u1, "x28", 192),
-            build_unpack8_ops(f.n_u2, "sp", f.s_tmp + 64),
             &.{load_b},
-            build_abs_diff8_ops(f.s_tmp_b + 64, "x25", 128, "x25", 192, f.sb_hi),
             build_unpack8_ops(f.n_ub1, "x25", 192),
-            build_unpack8_ops(f.n_ub2, "sp", f.s_tmp_b + 64),
             build_abs_diff8_ops(f.s_tmp, "x28", 0, "x28", 64, f.sa_lo),
             &.{load_b},
             build_abs_diff8_ops(f.s_tmp_b, "x25", 0, "x25", 64, f.sb_lo),
@@ -2486,70 +2532,93 @@ const arm64_mont32 = struct {
             },
             build_scalar_mul8_ops("x0", "x1", "x2"),
             build_sub_combine16_ops(f.w, f.s_tmp2, f.sa_lo, f.sb_lo),
+            build_unpack8_ops(f.n_u0, "sp", f.w),
+            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
         });
         const s1_neon = concat_arrays(&.{
-            build_neon_mul18_ops(f.n_e0, f.n_u0, "sp", f.n_ub0, false),
-            build_neon_mul18_ops(f.n_e1, f.n_u1, "sp", f.n_ub1, false),
-            build_neon_mul18_ops(f.n_e2, f.n_u2, "sp", f.n_ub2, false),
+            build_zs_mul18_ops(f.n_e0, f.n_u0, "sp", f.n_ub0),
+            build_zs_mul18_pair_ops(f.n_e1, f.n_u0, "sp", f.n_ub1, f.n_u1, "sp", f.n_ub0),
+            build_zs_mul18_ops(f.n_e2, f.n_u1, "sp", f.n_ub1),
         });
-        return pre1 ++ interleave_ops(s1_scalar, s1_neon, 5, 3);
+        return pre1 ++ interleave_ops(s1_scalar, s1_neon, 5, 4);
+    }
+
+    fn build_mont_mul32_s1b_asm() []const u8 {
+        @setEvalBranchQuota(60_000_000);
+        const f = MontFrame;
+        const load_b = std.fmt.comptimePrint("  ldr   x25, [sp, #{d}]", .{f.save_b});
+        const s1b_scalar = concat_arrays(&.{
+            build_abs_diff16_ops(f.d16_a, "x28", 0, "x28", 128, f.sa_32),
+            &.{load_b},
+            build_abs_diff16_ops(f.d16_b, "x25", 0, "x25", 128, f.sb_32),
+            build_unpack8_ops(f.n_u2, "sp", f.d16_a),
+            build_unpack8_ops(f.n_ub2, "sp", f.d16_b),
+            build_unpack8_ops(f.n_ub0, "sp", f.d16_a + 64),
+            build_unpack8_ops(f.n_ub1, "sp", f.d16_b + 64),
+            build_repack_ops(f.n_e0, f.w + 256, null),
+            build_repack_ops(f.n_e2, f.w + 384, null),
+            build_repack_ops(f.n_e1, f.s_tmp2, f.c1),
+            build_school16_combine_ops(f.w + 256, f.s_tmp2, f.c1),
+        });
+        const s1b_neon = concat_arrays(&.{
+            build_zs_mul18_ops(f.n_s0, f.n_u0, "x27", f.ctx_mu0),
+            build_zs_mul_low18_pair_ops(f.n_s2, f.n_u0, "x27", f.ctx_mu1, f.n_u1, "x27", f.ctx_mu0),
+            build_zs_mul18_ops(f.n_s1, f.n_u2, "sp", f.n_ub2),
+        });
+        return interleave_ops(s1b_scalar, s1b_neon, 5, 4);
     }
 
     fn build_mont_mul32_asm() []const u8 {
-        @setEvalBranchQuota(30_000_000);
+        @setEvalBranchQuota(60_000_000);
         const f = MontFrame;
-        const pre1b = concat_ops(concat_arrays(&.{
-            build_unpack8_ops(f.n_u0, "sp", f.w),
-            build_unpack8_ops(f.n_u1, "sp", f.w + 64),
-        }));
-        const s1b_scalar = concat_arrays(&.{
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.q}),
-                "  mov   x1, sp",
-                "  add   x2, x27, #256",
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            build_abs_diff16_ops(f.d16_a, "x28", 0, "x28", 128, f.sa_32),
-            &.{std.fmt.comptimePrint("  ldr   x25, [sp, #{d}]", .{f.save_b})},
-            build_abs_diff16_ops(f.d16_b, "x25", 0, "x25", 128, f.sb_32),
-            build_abs_diff8_ops(f.s_tmp, "sp", f.d16_a, "sp", f.d16_a + 64, f.sd_a),
-            build_abs_diff8_ops(f.s_tmp_b, "sp", f.d16_b, "sp", f.d16_b + 64, f.sd_b),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a}),
-                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.d16_b}),
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            build_unpack8_ops(f.n_u0, "sp", f.q),
-        });
-        const pre2 = concat_ops(concat_arrays(&.{
-            build_repack_low8_add_ops(f.n_s0, f.q + 64),
-            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
-        }));
         const s2_scalar = concat_arrays(&.{
+            build_repack_ops(f.n_s0, f.q, null),
+            build_repack_low8_add_ops(f.n_s2, f.q + 64),
+            build_unpack8_ops(f.n_u0, "sp", f.q),
+            build_unpack8_ops(f.n_u1, "sp", f.q + 64),
+            build_repack_ops(f.n_s1, f.t_mid, null),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi0}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q}),
+                "  add   x2, x27, #64",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{
+                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_hi1}),
+                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.q + 64}),
+                "  mov   x2, x27",
+            },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
             &.{
                 std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.t_mid + 128}),
                 std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.d16_a + 64}),
                 std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.d16_b + 64}),
             },
             build_scalar_mul8_ops("x0", "x1", "x2"),
-            &.{
-                std.fmt.comptimePrint("  add   x0, sp, #{d}", .{f.s_tmp2}),
-                std.fmt.comptimePrint("  add   x1, sp, #{d}", .{f.s_tmp}),
-                std.fmt.comptimePrint("  add   x2, sp, #{d}", .{f.s_tmp_b}),
-            },
-            build_scalar_mul8_ops("x0", "x1", "x2"),
-            build_sub_combine16_ops(f.t_mid, f.s_tmp2, f.sd_a, f.sd_b),
-            build_repack_ops(f.n_e0, f.w + 256, null),
-            build_repack_ops(f.n_e1, f.w + 384, null),
-            build_repack_ops(f.n_e2, f.s_tmp2, null),
-            build_sub_combine16_ops(f.w + 256, f.s_tmp2, f.sa_hi, f.sb_hi),
+            build_repack_ops(f.n_e1, f.s_tmp2, f.c1),
+            build_school16_combine_ops(f.t_mid, f.s_tmp2, f.c1),
             build_sub_combine32_ops(f.t_mid, f.sa_32, f.sb_32),
-            build_step1_redc_scalar(),
+            build_repack_ops(f.n_s0, f.r0, f.c_p),
+            build_compute_c16_ops(f.w, f.q, f.s_hi0, f.s_hi1, f.c16),
+            build_add8_accum_ops(
+                f.w + 128,
+                &.{ f.r0, f.s_hi0 + 8, f.s_hi1 + 8 },
+                f.c16,
+                null,
+                f.k8,
+                null,
+            ),
+            build_unpack8_ops(f.n_u0, "sp", f.w + 128),
+        });
+        const s2_neon = concat_arrays(&.{
+            build_zs_mul18_pair_ops(f.n_e1, f.n_u2, "sp", f.n_ub1, f.n_ub0, "sp", f.n_ub2),
+            build_zs_mul18_pair_ops(f.n_s0, f.n_u0, "x27", f.ctx_m2, f.n_u1, "x27", f.ctx_m1),
+            build_zs_mul18_pair_ops(f.n_s1, f.n_u0, "x27", f.ctx_m3, f.n_u1, "x27", f.ctx_m2),
+            build_zs_mul18_ops(f.n_e0, f.n_u1, "x27", f.ctx_m3),
         });
         return build_mont_mul32_s1_asm() ++
-            pre1b ++ interleave_ops(s1b_scalar, build_step1_s1b_neon(), 5, 2) ++
-            pre2 ++ interleave_ops(s2_scalar, build_step1_s2_neon(), 5, 4);
+            build_mont_mul32_s1b_asm() ++
+            interleave_ops(s2_scalar, s2_neon, 6, 5);
     }
 
     fn gen_mul_low8_rowj(a_reg: [8][]const u8, c_reg: [8][]const u8, comptime j: usize) []const u8 {
@@ -2696,23 +2765,69 @@ const arm64_mont32 = struct {
     }
 
     const asm_source = blk: {
-        @setEvalBranchQuota(100_000_000);
+        @setEvalBranchQuota(150_000_000);
         const f = MontFrame;
         const leaf_prolog =
-            \\  stp x19, x20, [sp, #-80]!
+            \\  stp x19, x20, [sp, #-144]!
             \\  stp x21, x22, [sp, #16]
             \\  stp x23, x24, [sp, #32]
             \\  stp x25, x26, [sp, #48]
             \\  stp x27, x28, [sp, #64]
+            \\  stp d8,  d9,  [sp, #80]
+            \\  stp d10, d11, [sp, #96]
+            \\  stp d12, d13, [sp, #112]
+            \\  stp d14, d15, [sp, #128]
             \\
         ;
-        const leaf_epilog = std.fmt.comptimePrint("  add sp, sp, #{d}\n", .{f.size}) ++
+        const leaf_epilog = std.fmt.comptimePrint(
+            "  add sp, sp, #{d}\n  add sp, sp, #{d}\n",
+            .{ f.extra_size, f.size },
+        ) ++
+            \\  ldp d14, d15, [sp, #128]
+            \\  ldp d12, d13, [sp, #112]
+            \\  ldp d10, d11, [sp, #96]
+            \\  ldp d8,  d9,  [sp, #80]
             \\  ldp x27, x28, [sp, #64]
             \\  ldp x25, x26, [sp, #48]
             \\  ldp x23, x24, [sp, #32]
             \\  ldp x21, x22, [sp, #16]
-            \\  ldp x19, x20, [sp], #80
+            \\  ldp x19, x20, [sp], #144
             \\  ret
+            \\
+        ;
+        const copy_out_256 =
+            \\  ldp x0, x1, [x19, #0]
+            \\  ldp x2, x3, [x19, #16]
+            \\  ldp x4, x5, [x19, #32]
+            \\  ldp x6, x7, [x19, #48]
+            \\  stp x0, x1, [x20, #0]
+            \\  stp x2, x3, [x20, #16]
+            \\  stp x4, x5, [x20, #32]
+            \\  stp x6, x7, [x20, #48]
+            \\  ldp x0, x1, [x19, #64]
+            \\  ldp x2, x3, [x19, #80]
+            \\  ldp x4, x5, [x19, #96]
+            \\  ldp x6, x7, [x19, #112]
+            \\  stp x0, x1, [x20, #64]
+            \\  stp x2, x3, [x20, #80]
+            \\  stp x4, x5, [x20, #96]
+            \\  stp x6, x7, [x20, #112]
+            \\  ldp x0, x1, [x19, #128]
+            \\  ldp x2, x3, [x19, #144]
+            \\  ldp x4, x5, [x19, #160]
+            \\  ldp x6, x7, [x19, #176]
+            \\  stp x0, x1, [x20, #128]
+            \\  stp x2, x3, [x20, #144]
+            \\  stp x4, x5, [x20, #160]
+            \\  stp x6, x7, [x20, #176]
+            \\  ldp x0, x1, [x19, #192]
+            \\  ldp x2, x3, [x19, #208]
+            \\  ldp x4, x5, [x19, #224]
+            \\  ldp x6, x7, [x19, #240]
+            \\  stp x0, x1, [x20, #192]
+            \\  stp x2, x3, [x20, #208]
+            \\  stp x4, x5, [x20, #224]
+            \\  stp x6, x7, [x20, #240]
             \\
         ;
 
@@ -3369,27 +3484,29 @@ const arm64_mont32 = struct {
             \\
         ++ fn_hdr("nf_bigint_mont_redc_tail", false) ++
             build_redc_tail_asm() ++
-            leaf_epilog ++
-            fn_hdr("nf_bigint_mont_sqr_32", true) ++
+            std.fmt.comptimePrint(
+                "  ldr x0, [sp, #{d}]\n  subs x0, x0, #1\n  b.eq 1f\n  str x0, [sp, #{d}]\n" ++
+                    "  mov x28, x19\n  b {s}\n1:\n  ldr x20, [sp, #{d}]\n",
+                .{ f.save_cnt, f.save_cnt, sym("nf_bigint_mont_sqr_loop"), f.save_out },
+            ) ++ copy_out_256 ++ leaf_epilog ++
+            fn_hdr("nf_bigint_mont_sqr_n_32", true) ++
             leaf_prolog ++
             std.fmt.comptimePrint(
-                "  sub sp, sp, #{d}\n  str x0, [sp, #{d}]\n  str x1, [sp, #{d}]\n",
-                .{ f.size, f.save_out, f.save_a },
+                "  sub sp, sp, #{d}\n  sub sp, sp, #{d}\n  str x0, [sp, #{d}]\n" ++
+                    "  str x1, [sp, #{d}]\n  str x3, [sp, #{d}]\n",
+                .{ f.size, f.extra_size, f.save_out, f.save_a, f.save_cnt },
             ) ++
-            \\  mov x28, x1
-            \\  mov x27, x2
-            \\
-        ++ build_mont_sqr32_asm() ++
+            "  mov x28, x1\n  mov x27, x2\n  b " ++ sym("nf_bigint_mont_sqr_loop") ++ "\n" ++
+            fn_hdr("nf_bigint_mont_sqr_loop", false) ++
+            build_mont_sqr32_asm() ++
             "  b " ++ sym("nf_bigint_mont_redc_tail") ++ "\n" ++
             fn_hdr("nf_bigint_mont_mul_32", true) ++
             leaf_prolog ++
             std.fmt.comptimePrint(
-                "  sub sp, sp, #{d}\n  str x0, [sp, #{d}]\n",
-                .{ f.size, f.save_out },
-            ) ++
-            std.fmt.comptimePrint(
-                "  str x1, [sp, #{d}]\n  str x2, [sp, #{d}]\n",
-                .{ f.save_a, f.save_b },
+                "  sub sp, sp, #{d}\n  sub sp, sp, #{d}\n  mov x4, #1\n" ++
+                    "  str x0, [sp, #{d}]\n  str x1, [sp, #{d}]\n" ++
+                    "  str x2, [sp, #{d}]\n  str x4, [sp, #{d}]\n",
+                .{ f.size, f.extra_size, f.save_out, f.save_a, f.save_b, f.save_cnt },
             ) ++
             \\  mov x28, x1
             \\  mov x27, x3
@@ -3814,5 +3931,14 @@ test "bigint: arm64 32-limb Montgomery context matches reference" {
         ctx.from_mont(&got_from, &got_from);
         montgomery_mul(&want_from, &a, &one, &m, constant, &scratch);
         try testing.expectEqualSlices(Limb, &want_from, &got_from);
+
+        const sqr_counts = [_]usize{ 2, 6, 13 };
+        for (sqr_counts) |cnt| {
+            var got_n: [32]Limb = a;
+            var want_n: [32]Limb = a;
+            ctx.mont_sqr_n(&got_n, &got_n, cnt);
+            for (0..cnt) |_| montgomery_sqr(&want_n, &want_n, &m, constant, &scratch);
+            try testing.expectEqualSlices(Limb, &want_n, &got_n);
+        }
     }
 }
