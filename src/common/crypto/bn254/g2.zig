@@ -44,6 +44,10 @@ pub const psi_y = Fp2.from_ints(
     0x07c03cbcac41049a0704b5a7ec796f2b21807dc98fa25bd282d37f632623b0e3,
 );
 
+/// xi^((p^2 - 1) / 3) lies in Fp: psi^2 scales x by this and negates y.
+const psi2_x_int: u256 = 0x30644e72e131a0295e6dd9e7e0acccb0c28f069fbb966e3de4bd44e5607cfd48;
+pub const psi2_x_fp = Fp2.from_ints(psi2_x_int, 0).c0;
+
 /// 6 x^2, the eigenvalue of psi on G2.
 pub const six_x_squared: u256 = 6 * @as(u256, fp.curve_x) * fp.curve_x;
 
@@ -53,6 +57,12 @@ comptime {
     // gcd(6, cofactor) = gcd(6, 2p - r) = 1 and gcd(6, r) = 1, so scaling the
     // endomorphism subgroup equation by 6 is exact on all of E'(Fp2).
     assert((2 * fp.p - fp.r) % 6 == 1 and fp.r % 6 == 1);
+    const px0: u512 = 0x2fb347984f7911f74c0bec3cf559b143b78cc310c2c3330c99e39557176f553d;
+    const px1: u512 = 0x16c9e55061ebae204ba4cc8bd75a079432ae2a1d0b7c9dce1665d51c640fcba2;
+    const py0: u512 = 0x063cf305489af5dcdc5ec698b6e2f9b9dbaae0eda9c95998dc54014671a0135a;
+    const py1: u512 = 0x07c03cbcac41049a0704b5a7ec796f2b21807dc98fa25bd282d37f632623b0e3;
+    assert((px0 * px0 + px1 * px1) % fp.p == psi2_x_int);
+    assert((py0 * py0 + py1 * py1) % fp.p == fp.p - 1);
 }
 
 /// psi(x, y) = (conj(x) psi_x, conj(y) psi_y), acting as [p] on G2.
@@ -69,6 +79,30 @@ pub fn psi_affine(point: G2Affine) G2Affine {
     const result: G2Affine = .{
         .x = point.x.conjugate().mul(psi_x),
         .y = point.y.conjugate().mul(psi_y),
+        .is_infinity = false,
+    };
+    assert(result.is_on_curve() == point.is_on_curve());
+    return result;
+}
+
+/// psi^2(x, y, z) = (x * psi2_x_fp, -y, z), acting as [p^2] on G2.
+pub fn psi2(point: G2) G2 {
+    assert(point.is_on_curve());
+    const result: G2 = .{
+        .x = point.x.mul_by_fp(psi2_x_fp),
+        .y = point.y.neg(),
+        .z = point.z,
+    };
+    assert(result.is_on_curve());
+    return result;
+}
+
+/// -psi^2(x, y) = (x * psi2_x_fp, y) for affine G2 points in the final Miller loop step.
+pub fn neg_psi2_affine(point: G2Affine) G2Affine {
+    assert(!point.is_infinity);
+    const result: G2Affine = .{
+        .x = point.x.mul_by_fp(psi2_x_fp),
+        .y = point.y,
         .is_infinity = false,
     };
     assert(result.is_on_curve() == point.is_on_curve());
@@ -98,11 +132,10 @@ pub fn is_in_subgroup_from_six_x_plus_two(point: G2Affine, t_6xp2: G2) bool {
     const q4 = q2.double();
     const q_6x = t_6xp2.add(q2.neg());
     const q_6xp6 = t_6xp2.add(q4);
-    const q_12x = q_6x.double();
     const psi_6x = psi(q_6x);
-    const psi2_6x = psi(psi_6x);
+    const psi2_6x = psi2(q_6x);
     const left = q_6xp6.add(psi_6x).add(psi2_6x);
-    const right = psi(psi(psi(q_12x)));
+    const right = psi2(psi_6x).double();
     return left.eql(right);
 }
 

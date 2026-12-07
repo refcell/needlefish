@@ -34,46 +34,64 @@ comptime {
         ate += @as(i128, ate_loop_naf[index]) << @intCast(index);
     }
     assert(ate == 6 * @as(i128, fp.curve_x) + 2);
-    // Verify the 16-multiplication addition chain for fp.curve_x = 0x44e992b44a6909f1.
-    const c_10: u64 = 2;
-    const c_100: u64 = 4;
-    const c_1000: u64 = 8;
-    const c_10001: u64 = 17;
-    const c_10011: u64 = c_10 + c_10001;
-    const c_10100: u64 = 1 + c_10011;
-    const c_11001: u64 = c_1000 + c_10001;
-    const c_100111: u64 = c_10011 + c_10100;
-    const c_101001: u64 = c_10 + c_100111;
-    var acc: u64 = ((c_10001 << 7) + c_100 + c_11001);
-    acc = (acc << 7) + c_11001;
-    acc = (acc << 8) + c_101001 + c_10;
-    acc = (acc << 6) + c_10001;
-    acc = (acc << 8) + c_101001;
-    acc = (acc << 6) + c_101001;
-    acc = (acc << 10) + c_100111;
-    acc = (acc << 6) + c_101001 + c_1000;
-    assert(acc == fp.curve_x);
+    // Verify the 13-multiplication, 62-squaring signed chain for fp.curve_x = 0x44e992b44a6909f1.
+    const c15: i128 = 16 - 1;
+    const c19: i128 = c15 + 4;
+    var acc: i128 = c19;
+    acc = (acc << 3) - c19;
+    acc = (acc << 2) + c19;
+    acc = (acc << 6) + c19;
+    acc = (acc << 7) + c19;
+    acc = (acc << 6) - c19;
+    acc = (acc << 8) + c19;
+    acc = (acc << 2) - 1;
+    acc = (acc << 5) - c19;
+    acc = (acc << 7) + c19;
+    acc = (acc << 3) - c19;
+    acc = (acc << 9) - c15;
+    assert(acc == @as(i128, fp.curve_x));
 }
 
 /// Pairs processed in lockstep per Miller loop; bounds the stack state.
 pub const chunk_pairs_max = 8;
 
 /// G2 accumulator in homogeneous projective coordinates (x / z, y / z).
-const Accumulator = struct {
-    x: Fp2,
-    y: Fp2,
-    z: Fp2,
+const Accumulator = arm64_asm.G2Accumulator;
 
-    fn to_jacobian(a: Accumulator) g2.G2 {
-        if (a.z.is_zero()) return g2.G2.infinity;
-        return .{ .x = a.x.mul(a.z), .y = a.y.mul(a.z.square()), .z = a.z };
+/// Line coefficients already scaled by G1: l = c0 + c1 w + c2 v w.
+const Line = arm64_asm.G2Line;
+
+fn accumulator_to_jacobian(a: Accumulator) g2.G2 {
+    if (a.z.is_zero()) return g2.G2.infinity;
+    return .{ .x = a.x.mul(a.z), .y = a.y.mul(a.z.square()), .z = a.z };
+}
+
+/// Precomputed G1 scalars for line evaluation: (-p.y, 3*p.x, -p.x, p.y).
+const G1Prepared = struct {
+    neg_y: Fp,
+    x3: Fp,
+    neg_x: Fp,
+    y: Fp,
+
+    fn init(p: G1Affine) G1Prepared {
+        assert(!p.is_infinity);
+        const x3 = p.x.double().add(p.x);
+        return .{ .neg_y = p.y.neg(), .x3 = x3, .neg_x = p.x.neg(), .y = p.y };
     }
 };
 
-/// Line coefficients before scaling by the G1 point: l = c0 yP + c1 xP w + c2 v w.
-const Line = struct { c0: Fp2, c1: Fp2, c2: Fp2 };
-
-fn double_step(state: *Accumulator, degenerate: *bool) Line {
+fn double_step_scaled(
+    state: *Accumulator,
+    out_line: *Line,
+    prep: *const G1Prepared,
+    degenerate: *bool,
+) void {
+    if (comptime arm64_asm.supported) {
+        if (arm64_asm.g2_double_step_scaled(state, out_line, &prep.neg_y, &prep.x3)) {
+            degenerate.* = true;
+        }
+        return;
+    }
     const a = state.x.mul(state.y).half();
     const b = state.y.square();
     const c = state.z.square();
@@ -84,19 +102,31 @@ fn double_step(state: *Accumulator, degenerate: *bool) Line {
     const i = e.sub(b);
     const j = state.x.square();
     state.x = a.mul(b.sub(f));
-    state.y = if (comptime arm64_asm.supported)
-        arm64_asm.fp2_sqr_sub_3sqr(&g, &e)
-    else blk: {
-        const e_squared = e.square();
-        break :blk g.square().sub(e_squared.double().add(e_squared));
-    };
+    const e_squared = e.square();
+    state.y = g.square().sub(e_squared.double().add(e_squared));
     state.z = b.mul(h);
     if (state.z.is_zero()) degenerate.* = true;
-    return .{ .c0 = h.neg(), .c1 = j.double().add(j), .c2 = i };
+    out_line.* = .{
+        .c0 = h.mul_by_fp(prep.neg_y),
+        .c1 = j.mul_by_fp(prep.x3),
+        .c2 = i,
+    };
 }
 
-fn add_step(state: *Accumulator, q: G2Affine, degenerate: *bool) Line {
+fn add_step_scaled(
+    state: *Accumulator,
+    q: *const G2Affine,
+    prep: *const G1Prepared,
+    out_line: *Line,
+    degenerate: *bool,
+) void {
     assert(!q.is_infinity);
+    if (comptime arm64_asm.supported) {
+        if (arm64_asm.g2_add_step_scaled(state, &q.x, &q.y, &prep.neg_x, &prep.y, out_line)) {
+            degenerate.* = true;
+        }
+        return;
+    }
     const theta = state.y.sub(q.y.mul(state.z));
     const lambda = state.x.sub(q.x.mul(state.z));
     const c = theta.square();
@@ -106,52 +136,53 @@ fn add_step(state: *Accumulator, q: G2Affine, degenerate: *bool) Line {
     const g = state.x.mul(d);
     const h = e.add(f).sub(g.double());
     state.x = lambda.mul(h);
-    state.y = if (comptime arm64_asm.supported) blk: {
-        const gh = g.sub(h);
-        break :blk arm64_asm.fp2_mul_sub(&theta, &gh, &e, &state.y);
-    } else theta.mul(g.sub(h)).sub(e.mul(state.y));
+    state.y = theta.mul(g.sub(h)).sub(e.mul(state.y));
     state.z = state.z.mul(e);
     if (state.z.is_zero()) degenerate.* = true;
-    const j = if (comptime arm64_asm.supported)
-        arm64_asm.fp2_mul_sub(&theta, &q.x, &lambda, &q.y)
-    else
-        theta.mul(q.x).sub(lambda.mul(q.y));
-    return .{ .c0 = lambda, .c1 = theta.neg(), .c2 = j };
+    out_line.* = .{
+        .c0 = lambda.mul_by_fp(prep.y),
+        .c1 = theta.mul_by_fp(prep.neg_x),
+        .c2 = theta.mul(q.x).sub(lambda.mul(q.y)),
+    };
 }
 
-fn evaluate_into(f: *Fp12, line: *const Line, p: G1Affine) void {
-    const d0 = line.c0.mul_by_fp(p.y);
-    const d3 = line.c1.mul_by_fp(p.x);
-    Fp12.mul_by_034_into(f, f, &d0, &d3, &line.c2);
-}
-
-fn evaluate_batch_into(
-    f: *Fp12,
-    lines: []const Line,
-    g1_points: []const G1Affine,
-    is_first: bool,
+fn add_line_only_scaled(
+    state: *const Accumulator,
+    q: *const G2Affine,
+    prep: *const G1Prepared,
+    out_line: *Line,
 ) void {
-    assert(lines.len == g1_points.len);
+    assert(!q.is_infinity);
+    if (comptime arm64_asm.supported) {
+        arm64_asm.g2_add_line_only_scaled(state, &q.x, &q.y, &prep.neg_x, &prep.y, out_line);
+        return;
+    }
+    const theta = state.y.sub(q.y.mul(state.z));
+    const lambda = state.x.sub(q.x.mul(state.z));
+    out_line.* = .{
+        .c0 = lambda.mul_by_fp(prep.y),
+        .c1 = theta.mul_by_fp(prep.neg_x),
+        .c2 = theta.mul(q.x).sub(lambda.mul(q.y)),
+    };
+}
+
+fn evaluate_batch_into(f: *Fp12, lines: []const Line, is_first: bool) void {
+    assert(lines.len > 0);
     var index: usize = 0;
     while (index + 1 < lines.len) : (index += 2) {
         const l0 = &lines[index];
         const l1 = &lines[index + 1];
-        const p0 = g1_points[index];
-        const p1 = g1_points[index + 1];
-        const a0 = l0.c0.mul_by_fp(p0.y);
-        const a3 = l0.c1.mul_by_fp(p0.x);
-        const b0 = l1.c0.mul_by_fp(p1.y);
-        const b3 = l1.c1.mul_by_fp(p1.x);
         if (is_first and index == 0) {
-            Fp12.mul_lines_into(f, &a0, &a3, &l0.c2, &b0, &b3, &l1.c2);
+            Fp12.mul_lines_into(f, &l0.c0, &l0.c1, &l0.c2, &l1.c0, &l1.c1, &l1.c2);
         } else {
             var pair: Fp12 = undefined;
-            Fp12.mul_lines_into(&pair, &a0, &a3, &l0.c2, &b0, &b3, &l1.c2);
+            Fp12.mul_lines_into(&pair, &l0.c0, &l0.c1, &l0.c2, &l1.c0, &l1.c1, &l1.c2);
             Fp12.mul_by_01234_into(f, f, &pair);
         }
     }
     if (index < lines.len) {
-        evaluate_into(f, &lines[index], g1_points[index]);
+        const l = &lines[index];
+        Fp12.mul_by_034_into(f, f, &l.c0, &l.c1, &l.c2);
     }
 }
 
@@ -164,7 +195,7 @@ fn verify_chunk_subgroups(
         const ok = if (degenerate[index])
             g2.is_in_subgroup(q)
         else
-            g2.is_in_subgroup_from_six_x_plus_two(q, states[index].to_jacobian());
+            g2.is_in_subgroup_from_six_x_plus_two(q, accumulator_to_jacobian(states[index]));
         if (!ok) return error.PointNotInSubgroup;
     }
 }
@@ -178,12 +209,14 @@ fn miller_loop_impl(
     assert(g1_points.len <= chunk_pairs_max);
     var states: [chunk_pairs_max]Accumulator = undefined;
     var negated: [chunk_pairs_max]G2Affine = undefined;
+    var prepared: [chunk_pairs_max]G1Prepared = undefined;
     var degenerate: [chunk_pairs_max]bool = @splat(false);
     var lines: [chunk_pairs_max]Line = undefined;
     for (g1_points, g2_points, 0..) |p, q, index| {
         assert(!p.is_infinity and !q.is_infinity);
         states[index] = .{ .x = q.x, .y = q.y, .z = Fp2.one };
         negated[index] = q.neg();
+        prepared[index] = G1Prepared.init(p);
     }
     var f = Fp12.one;
     var bit_index: u32 = ate_loop_naf.len - 1;
@@ -192,16 +225,27 @@ fn miller_loop_impl(
         const is_first = bit_index == ate_loop_naf.len - 2;
         if (!is_first) Fp12.square_into(&f, &f);
         for (0..g1_points.len) |index| {
-            lines[index] = double_step(&states[index], &degenerate[index]);
+            double_step_scaled(
+                &states[index],
+                &lines[index],
+                &prepared[index],
+                &degenerate[index],
+            );
         }
-        evaluate_batch_into(&f, lines[0..g1_points.len], g1_points, is_first);
+        evaluate_batch_into(&f, lines[0..g1_points.len], is_first);
         const digit = ate_loop_naf[bit_index];
         if (digit == 0) continue;
-        for (g2_points, 0..) |q, index| {
-            const addend = if (digit == 1) q else negated[index];
-            lines[index] = add_step(&states[index], addend, &degenerate[index]);
+        for (g2_points, 0..) |*q, index| {
+            const addend = if (digit == 1) q else &negated[index];
+            add_step_scaled(
+                &states[index],
+                addend,
+                &prepared[index],
+                &lines[index],
+                &degenerate[index],
+            );
         }
-        evaluate_batch_into(&f, lines[0..g1_points.len], g1_points, false);
+        evaluate_batch_into(&f, lines[0..g1_points.len], false);
     }
     if (check_subgroup) {
         try verify_chunk_subgroups(
@@ -210,17 +254,15 @@ fn miller_loop_impl(
             degenerate[0..g1_points.len],
         );
     }
-    for (g1_points, g2_points, 0..) |p, q, index| {
+    for (g2_points, 0..) |q, index| {
         const q1 = g2.psi_affine(q);
-        const q2 = g2.psi_affine(q1).neg();
-        const l1 = add_step(&states[index], q1, &degenerate[index]);
-        const l2 = add_step(&states[index], q2, &degenerate[index]);
-        const a0 = l1.c0.mul_by_fp(p.y);
-        const a3 = l1.c1.mul_by_fp(p.x);
-        const b0 = l2.c0.mul_by_fp(p.y);
-        const b3 = l2.c1.mul_by_fp(p.x);
+        const q2 = g2.neg_psi2_affine(q);
+        var l1: Line = undefined;
+        var l2: Line = undefined;
+        add_step_scaled(&states[index], &q1, &prepared[index], &l1, &degenerate[index]);
+        add_line_only_scaled(&states[index], &q2, &prepared[index], &l2);
         var pair: Fp12 = undefined;
-        Fp12.mul_lines_into(&pair, &a0, &a3, &l1.c2, &b0, &b3, &l2.c2);
+        Fp12.mul_lines_into(&pair, &l1.c0, &l1.c1, &l1.c2, &l2.c0, &l2.c1, &l2.c2);
         Fp12.mul_by_01234_into(&f, &f, &pair);
     }
     return f;
@@ -243,48 +285,45 @@ inline fn cyclotomic_square_n_in_place(value: *Fp12, comptime count: u32) void {
     for (0..count) |_| Fp12.cyclotomic_square_into(value, value);
 }
 
-/// f^x for f in the cyclotomic subgroup via a 16-mul addition chain (vs 23 in NAF).
+/// f^x for f in the cyclotomic subgroup via a 13-mul, 62-sqr signed chain (free conjugate).
 fn cyclotomic_pow_x_into(out: *Fp12, f: *const Fp12) void {
-    var x_10: Fp12 = undefined;
-    var x_100: Fp12 = undefined;
-    var x_1000: Fp12 = undefined;
-    var x_10000: Fp12 = undefined;
-    var x_10001: Fp12 = undefined;
-    var x_10011: Fp12 = undefined;
-    var x_10100: Fp12 = undefined;
-    var x_11001: Fp12 = undefined;
-    var x_100111: Fp12 = undefined;
-    var x_101001: Fp12 = undefined;
-    Fp12.cyclotomic_square_into(&x_10, f);
-    Fp12.cyclotomic_square_into(&x_100, &x_10);
-    Fp12.cyclotomic_square_into(&x_1000, &x_100);
-    Fp12.cyclotomic_square_into(&x_10000, &x_1000);
-    Fp12.mul_into(&x_10001, f, &x_10000);
-    Fp12.mul_into(&x_10011, &x_10, &x_10001);
-    Fp12.mul_into(&x_10100, f, &x_10011);
-    Fp12.mul_into(&x_11001, &x_1000, &x_10001);
-    Fp12.mul_into(&x_100111, &x_10011, &x_10100);
-    Fp12.mul_into(&x_101001, &x_10, &x_100111);
-    out.* = x_10001;
+    var f_conj = f.*;
+    f_conj.c1 = f_conj.c1.neg();
+    var x4: Fp12 = undefined;
+    Fp12.cyclotomic_square_into(&x4, f);
+    Fp12.cyclotomic_square_into(&x4, &x4);
+    var x15: Fp12 = undefined;
+    Fp12.cyclotomic_square_into(&x15, &x4);
+    Fp12.cyclotomic_square_into(&x15, &x15);
+    Fp12.mul_into(&x15, &x15, &f_conj);
+    var x19: Fp12 = undefined;
+    Fp12.mul_into(&x19, &x15, &x4);
+    x15.c1 = x15.c1.neg();
+    var x19_conj = x19;
+    x19_conj.c1 = x19_conj.c1.neg();
+    out.* = x19;
+    cyclotomic_square_n_in_place(out, 3);
+    Fp12.mul_into(out, out, &x19_conj);
+    cyclotomic_square_n_in_place(out, 2);
+    Fp12.mul_into(out, out, &x19);
+    cyclotomic_square_n_in_place(out, 6);
+    Fp12.mul_into(out, out, &x19);
     cyclotomic_square_n_in_place(out, 7);
-    Fp12.mul_into(out, out, &x_100);
-    Fp12.mul_into(out, out, &x_11001);
+    Fp12.mul_into(out, out, &x19);
+    cyclotomic_square_n_in_place(out, 6);
+    Fp12.mul_into(out, out, &x19_conj);
+    cyclotomic_square_n_in_place(out, 8);
+    Fp12.mul_into(out, out, &x19);
+    cyclotomic_square_n_in_place(out, 2);
+    Fp12.mul_into(out, out, &f_conj);
+    cyclotomic_square_n_in_place(out, 5);
+    Fp12.mul_into(out, out, &x19_conj);
     cyclotomic_square_n_in_place(out, 7);
-    Fp12.mul_into(out, out, &x_11001);
-    cyclotomic_square_n_in_place(out, 8);
-    Fp12.mul_into(out, out, &x_101001);
-    Fp12.mul_into(out, out, &x_10);
-    cyclotomic_square_n_in_place(out, 6);
-    Fp12.mul_into(out, out, &x_10001);
-    cyclotomic_square_n_in_place(out, 8);
-    Fp12.mul_into(out, out, &x_101001);
-    cyclotomic_square_n_in_place(out, 6);
-    Fp12.mul_into(out, out, &x_101001);
-    cyclotomic_square_n_in_place(out, 10);
-    Fp12.mul_into(out, out, &x_100111);
-    cyclotomic_square_n_in_place(out, 6);
-    Fp12.mul_into(out, out, &x_101001);
-    Fp12.mul_into(out, out, &x_1000);
+    Fp12.mul_into(out, out, &x19);
+    cyclotomic_square_n_in_place(out, 3);
+    Fp12.mul_into(out, out, &x19_conj);
+    cyclotomic_square_n_in_place(out, 9);
+    Fp12.mul_into(out, out, &x15);
 }
 
 fn cyclotomic_pow_negative_x_into(out: *Fp12, f: *const Fp12) void {
