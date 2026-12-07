@@ -277,6 +277,12 @@ fn pow_odd(out: []Limb, base: Padded, exponent: Padded, m: []const Limb, pool: [
     const n = m.len;
     assert(m[0] & 1 == 1 and (n > 1 or m[0] > 1));
     assert(out.len == n and pool.len >= pool_limbs(n));
+    if (comptime bigint.has_arm64_mont32) {
+        if (n == 32) {
+            pow_odd_32(out[0..32], base, exponent, m[0..32], pool[0 .. 2 * 32 + 2]);
+            return;
+        }
+    }
     const t = pool[0 .. 2 * n + 2]; // also the reducer's 2n + 1 scratch before first use
     const table = pool[2 * n + 2 ..][0 .. table_entries * n]; // entry i at [i * n ..][0..n]
     const squared = pool[(2 + table_entries) * n + 2 ..][0..n];
@@ -342,6 +348,83 @@ fn exponentiate(
             bigint.montgomery_mul(acc, acc, entry, m, constant, t);
         } else {
             @memcpy(acc, entry);
+            started = true;
+        }
+        end = low;
+    }
+    assert(started);
+}
+
+fn window_for_32(bits: u64) u6 {
+    assert(bits > 0);
+    if (bits > 540) return 6;
+    return window_for(bits);
+}
+
+/// Dedicated 32-limb (2048-bit) odd-modulus path using the AArch64 fused Montgomery context
+/// and up to 6-bit sliding window (8 KiB stack table, keeping `workspace_limbs` unchanged).
+fn pow_odd_32(
+    out: *[32]Limb,
+    base: Padded,
+    exponent: Padded,
+    m: *const [32]Limb,
+    reduce_scratch: []Limb,
+) void {
+    assert(bigint.has_arm64_mont32);
+    assert(m[0] & 1 == 1 and reduce_scratch.len >= 65);
+    const ctx = bigint.MontgomeryCtx32.init(m);
+    var table: [32][32]Limb = undefined;
+    bigint.reduce_shifted(&table[0], m, base, 32, reduce_scratch);
+    const bits = exponent.bit_length();
+    const window = window_for_32(bits);
+    if (window > 1) {
+        var squared: [32]Limb = undefined;
+        ctx.mont_sqr(&squared, &table[0]);
+        for (1..(@as(usize, 1) << (window - 1))) |index| {
+            ctx.mont_mul(&table[index], &table[index - 1], &squared);
+        }
+    }
+    var acc: [32]Limb = undefined;
+    exponentiate_32(&acc, &table, exponent, bits, window, &ctx);
+    ctx.from_mont(out, &acc);
+    assert(bigint.compare(out, m) == .lt);
+}
+
+fn exponentiate_32(
+    acc: *[32]Limb,
+    table: *const [32][32]Limb,
+    exponent: Padded,
+    bits: u64,
+    window: u6,
+    ctx: *const bigint.MontgomeryCtx32,
+) void {
+    assert(bits > 0 and exponent.bit(bits - 1));
+    assert(window >= 1 and window <= 6);
+    var started = false;
+    var end = bits;
+    while (end > 0) {
+        const top = end - 1;
+        if (!exponent.bit(top)) {
+            assert(started);
+            ctx.mont_sqr(acc, acc);
+            end -= 1;
+            continue;
+        }
+        var low: u64 = if (top + 1 >= window) top + 1 - window else 0;
+        while (!exponent.bit(low)) low += 1;
+        var value: usize = 0;
+        var cursor = top + 1;
+        while (cursor > low) {
+            cursor -= 1;
+            value = (value << 1) | @intFromBool(exponent.bit(cursor));
+        }
+        assert(value & 1 == 1 and value < (@as(usize, 1) << window));
+        const entry = &table[value >> 1];
+        if (started) {
+            for (0..top - low + 1) |_| ctx.mont_sqr(acc, acc);
+            ctx.mont_mul(acc, acc, entry);
+        } else {
+            acc.* = entry.*;
             started = true;
         }
         end = low;
@@ -991,4 +1074,42 @@ test "modexp: scratch path agrees with the static path up to 1024 bytes" {
         try modexp_with_scratch(&base, &exponent, modulus, got[0..modulus.len], &scratch);
         try testing.expectEqualSlices(u8, want[0..modulus.len], got[0..modulus.len]);
     }
+}
+
+test "modexp: 256-byte odd moduli match oracle across window sizes and edge cases" {
+    var prng = Prng.init(0x32303438);
+    var base: [256]u8 = undefined;
+    var modulus: [256]u8 = undefined;
+    var exp_all_ones: [128]u8 = @splat(0xff);
+    var exp_rand: [128]u8 = undefined;
+    prng.fill(&base);
+    prng.fill(&modulus);
+    modulus[0] |= 0x80;
+    modulus[255] |= 1;
+    try expect_matches_oracle(&base, &exp_all_ones, &modulus);
+
+    prng.fill(&exp_rand);
+    exp_rand[0] |= 0x80;
+    try expect_matches_oracle(&base, &exp_rand, &modulus);
+
+    // Small exponents exercising window sizes 1..5 on 32-limb moduli.
+    const small_exps = [_][]const u8{ &.{0}, &.{1}, &.{2}, &.{3}, &.{ 0x01, 0x00, 0x01 } };
+    for (small_exps) |e| try expect_matches_oracle(&base, e, &modulus);
+
+    // Boundary 2048-bit moduli: all-ones (2^2048 - 1) and minimal 32-limb odd (2^1984 + 1).
+    @memset(&modulus, 0xff);
+    try expect_matches_oracle(&base, &exp_rand, &modulus);
+    @memset(&modulus, 0);
+    modulus[7] = 1;
+    modulus[255] = 1;
+    try expect_matches_oracle(&base, &exp_rand, &modulus);
+
+    // Base zero, base one, and base == modulus - 1.
+    var zero_base: [256]u8 = @splat(0);
+    try expect_matches_oracle(&zero_base, &exp_all_ones, &modulus);
+    zero_base[255] = 1;
+    try expect_matches_oracle(&zero_base, &exp_all_ones, &modulus);
+    var max_base = modulus;
+    max_base[255] -= 1;
+    try expect_matches_oracle(&max_base, &exp_rand, &modulus);
 }

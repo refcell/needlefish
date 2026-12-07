@@ -6,12 +6,14 @@
 //! `std.math.big` is used only as a test oracle.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
 
 pub const Limb = u64;
 pub const limb_bits = 64;
 pub const limb_bytes = 8;
+pub const has_arm64_mont32: bool = builtin.cpu.arch == .aarch64;
 
 comptime {
     assert(@bitSizeOf(Limb) == limb_bits);
@@ -515,6 +517,11 @@ fn montgomery_reduce_fixed(
 }
 
 fn mul_wide_16(a: *const [16]Limb, b: *const [16]Limb) [32]Limb {
+    if (comptime has_arm64_mont32) {
+        var w: [32]Limb = undefined;
+        arm64_mont32.mul_16(&w, a, b);
+        return w;
+    }
     var w: [32]Limb = @splat(0);
     inline for (0..16) |i| {
         w[i + 16] = mul_add_fixed(16, w[i..][0..16], a, b[i]);
@@ -523,6 +530,11 @@ fn mul_wide_16(a: *const [16]Limb, b: *const [16]Limb) [32]Limb {
 }
 
 fn sqr_wide_16(a: *const [16]Limb) [32]Limb {
+    if (comptime has_arm64_mont32) {
+        var w: [32]Limb = undefined;
+        arm64_mont32.sqr_16(&w, a);
+        return w;
+    }
     var w: [32]Limb = @splat(0);
     inline for (0..15) |i| {
         w[i + 16] = mul_add_row(w[2 * i + 1 .. i + 16], a[i + 1 .. 16], a[i]);
@@ -583,6 +595,11 @@ fn combine_karatsuba_32(
 }
 
 fn mul_wide_32(a: *const [32]Limb, b: *const [32]Limb) [64]Limb {
+    if (comptime has_arm64_mont32) {
+        var w: [64]Limb = undefined;
+        arm64_mont32.mul_32(&w, a, b);
+        return w;
+    }
     const p0 = mul_wide_16(a[0..16], b[0..16]);
     const p2 = mul_wide_16(a[16..32], b[16..32]);
     var da: [16]Limb = undefined;
@@ -594,12 +611,1948 @@ fn mul_wide_32(a: *const [32]Limb, b: *const [32]Limb) [64]Limb {
 }
 
 fn sqr_wide_32(a: *const [32]Limb) [64]Limb {
+    if (comptime has_arm64_mont32) {
+        var w: [64]Limb = undefined;
+        arm64_mont32.sqr_32(&w, a);
+        return w;
+    }
     const p0 = sqr_wide_16(a[0..16]);
     const p2 = sqr_wide_16(a[16..32]);
     var da: [16]Limb = undefined;
     _ = abs_diff_16(&da, a[16..32], a[0..16]);
     const pm = sqr_wide_16(&da);
     return combine_karatsuba_32(&p0, &p2, &pm, false);
+}
+
+/// Precomputed 2048-bit (32-limb) Montgomery context for the AArch64 fused scalar+NEON
+/// 2-step reduction kernel. Offsets are fixed by assembly layout.
+pub const MontgomeryCtx32 = extern struct {
+    m: [32]Limb,
+    mu16: [16]Limb,
+    m3_r29: [20]u32,
+    m23_r29: [20]u32,
+
+    comptime {
+        assert(@offsetOf(MontgomeryCtx32, "m") == 0);
+        assert(@offsetOf(MontgomeryCtx32, "mu16") == 256);
+        assert(@offsetOf(MontgomeryCtx32, "m3_r29") == 384);
+        assert(@offsetOf(MontgomeryCtx32, "m23_r29") == 464);
+        assert(@sizeOf(MontgomeryCtx32) == 544);
+    }
+
+    pub fn init(m: *const [32]Limb) MontgomeryCtx32 {
+        assert(has_arm64_mont32);
+        assert(m[0] & 1 == 1);
+        var ctx: MontgomeryCtx32 = undefined;
+        ctx.m = m.*;
+
+        // 4 Newton-Raphson iterations: inv = m_lo^-1 mod 2^1024, then mu16 = -inv mod 2^1024.
+        var inv: [16]Limb = @splat(0);
+        inv[0] = inverse_limb(m[0]);
+        var t: [16]Limb = undefined;
+        var prod: [16]Limb = undefined;
+        for (0..4) |_| {
+            arm64_mont32.mul_low_16(&t, m[0..16], &inv);
+            var borrow: u64 = 0;
+            for (0..16) |i| {
+                const rhs: u64 = if (i == 0) 2 else 0;
+                const d1 = @subWithOverflow(rhs, t[i]);
+                const d2 = @subWithOverflow(d1[0], borrow);
+                t[i] = d2[0];
+                borrow = @as(u64, d1[1]) + d2[1];
+            }
+            arm64_mont32.mul_low_16(&prod, &inv, &t);
+            inv = prod;
+        }
+        var borrow: u64 = 0;
+        for (0..16) |i| {
+            const d1 = @subWithOverflow(@as(u64, 0), inv[i]);
+            const d2 = @subWithOverflow(d1[0], borrow);
+            ctx.mu16[i] = d2[0];
+            borrow = @as(u64, d1[1]) + d2[1];
+        }
+        assert(m[0] *% ctx.mu16[0] == std.math.maxInt(Limb));
+
+        unpack_8_to_r29(&ctx.m3_r29, m[24..32], 0);
+        var m23: [8]Limb = undefined;
+        const carry = add(&m23, m[16..24], m[24..32]);
+        unpack_8_to_r29(&ctx.m23_r29, &m23, carry);
+        return ctx;
+    }
+
+    /// out = a * a * 2^-2048 mod m. `out` may alias `a`.
+    pub fn mont_sqr(self: *const MontgomeryCtx32, out: *[32]Limb, a: *const [32]Limb) void {
+        assert(has_arm64_mont32);
+        assert(compare(a, &self.m) == .lt);
+        var wide: [64]Limb = undefined;
+        arm64_mont32.sqr_32(&wide, a);
+        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        assert(compare(out, &self.m) == .lt);
+    }
+
+    /// out = a * b * 2^-2048 mod m. `out` may alias `a` or `b`.
+    pub fn mont_mul(
+        self: *const MontgomeryCtx32,
+        out: *[32]Limb,
+        a: *const [32]Limb,
+        b: *const [32]Limb,
+    ) void {
+        assert(has_arm64_mont32);
+        assert(compare(a, &self.m) == .lt and compare(b, &self.m) == .lt);
+        var wide: [64]Limb = undefined;
+        arm64_mont32.mul_32(&wide, a, b);
+        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        assert(compare(out, &self.m) == .lt);
+    }
+
+    /// out = a * 2^-2048 mod m (leave Montgomery form without multiplying by 1).
+    pub fn from_mont(self: *const MontgomeryCtx32, out: *[32]Limb, a: *const [32]Limb) void {
+        assert(has_arm64_mont32);
+        assert(compare(a, &self.m) == .lt);
+        var wide: [64]Limb = @splat(0);
+        wide[0..32].* = a.*;
+        arm64_mont32.redc_32_hybrid(out, &wide, self);
+        assert(compare(out, &self.m) == .lt);
+    }
+};
+
+fn unpack_8_to_r29(out: *[20]u32, a: *const [8]Limb, extra_bit: Limb) void {
+    assert(extra_bit <= 1);
+    @memset(out, 0);
+    var bit_pos: u32 = 0;
+    for (0..18) |k| {
+        const limb_index = bit_pos >> 6;
+        const shift: u6 = @truncate(bit_pos & 63);
+        var value: u64 = if (limb_index < 8) a[limb_index] >> shift else 0;
+        if (shift > 35) {
+            const hi_word: u64 = if (limb_index + 1 < 8) a[limb_index + 1] else extra_bit;
+            value |= hi_word << @as(u6, @truncate(@as(u7, 64) - shift));
+        }
+        out[k] = @truncate(value & 0x1FFF_FFFF);
+        bit_pos += 29;
+    }
+    assert(out[18] == 0 and out[19] == 0);
+}
+
+const arm64_mont32 = struct {
+    const sym_prefix = if (builtin.object_format == .macho) "_" else "";
+    const text_section = if (builtin.object_format == .macho)
+        ".section __TEXT,__text,regular,pure_instructions\n"
+    else
+        ".text\n";
+    const hidden_dir = if (builtin.object_format == .macho)
+        ".private_extern "
+    else
+        ".hidden ";
+
+    extern fn nf_bigint_mul_low_16(
+        out: *[16]Limb,
+        a: *const [16]Limb,
+        b: *const [16]Limb,
+    ) callconv(.c) void;
+    extern fn nf_bigint_sqr_16(out: *[32]Limb, a: *const [16]Limb) callconv(.c) void;
+    extern fn nf_bigint_mul_16(
+        out: *[32]Limb,
+        a: *const [16]Limb,
+        b: *const [16]Limb,
+    ) callconv(.c) void;
+    extern fn nf_bigint_sqr_32(out: *[64]Limb, a: *const [32]Limb) callconv(.c) void;
+    extern fn nf_bigint_mul_32(
+        out: *[64]Limb,
+        a: *const [32]Limb,
+        b: *const [32]Limb,
+    ) callconv(.c) void;
+    extern fn nf_bigint_redc_32_hybrid(
+        out: *[32]Limb,
+        w: *[64]Limb,
+        ctx: *const MontgomeryCtx32,
+    ) callconv(.c) void;
+
+    fn mul_low_16(out: *[16]Limb, a: *const [16]Limb, b: *const [16]Limb) void {
+        if (comptime has_arm64_mont32) nf_bigint_mul_low_16(out, a, b) else unreachable;
+    }
+    fn sqr_16(out: *[32]Limb, a: *const [16]Limb) void {
+        if (comptime has_arm64_mont32) nf_bigint_sqr_16(out, a) else unreachable;
+    }
+    fn mul_16(out: *[32]Limb, a: *const [16]Limb, b: *const [16]Limb) void {
+        if (comptime has_arm64_mont32) nf_bigint_mul_16(out, a, b) else unreachable;
+    }
+    fn sqr_32(out: *[64]Limb, a: *const [32]Limb) void {
+        if (comptime has_arm64_mont32) nf_bigint_sqr_32(out, a) else unreachable;
+    }
+    fn mul_32(out: *[64]Limb, a: *const [32]Limb, b: *const [32]Limb) void {
+        if (comptime has_arm64_mont32) nf_bigint_mul_32(out, a, b) else unreachable;
+    }
+    fn redc_32_hybrid(
+        out: *[32]Limb,
+        w: *[64]Limb,
+        ctx: *const MontgomeryCtx32,
+    ) void {
+        if (comptime has_arm64_mont32) nf_bigint_redc_32_hybrid(out, w, ctx) else unreachable;
+    }
+
+    fn sym(comptime name: []const u8) []const u8 {
+        return sym_prefix ++ name;
+    }
+
+    fn fn_hdr(comptime name: []const u8, comptime exported: bool) []const u8 {
+        const dir = if (exported) ".globl " else hidden_dir;
+        return ".p2align 4\n" ++ dir ++ sym(name) ++ "\n" ++ sym(name) ++ ":\n";
+    }
+
+    fn emit_mul8_row0(
+        ops: *[400][]const u8,
+        n: *usize,
+        w: *[9][]const u8,
+        out_p: []const u8,
+        a_reg: [8][]const u8,
+    ) void {
+        ops[n.*] = "  mul   " ++ w[0] ++ ", x3, x21";
+        n.* += 1;
+        ops[n.*] = "  umulh " ++ w[1] ++ ", x3, x21";
+        n.* += 1;
+        inline for (1..8) |i| {
+            const tmp = if (i % 2 == 1) "x22" else "x23";
+            const add_op = if (i == 1) "  adds  " else "  adcs  ";
+            ops[n.*] = "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = "  umulh " ++ w[i + 1] ++ ", " ++ a_reg[i] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = add_op ++ w[i] ++ ", " ++ w[i] ++ ", " ++ tmp;
+            n.* += 1;
+        }
+        ops[n.*] = "  adc   " ++ w[8] ++ ", " ++ w[8] ++ ", xzr";
+        n.* += 1;
+        ops[n.*] = "  str   " ++ w[0] ++ ", [" ++ out_p ++ "]";
+        n.* += 1;
+        const old0 = w[0];
+        inline for (0..8) |k| w[k] = w[k + 1];
+        w[8] = old0;
+    }
+
+    fn emit_mul8_rowj(
+        ops: *[400][]const u8,
+        n: *usize,
+        w: *[9][]const u8,
+        out_p: []const u8,
+        b_p: []const u8,
+        a_reg: [8][]const u8,
+        comptime j: usize,
+    ) void {
+        ops[n.*] = std.fmt.comptimePrint("  ldr   x21, [{s}, #{d}]", .{ b_p, j * 8 });
+        n.* += 1;
+        inline for (0..8) |i| {
+            const tmp = if (i % 2 == 0) "x22" else "x23";
+            const add_op = if (i == 0) "  adds  " else "  adcs  ";
+            ops[n.*] = "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = add_op ++ w[i] ++ ", " ++ w[i] ++ ", " ++ tmp;
+            n.* += 1;
+        }
+        ops[n.*] = "  adc   x26, xzr, xzr";
+        n.* += 1;
+        inline for (0..8) |i| {
+            const tmp = if (i % 2 == 0) "x24" else "x25";
+            ops[n.*] = "  umulh " ++ tmp ++ ", " ++ a_reg[i] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = if (i == 0)
+                "  adds  " ++ w[1] ++ ", " ++ w[1] ++ ", " ++ tmp
+            else if (i < 7)
+                "  adcs  " ++ w[i + 1] ++ ", " ++ w[i + 1] ++ ", " ++ tmp
+            else
+                "  adc   " ++ w[8] ++ ", x26, " ++ tmp;
+            n.* += 1;
+        }
+        ops[n.*] = std.fmt.comptimePrint("  str   {s}, [{s}, #{d}]", .{ w[0], out_p, j * 8 });
+        n.* += 1;
+        const old0 = w[0];
+        inline for (0..8) |k| w[k] = w[k + 1];
+        w[8] = old0;
+    }
+
+    fn build_scalar_mul8_ops(
+        out_p: []const u8,
+        a_p: []const u8,
+        b_p: []const u8,
+    ) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [400][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const a_reg = [8][]const u8{ "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10" };
+        comptime var w = [9][]const u8{
+            "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20",
+        };
+        ops[n] = "  ldp   x3,  x4,  [" ++ a_p ++ "]";
+        ops[n + 1] = "  ldp   x5,  x6,  [" ++ a_p ++ ", #16]";
+        ops[n + 2] = "  ldp   x7,  x8,  [" ++ a_p ++ ", #32]";
+        ops[n + 3] = "  ldp   x9,  x10, [" ++ a_p ++ ", #48]";
+        ops[n + 4] = "  ldr   x21, [" ++ b_p ++ "]";
+        n += 5;
+        emit_mul8_row0(&ops, &n, &w, out_p, a_reg);
+        inline for (1..8) |j| emit_mul8_rowj(&ops, &n, &w, out_p, b_p, a_reg, j);
+        ops[n] = "  stp   " ++ w[0] ++ ", " ++ w[1] ++ ", [" ++ out_p ++ ", #64]";
+        ops[n + 1] = "  stp   " ++ w[2] ++ ", " ++ w[3] ++ ", [" ++ out_p ++ ", #80]";
+        ops[n + 2] = "  stp   " ++ w[4] ++ ", " ++ w[5] ++ ", [" ++ out_p ++ ", #96]";
+        ops[n + 3] = "  stp   " ++ w[6] ++ ", " ++ w[7] ++ ", [" ++ out_p ++ ", #112]";
+        n += 4;
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_mul_hi9_rowj(
+        ops: *[250][]const u8,
+        n: *usize,
+        b_p: []const u8,
+        a_reg: [8][]const u8,
+        c_reg: [9][]const u8,
+        comptime j: usize,
+    ) void {
+        ops[n.*] = std.fmt.comptimePrint("  ldr   x21, [{s}, #{d}]", .{ b_p, j * 8 });
+        n.* += 1;
+        inline for (0..j + 1) |k| {
+            const i = 7 - j + k;
+            const tmp = if (k % 2 == 0) "x22" else "x23";
+            const add_op = if (k == 0) "  adds  " else "  adcs  ";
+            ops[n.*] = "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = add_op ++ c_reg[k] ++ ", " ++ c_reg[k] ++ ", " ++ tmp;
+            n.* += 1;
+        }
+        ops[n.*] = "  adc   x24, xzr, xzr";
+        n.* += 1;
+        if (j <= 6) {
+            ops[n.*] = "  umulh x22, " ++ a_reg[6 - j] ++ ", x21";
+            n.* += 1;
+            ops[n.*] = "  adds  " ++ c_reg[0] ++ ", " ++ c_reg[0] ++ ", x22";
+            n.* += 1;
+            inline for (0..j + 1) |k| {
+                const i = 7 - j + k;
+                const tmp = if (k % 2 == 0) "x23" else "x22";
+                ops[n.*] = "  umulh " ++ tmp ++ ", " ++ a_reg[i] ++ ", x21";
+                n.* += 1;
+                ops[n.*] = if (k < j)
+                    "  adcs  " ++ c_reg[k + 1] ++ ", " ++ c_reg[k + 1] ++ ", " ++ tmp
+                else
+                    "  adc   " ++ c_reg[j + 1] ++ ", x24, " ++ tmp;
+                n.* += 1;
+            }
+        } else {
+            inline for (0..8) |k| {
+                const tmp = if (k % 2 == 0) "x22" else "x23";
+                ops[n.*] = "  umulh " ++ tmp ++ ", " ++ a_reg[k] ++ ", x21";
+                n.* += 1;
+                ops[n.*] = if (k == 0)
+                    "  adds  " ++ c_reg[1] ++ ", " ++ c_reg[1] ++ ", " ++ tmp
+                else if (k < 7)
+                    "  adcs  " ++ c_reg[k + 1] ++ ", " ++ c_reg[k + 1] ++ ", " ++ tmp
+                else
+                    "  adc   " ++ c_reg[8] ++ ", x24, " ++ tmp;
+                n.* += 1;
+            }
+        }
+    }
+
+    fn build_scalar_mul_hi9_ops(
+        out_p: []const u8,
+        a_p: []const u8,
+        b_p: []const u8,
+    ) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [250][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const a_reg = [8][]const u8{ "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10" };
+        const c_reg = [9][]const u8{
+            "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20",
+        };
+        ops[n] = "  ldp   x3,  x4,  [" ++ a_p ++ "]";
+        ops[n + 1] = "  ldp   x5,  x6,  [" ++ a_p ++ ", #16]";
+        ops[n + 2] = "  ldp   x7,  x8,  [" ++ a_p ++ ", #32]";
+        ops[n + 3] = "  ldp   x9,  x10, [" ++ a_p ++ ", #48]";
+        ops[n + 4] = "  ldr   x21, [" ++ b_p ++ "]";
+        ops[n + 5] = "  umulh x11, x9,  x21";
+        ops[n + 6] = "  mul   x22, x10, x21";
+        ops[n + 7] = "  umulh x12, x10, x21";
+        ops[n + 8] = "  adds  x11, x11, x22";
+        ops[n + 9] = "  adc   x12, x12, xzr";
+        n += 10;
+        inline for (1..8) |j| emit_mul_hi9_rowj(&ops, &n, b_p, a_reg, c_reg, j);
+        ops[n] = "  stp   x11, x12, [" ++ out_p ++ "]";
+        ops[n + 1] = "  stp   x13, x14, [" ++ out_p ++ ", #16]";
+        ops[n + 2] = "  stp   x15, x16, [" ++ out_p ++ ", #32]";
+        ops[n + 3] = "  stp   x17, x19, [" ++ out_p ++ ", #48]";
+        ops[n + 4] = "  str   x20,      [" ++ out_p ++ ", #64]";
+        n += 5;
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_sqr8_offdiag(
+        ops: *[250][]const u8,
+        n: *usize,
+        a_reg: [8][]const u8,
+        c_reg: [14][]const u8,
+    ) void {
+        ops[n.*] = "  mul   " ++ c_reg[0] ++ ", x2, x3";
+        ops[n.* + 1] = "  umulh " ++ c_reg[1] ++ ", x2, x3";
+        n.* += 2;
+        inline for (2..8) |j| {
+            const add_op = if (j == 2) "  adds  " else "  adcs  ";
+            ops[n.*] = "  mul   x25, x2, " ++ a_reg[j];
+            ops[n.* + 1] = "  umulh " ++ c_reg[j] ++ ", x2, " ++ a_reg[j];
+            ops[n.* + 2] = add_op ++ c_reg[j - 1] ++ ", " ++ c_reg[j - 1] ++ ", x25";
+            n.* += 3;
+        }
+        ops[n.*] = "  adc   " ++ c_reg[7] ++ ", " ++ c_reg[7] ++ ", xzr";
+        n.* += 1;
+        inline for (1..7) |i| {
+            inline for (i + 1..8) |j| {
+                const dst = c_reg[i + j - 1];
+                const tmp = if ((j - i) % 2 == 1) "x25" else "x26";
+                const add_op = if (j == i + 1) "  adds  " else "  adcs  ";
+                ops[n.*] = "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", " ++ a_reg[j];
+                ops[n.* + 1] = add_op ++ dst ++ ", " ++ dst ++ ", " ++ tmp;
+                n.* += 2;
+            }
+            ops[n.*] = "  adc   x1, xzr, xzr";
+            n.* += 1;
+            inline for (i + 1..8) |j| {
+                const tmp = if ((j - i) % 2 == 1) "x25" else "x26";
+                ops[n.*] = "  umulh " ++ tmp ++ ", " ++ a_reg[i] ++ ", " ++ a_reg[j];
+                n.* += 1;
+                ops[n.*] = if (j == 7)
+                    (if (i + 1 == 7) "  add   " else "  adc   ") ++
+                        c_reg[i + 7] ++ ", x1, " ++ tmp
+                else if (j == i + 1)
+                    "  adds  " ++ c_reg[i + j] ++ ", " ++ c_reg[i + j] ++ ", " ++ tmp
+                else
+                    "  adcs  " ++ c_reg[i + j] ++ ", " ++ c_reg[i + j] ++ ", " ++ tmp;
+                n.* += 1;
+            }
+        }
+        ops[n.*] = "  adds  " ++ c_reg[0] ++ ", " ++ c_reg[0] ++ ", " ++ c_reg[0];
+        n.* += 1;
+        inline for (1..14) |k| {
+            ops[n.*] = "  adcs  " ++ c_reg[k] ++ ", " ++ c_reg[k] ++ ", " ++ c_reg[k];
+            n.* += 1;
+        }
+        ops[n.*] = "  adc   x1, xzr, xzr";
+        n.* += 1;
+    }
+
+    fn emit_sqr8_diags(
+        ops: *[250][]const u8,
+        n: *usize,
+        out_p: []const u8,
+        a_reg: [8][]const u8,
+        c_reg: [14][]const u8,
+    ) void {
+        ops[n.*] = "  mul   x25, x2, x2";
+        ops[n.* + 1] = "  umulh x26, x2, x2";
+        ops[n.* + 2] = "  adds  x10, x10, x26";
+        ops[n.* + 3] = "  stp   x25, x10, [" ++ out_p ++ "]";
+        n.* += 4;
+        inline for (1..7) |i| {
+            const c_lo = c_reg[2 * i - 1];
+            const c_hi = c_reg[2 * i];
+            ops[n.*] = "  mul   x25, " ++ a_reg[i] ++ ", " ++ a_reg[i];
+            ops[n.* + 1] = "  umulh x26, " ++ a_reg[i] ++ ", " ++ a_reg[i];
+            ops[n.* + 2] = "  adcs  " ++ c_lo ++ ", " ++ c_lo ++ ", x25";
+            ops[n.* + 3] = "  adcs  " ++ c_hi ++ ", " ++ c_hi ++ ", x26";
+            ops[n.* + 4] = std.fmt.comptimePrint(
+                "  stp   {s}, {s}, [{s}, #{d}]",
+                .{ c_lo, c_hi, out_p, i * 16 },
+            );
+            n.* += 5;
+        }
+        ops[n.*] = "  mul   x25, x9, x9";
+        ops[n.* + 1] = "  umulh x26, x9, x9";
+        ops[n.* + 2] = "  adcs  x24, x24, x25";
+        ops[n.* + 3] = "  adc   x1,  x1,  x26";
+        ops[n.* + 4] = "  stp   x24, x1,  [" ++ out_p ++ ", #112]";
+        n.* += 5;
+    }
+
+    fn build_scalar_sqr8_ops(out_p: []const u8, a_p: []const u8) []const []const u8 {
+        @setEvalBranchQuota(200_000);
+        comptime var ops: [250][]const u8 = undefined;
+        comptime var n: usize = 0;
+        const a_reg = [8][]const u8{ "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9" };
+        const c_reg = [14][]const u8{
+            "x10", "x11", "x12", "x13", "x14", "x15", "x16",
+            "x17", "x19", "x20", "x21", "x22", "x23", "x24",
+        };
+        ops[n] = "  ldp   x2, x3, [" ++ a_p ++ "]";
+        ops[n + 1] = "  ldp   x4, x5, [" ++ a_p ++ ", #16]";
+        ops[n + 2] = "  ldp   x6, x7, [" ++ a_p ++ ", #32]";
+        ops[n + 3] = "  ldp   x8, x9, [" ++ a_p ++ ", #48]";
+        n += 4;
+        emit_sqr8_offdiag(&ops, &n, a_reg, c_reg);
+        emit_sqr8_diags(&ops, &n, out_p, a_reg, c_reg);
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn emit_neon_pass0(
+        ops: *[400][]const u8,
+        n: *usize,
+        w: *[9][]const u8,
+        q: *[9][]const u8,
+        e_off: usize,
+    ) void {
+        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+        inline for (0..9) |r| {
+            const j = 2 * r;
+            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
+            inline for (0..9) |p| {
+                const mnem = if (r == 0 or p == 8)
+                    (if (a_hi[p]) "umull2" else "umull ")
+                else
+                    (if (a_hi[p]) "umlal2" else "umlal ");
+                const suf = if (a_hi[p]) ".4s" else ".2s";
+                ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
+                n.* += 1;
+            }
+            ops[n.*] = std.fmt.comptimePrint("  str   {s}, [sp, #{d}]", .{ q[0], e_off + r * 16 });
+            n.* += 1;
+            const old_w = w[0];
+            const old_q = q[0];
+            inline for (0..8) |k| {
+                w[k] = w[k + 1];
+                q[k] = q[k + 1];
+            }
+            w[8] = old_w;
+            q[8] = old_q;
+        }
+        inline for (0..8) |k| {
+            ops[n.*] = std.fmt.comptimePrint(
+                "  str   {s}, [sp, #{d}]",
+                .{ q[k], e_off + (9 + k) * 16 },
+            );
+            n.* += 1;
+        }
+    }
+
+    fn emit_neon_pass1(
+        ops: *[400][]const u8,
+        n: *usize,
+        w: *[9][]const u8,
+        q: *[9][]const u8,
+        e_off: usize,
+    ) void {
+        const a_vec = [9][]const u8{ "v0", "v0", "v1", "v1", "v2", "v2", "v3", "v3", "v4" };
+        const a_hi = [9]bool{ false, true, false, true, false, true, false, true, false };
+        ops[n.*] = "  movi  v30.2d, #0";
+        n.* += 1;
+        inline for (0..9) |r| {
+            const j = 2 * r + 1;
+            const b_v = std.fmt.comptimePrint("v{d}.s[{d}]", .{ 16 + (j / 4), j % 4 });
+            inline for (0..9) |p| {
+                const mnem = if (r == 0 or p == 8)
+                    (if (a_hi[p]) "umull2" else "umull ")
+                else
+                    (if (a_hi[p]) "umlal2" else "umlal ");
+                const suf = if (a_hi[p]) ".4s" else ".2s";
+                ops[n.*] = "  " ++ mnem ++ " " ++ w[p] ++ ".2d, " ++ a_vec[p] ++ suf ++ ", " ++ b_v;
+                n.* += 1;
+            }
+            ops[n.*] = "  ext   v31.16b, v30.16b, " ++ w[0] ++ ".16b, #8";
+            ops[n.* + 1] = "  mov   v30.16b, " ++ w[0] ++ ".16b";
+            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{e_off + r * 16});
+            ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
+            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{e_off + r * 16});
+            n.* += 5;
+            const old_w = w[0];
+            const old_q = q[0];
+            inline for (0..8) |k| {
+                w[k] = w[k + 1];
+                q[k] = q[k + 1];
+            }
+            w[8] = old_w;
+            q[8] = old_q;
+        }
+        inline for (0..8) |k| {
+            const off = e_off + (9 + k) * 16;
+            ops[n.*] = "  ext   v31.16b, v30.16b, " ++ w[k] ++ ".16b, #8";
+            ops[n.* + 1] = "  mov   v30.16b, " ++ w[k] ++ ".16b";
+            ops[n.* + 2] = std.fmt.comptimePrint("  ldr   q5, [sp, #{d}]", .{off});
+            ops[n.* + 3] = "  add   v5.2d, v5.2d, v31.2d";
+            ops[n.* + 4] = std.fmt.comptimePrint("  str   q5, [sp, #{d}]", .{off});
+            n.* += 5;
+        }
+        ops[n.*] = "  movi  v31.2d, #0";
+        ops[n.* + 1] = "  ext   v31.16b, v30.16b, v31.16b, #8";
+        ops[n.* + 2] = std.fmt.comptimePrint("  str   q31, [sp, #{d}]", .{e_off + 17 * 16});
+        n.* += 3;
+    }
+
+    fn build_neon_mul8_ops(
+        a_base: []const u8,
+        a_off: usize,
+        b_base: []const u8,
+        b_off: usize,
+        e_off: usize,
+    ) []const []const u8 {
+        @setEvalBranchQuota(500_000);
+        comptime var ops: [400][]const u8 = undefined;
+        comptime var n: usize = 0;
+        ops[n] = std.fmt.comptimePrint("  ldp   q0,  q1,  [{s}, #{d}]", .{ a_base, a_off });
+        ops[n + 1] = std.fmt.comptimePrint(
+            "  ldp   q2,  q3,  [{s}, #{d}]",
+            .{ a_base, a_off + 32 },
+        );
+        ops[n + 2] = std.fmt.comptimePrint(
+            "  ldr   q4,       [{s}, #{d}]",
+            .{ a_base, a_off + 64 },
+        );
+        ops[n + 3] = std.fmt.comptimePrint("  ldp   q16, q17, [{s}, #{d}]", .{ b_base, b_off });
+        ops[n + 4] = std.fmt.comptimePrint(
+            "  ldp   q18, q19, [{s}, #{d}]",
+            .{ b_base, b_off + 32 },
+        );
+        ops[n + 5] = std.fmt.comptimePrint(
+            "  ldr   q20,      [{s}, #{d}]",
+            .{ b_base, b_off + 64 },
+        );
+        n += 6;
+        comptime var w = [9][]const u8{
+            "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+        };
+        comptime var q = [9][]const u8{
+            "q21", "q22", "q23", "q24", "q25", "q26", "q27", "q28", "q29",
+        };
+        emit_neon_pass0(&ops, &n, &w, &q, e_off);
+        emit_neon_pass1(&ops, &n, &w, &q, e_off);
+        const res = ops[0..n].*;
+        return &res;
+    }
+
+    fn gen_unpack_gp(a_reg: []const u8, sp_a: usize, carry_reg: ?[]const u8) []const u8 {
+        @setEvalBranchQuota(100_000);
+        comptime var s: []const u8 = "  ldp   x8,  x9,  [" ++ a_reg ++ "]\n" ++
+            "  ldp   x10, x11, [" ++ a_reg ++ ", #16]\n" ++
+            "  ldp   x12, x13, [" ++ a_reg ++ ", #32]\n" ++
+            "  ldp   x14, x15, [" ++ a_reg ++ ", #48]\n";
+        const src = [8][]const u8{ "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15" };
+        inline for (0..9) |p| {
+            inline for (0..2) |sub_idx| {
+                const k = 2 * p + sub_idx;
+                const bit = k * 29;
+                const li = bit >> 6;
+                const sh = bit & 63;
+                const dst = if (sub_idx == 0) "x16" else "x17";
+                if (sh <= 35) {
+                    s = s ++ std.fmt.comptimePrint(
+                        "  ubfx  {s}, {s}, #{d}, #29\n",
+                        .{ dst, src[li], sh },
+                    );
+                } else if (li + 1 < 8) {
+                    s = s ++ std.fmt.comptimePrint(
+                        "  extr  {s}, {s}, {s}, #{d}\n",
+                        .{ dst, src[li + 1], src[li], sh },
+                    );
+                    s = s ++ "  and   " ++ dst ++ ", " ++ dst ++ ", #0x1fffffff\n";
+                } else {
+                    s = s ++ std.fmt.comptimePrint(
+                        "  lsr   {s}, {s}, #{d}\n",
+                        .{ dst, src[li], sh },
+                    );
+                    if (carry_reg) |cr| {
+                        s = s ++ "  orr   " ++ dst ++ ", " ++ dst ++ ", " ++ cr ++ ", lsl #19\n";
+                    }
+                }
+            }
+            s = s ++ "  orr   x16, x16, x17, lsl #32\n";
+            s = s ++ std.fmt.comptimePrint("  str   x16, [sp, #{d}]\n", .{sp_a + p * 8});
+        }
+        return s ++ std.fmt.comptimePrint("  str   xzr, [sp, #{d}]\n", .{sp_a + 72});
+    }
+
+    fn gen_repack_stream0(sp_e: usize, r: [16][]const u8) []const u8 {
+        comptime var s: []const u8 = "";
+        comptime var written: [16]bool = @splat(false);
+        inline for (0..12) |idx| {
+            const k = idx * 3;
+            const bit = k * 29;
+            const li = bit >> 6;
+            const sh = bit & 63;
+            s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + k * 8});
+            if (sh == 0) {
+                s = s ++ "  mov   " ++ r[li] ++ ", x16\n";
+                written[li] = true;
+            } else {
+                s = s ++ if (!written[li])
+                    std.fmt.comptimePrint("  lsl   {s}, x16, #{d}\n", .{ r[li], sh })
+                else
+                    std.fmt.comptimePrint(
+                        "  orr   {s}, {s}, x16, lsl #{d}\n",
+                        .{ r[li], r[li], sh },
+                    );
+                written[li] = true;
+                if (li + 1 < 16) {
+                    s = s ++ if (!written[li + 1])
+                        std.fmt.comptimePrint("  lsr   {s}, x16, #{d}\n", .{ r[li + 1], 64 - sh })
+                    else
+                        std.fmt.comptimePrint(
+                            "  orr   {s}, {s}, x16, lsr #{d}\n",
+                            .{ r[li + 1], r[li + 1], 64 - sh },
+                        );
+                    written[li + 1] = true;
+                }
+            }
+        }
+        inline for (0..16) |li| {
+            if (!written[li]) s = s ++ "  mov   " ++ r[li] ++ ", #0\n";
+        }
+        return s;
+    }
+
+    fn gen_repack_stream_add(
+        sp_e: usize,
+        r: [16][]const u8,
+        comptime st: usize,
+        hi_reg: ?[]const u8,
+    ) []const u8 {
+        comptime var s: []const u8 = "";
+        comptime var cur_k: i32 = -1;
+        inline for (0..16) |limb_idx| {
+            const limb_lo = limb_idx * 64;
+            const limb_hi = limb_lo + 63;
+            comptime var prev_k: i32 = -1;
+            comptime var start_k: i32 = -1;
+            inline for (0..35) |k| {
+                if (k % 3 == st) {
+                    const lb = k * 29;
+                    if (lb < limb_lo and lb + 63 >= limb_lo) prev_k = @intCast(k);
+                    if (lb >= limb_lo and lb <= limb_hi) start_k = @intCast(k);
+                }
+            }
+            if (start_k >= 0) {
+                const sk: usize = @intCast(start_k);
+                const sh_s = sk * 29 - limb_lo;
+                if (prev_k >= 0) {
+                    if (cur_k != prev_k) @compileError("expected prev_k in x16");
+                    const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
+                    s = s ++ std.fmt.comptimePrint("  lsr   x17, x16, #{d}\n", .{sh_p});
+                    s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + sk * 8});
+                    s = s ++ if (sh_s == 0)
+                        "  orr   x17, x17, x16\n"
+                    else
+                        std.fmt.comptimePrint("  orr   x17, x17, x16, lsl #{d}\n", .{sh_s});
+                } else {
+                    s = s ++ std.fmt.comptimePrint("  ldr   x16, [sp, #{d}]\n", .{sp_e + sk * 8});
+                    s = s ++ if (sh_s == 0)
+                        "  mov   x17, x16\n"
+                    else
+                        std.fmt.comptimePrint("  lsl   x17, x16, #{d}\n", .{sh_s});
+                }
+                cur_k = start_k;
+            } else if (prev_k >= 0) {
+                if (cur_k != prev_k) @compileError("expected prev_k in x16");
+                const sh_p = limb_lo - @as(usize, @intCast(prev_k)) * 29;
+                s = s ++ std.fmt.comptimePrint("  lsr   x17, x16, #{d}\n", .{sh_p});
+            } else {
+                s = s ++ "  mov   x17, #0\n";
+            }
+            const add_op = if (limb_idx == 0) "  adds  " else "  adcs  ";
+            s = s ++ add_op ++ r[limb_idx] ++ ", " ++ r[limb_idx] ++ ", x17\n";
+        }
+        if (hi_reg) |hr| {
+            s = s ++ if (st == 1)
+                "  adc   " ++ hr ++ ", xzr, xzr\n  add   " ++ hr ++ ", " ++ hr ++ ", x16, lsr #38\n"
+            else
+                "  adc   " ++ hr ++ ", " ++ hr ++ ", xzr\n";
+        }
+        return s;
+    }
+
+    fn gen_repack_abc_fast(sp_e: usize, out_reg: []const u8, hi_reg: ?[]const u8) []const u8 {
+        @setEvalBranchQuota(500_000);
+        const r = [16][]const u8{
+            "x0", "x1", "x2",  "x3",  "x4",  "x5",  "x6",  "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        };
+        return gen_repack_stream0(sp_e, r) ++
+            gen_repack_stream_add(sp_e, r, 1, hi_reg) ++
+            gen_repack_stream_add(sp_e, r, 2, hi_reg) ++
+            "  stp   x0,  x1,  [" ++ out_reg ++ "]\n" ++
+            "  stp   x2,  x3,  [" ++ out_reg ++ ", #16]\n" ++
+            "  stp   x4,  x5,  [" ++ out_reg ++ ", #32]\n" ++
+            "  stp   x6,  x7,  [" ++ out_reg ++ ", #48]\n" ++
+            "  stp   x8,  x9,  [" ++ out_reg ++ ", #64]\n" ++
+            "  stp   x10, x11, [" ++ out_reg ++ ", #80]\n" ++
+            "  stp   x12, x13, [" ++ out_reg ++ ", #96]\n" ++
+            "  stp   x14, x15, [" ++ out_reg ++ ", #112]\n";
+    }
+
+    fn gen_mul_low8_rowj(a_reg: [8][]const u8, c_reg: [8][]const u8, comptime j: usize) []const u8 {
+        const cnt = 8 - j;
+        comptime var s: []const u8 = std.fmt.comptimePrint("  ldr   x20, [x2, #{d}]\n", .{j * 8});
+        inline for (0..cnt) |i| {
+            const tmp = if (i % 2 == 0) "x21" else "x22";
+            const dst = c_reg[j + i];
+            const op = if (cnt == 1)
+                "  add   "
+            else if (i == 0)
+                "  adds  "
+            else if (i + 1 < cnt)
+                "  adcs  "
+            else
+                "  adc   ";
+            s = s ++ "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", x20\n" ++
+                op ++ dst ++ ", " ++ dst ++ ", " ++ tmp ++ "\n";
+        }
+        if (cnt > 1) {
+            inline for (0..cnt - 1) |i| {
+                const tmp = if (i % 2 == 0) "x21" else "x22";
+                const dst = c_reg[j + i + 1];
+                const op = if (cnt == 2)
+                    "  add   "
+                else if (i == 0)
+                    "  adds  "
+                else if (i + 2 < cnt)
+                    "  adcs  "
+                else
+                    "  adc   ";
+                s = s ++ "  umulh " ++ tmp ++ ", " ++ a_reg[i] ++ ", x20\n" ++
+                    op ++ dst ++ ", " ++ dst ++ ", " ++ tmp ++ "\n";
+            }
+        }
+        return s;
+    }
+
+    fn gen_mul_low8_body() []const u8 {
+        @setEvalBranchQuota(200_000);
+        const a_reg = [8][]const u8{ "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10" };
+        const c_reg = [8][]const u8{ "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19" };
+        comptime var s: []const u8 =
+            \\  stp x19, x20, [sp, #-32]!
+            \\  stp x21, x22, [sp, #16]
+            \\  ldp x3,  x4,  [x1]
+            \\  ldp x5,  x6,  [x1, #16]
+            \\  ldp x7,  x8,  [x1, #32]
+            \\  ldp x9,  x10, [x1, #48]
+            \\  ldr x20, [x2]
+            \\  mul x11, x3, x20
+            \\
+        ;
+        inline for (1..8) |i| {
+            const tmp = if (i % 2 == 1) "x21" else "x22";
+            const op = if (i == 1) "  adds  " else if (i < 7) "  adcs  " else "  adc   ";
+            s = s ++ "  umulh " ++ c_reg[i] ++ ", " ++ a_reg[i - 1] ++ ", x20\n" ++
+                "  mul   " ++ tmp ++ ", " ++ a_reg[i] ++ ", x20\n" ++
+                op ++ c_reg[i] ++ ", " ++ c_reg[i] ++ ", " ++ tmp ++ "\n";
+        }
+        inline for (1..8) |j| s = s ++ gen_mul_low8_rowj(a_reg, c_reg, j);
+        return s ++
+            \\  stp x11, x12, [x0]
+            \\  stp x13, x14, [x0, #16]
+            \\  stp x15, x16, [x0, #32]
+            \\  stp x17, x19, [x0, #48]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #32
+            \\  ret
+            \\
+        ;
+    }
+
+    fn interleave_ops(
+        comptime ops_a: []const []const u8,
+        comptime ops_b: []const []const u8,
+        comptime r_a: usize,
+        comptime r_b: usize,
+    ) []const u8 {
+        @setEvalBranchQuota(2_000_000);
+        comptime var total_len: usize = 0;
+        for (ops_a) |op| total_len += op.len + 1;
+        for (ops_b) |op| total_len += op.len + 1;
+        comptime var buf: [total_len]u8 = undefined;
+        comptime var pos: usize = 0;
+        comptime var ia: usize = 0;
+        comptime var ib: usize = 0;
+        while (ia < ops_a.len or ib < ops_b.len) {
+            comptime var ca: usize = 0;
+            while (ca < r_a and ia < ops_a.len) : ({
+                ca += 1;
+                ia += 1;
+            }) {
+                @memcpy(buf[pos .. pos + ops_a[ia].len], ops_a[ia]);
+                pos += ops_a[ia].len;
+                buf[pos] = '\n';
+                pos += 1;
+            }
+            comptime var cb: usize = 0;
+            while (cb < r_b and ib < ops_b.len) : ({
+                cb += 1;
+                ib += 1;
+            }) {
+                @memcpy(buf[pos .. pos + ops_b[ib].len], ops_b[ib]);
+                pos += ops_b[ib].len;
+                buf[pos] = '\n';
+                pos += 1;
+            }
+        }
+        const final_buf = buf;
+        return &final_buf;
+    }
+
+    fn concat_arrays(comptime arrs: []const []const []const u8) []const []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        comptime var total: usize = 0;
+        for (arrs) |a| total += a.len;
+        comptime var out: [total][]const u8 = undefined;
+        comptime var pos: usize = 0;
+        for (arrs) |a| {
+            for (a) |item| {
+                out[pos] = item;
+                pos += 1;
+            }
+        }
+        const res = out;
+        return &res;
+    }
+
+    fn concat_ops(comptime ops: []const []const u8) []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        comptime var total_len: usize = 0;
+        for (ops) |op| total_len += op.len + 1;
+        comptime var buf: [total_len]u8 = undefined;
+        comptime var pos: usize = 0;
+        for (ops) |op| {
+            @memcpy(buf[pos .. pos + op.len], op);
+            pos += op.len;
+            buf[pos] = '\n';
+            pos += 1;
+        }
+        const final_buf = buf;
+        return &final_buf;
+    }
+
+    const asm_source = blk: {
+        @setEvalBranchQuota(5_000_000);
+        const s_step_ops = concat_arrays(&.{
+            &.{ "  add   x0, sp, #736", "  mov   x1, x28", "  add   x2, x27, #64" },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{ "  add   x0, sp, #816", "  add   x1, x28, #64", "  mov   x2, x27" },
+            build_scalar_mul_hi9_ops("x0", "x1", "x2"),
+            &.{ "  ldr   x0, [sp, #960]", "  add   x1, x28, #64", "  add   x2, x27, #64" },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+            &.{ "  ldr   x0, [sp, #968]", "  mov   x1, x28", "  add   x2, x27, #128" },
+            build_scalar_mul8_ops("x0", "x1", "x2"),
+        });
+        const n_step_ops = concat_arrays(&.{
+            build_neon_mul8_ops("sp", 0, "x27", 384, 160),
+            build_neon_mul8_ops("sp", 80, "x27", 464, 448),
+        });
+        const step_interleaved = interleave_ops(s_step_ops, n_step_ops, 5, 3);
+
+        break :blk text_section ++
+            fn_hdr("nf_bigint_sqr_8", false) ++
+            \\  stp x19, x20, [sp, #-64]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x25, x26, [sp, #48]
+            \\
+        ++ concat_ops(build_scalar_sqr8_ops("x0", "x1")) ++
+            \\  ldp x25, x26, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #64
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_mul_8", false) ++
+            \\  stp x19, x20, [sp, #-64]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x25, x26, [sp, #48]
+            \\
+        ++ concat_ops(build_scalar_mul8_ops("x0", "x1", "x2")) ++
+            \\  ldp x25, x26, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #64
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_mul_low_8", false) ++
+            gen_mul_low8_body() ++
+            fn_hdr("nf_bigint_combine_16", false) ++
+            \\  mov x3, x1
+            \\  mov x4, x0
+            \\  add x5, x0, #128
+            \\  mov x6, #4
+            \\  mov x16, #1
+            \\  mov x17, #1
+            \\L_nf_c16_sub:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  subs xzr, x16, #1
+            \\  sbcs x8,  x8,  x12
+            \\  sbcs x9,  x9,  x13
+            \\  sbcs x10, x10, x14
+            \\  sbcs x11, x11, x15
+            \\  cset x16, hs
+            \\  ldp x12, x13, [x5], #16
+            \\  ldp x14, x15, [x5], #16
+            \\  subs xzr, x17, #1
+            \\  sbcs x8,  x8,  x12
+            \\  sbcs x9,  x9,  x13
+            \\  sbcs x10, x10, x14
+            \\  sbcs x11, x11, x15
+            \\  cset x17, hs
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_c16_sub
+            \\  add x2, x2, x16
+            \\  add x2, x2, x17
+            \\  sub x2, x2, #2
+            \\  add x4, x0, #64
+            \\  mov x3, x1
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_c16_add:
+            \\  ldp x8,  x9,  [x4]
+            \\  ldp x10, x11, [x4, #16]
+            \\  ldp x12, x13, [x3], #16
+            \\  ldp x14, x15, [x3], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x4], #16
+            \\  stp x10, x11, [x4], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_c16_add
+            \\  adc x2, x2, xzr
+            \\  ldp x8,  x9,  [x4]
+            \\  ldp x10, x11, [x4, #16]
+            \\  ldp x12, x13, [x4, #32]
+            \\  ldp x14, x15, [x4, #48]
+            \\  adds x8,  x8,  x2
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  adcs x12, x12, xzr
+            \\  adcs x13, x13, xzr
+            \\  adcs x14, x14, xzr
+            \\  adc  x15, x15, xzr
+            \\  stp x8,  x9,  [x4]
+            \\  stp x10, x11, [x4, #16]
+            \\  stp x12, x13, [x4, #32]
+            \\  stp x14, x15, [x4, #48]
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_combine_32", false) ++
+            \\  mov x3, x1
+            \\  mov x4, x0
+            \\  add x5, x0, #256
+            \\  mov x6, #8
+            \\  mov x16, #1
+            \\  mov x17, #1
+            \\L_nf_c32_sub:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  subs xzr, x16, #1
+            \\  sbcs x8,  x8,  x12
+            \\  sbcs x9,  x9,  x13
+            \\  sbcs x10, x10, x14
+            \\  sbcs x11, x11, x15
+            \\  cset x16, hs
+            \\  ldp x12, x13, [x5], #16
+            \\  ldp x14, x15, [x5], #16
+            \\  subs xzr, x17, #1
+            \\  sbcs x8,  x8,  x12
+            \\  sbcs x9,  x9,  x13
+            \\  sbcs x10, x10, x14
+            \\  sbcs x11, x11, x15
+            \\  cset x17, hs
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_c32_sub
+            \\  add x2, x2, x16
+            \\  add x2, x2, x17
+            \\  sub x2, x2, #2
+            \\  add x4, x0, #128
+            \\  mov x3, x1
+            \\  mov x6, #8
+            \\  adds xzr, xzr, xzr
+            \\L_nf_c32_add:
+            \\  ldp x8,  x9,  [x4]
+            \\  ldp x10, x11, [x4, #16]
+            \\  ldp x12, x13, [x3], #16
+            \\  ldp x14, x15, [x3], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x4], #16
+            \\  stp x10, x11, [x4], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_c32_add
+            \\  adc x2, x2, xzr
+            \\  ldp x8,  x9,  [x4]
+            \\  ldp x10, x11, [x4, #16]
+            \\  adds x8,  x8,  x2
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  stp x8,  x9,  [x4], #16
+            \\  stp x10, x11, [x4], #16
+            \\  mov x6, #3
+            \\L_nf_c32_prop:
+            \\  ldp x8,  x9,  [x4]
+            \\  ldp x10, x11, [x4, #16]
+            \\  adcs x8,  x8,  xzr
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  stp x8,  x9,  [x4], #16
+            \\  stp x10, x11, [x4], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_c32_prop
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_mul_low_16", true) ++
+            \\  sub sp, sp, #176
+            \\  stp x19, x20, [sp, #128]
+            \\  stp x21, x22, [sp, #144]
+            \\  stp x29, x30, [sp, #160]
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  mov x21, x2
+            \\  bl  
+        ++ sym("nf_bigint_mul_8") ++ "\n" ++
+            \\  mov x0, sp
+            \\  mov x1, x20
+            \\  add x2, x21, #64
+            \\  bl  
+        ++ sym("nf_bigint_mul_low_8") ++ "\n" ++
+            \\  add x0, sp, #64
+            \\  add x1, x20, #64
+            \\  mov x2, x21
+            \\  bl  
+        ++ sym("nf_bigint_mul_low_8") ++ "\n" ++
+            \\  ldp x0, x1, [x19, #64]
+            \\  ldp x2, x3, [x19, #80]
+            \\  ldp x4, x5, [x19, #96]
+            \\  ldp x6, x7, [x19, #112]
+            \\  ldp x8,  x9,  [sp]
+            \\  ldp x10, x11, [sp, #16]
+            \\  ldp x12, x13, [sp, #32]
+            \\  ldp x14, x15, [sp, #48]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adc  x7, x7, x15
+            \\  ldp x8,  x9,  [sp, #64]
+            \\  ldp x10, x11, [sp, #80]
+            \\  ldp x12, x13, [sp, #96]
+            \\  ldp x14, x15, [sp, #112]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adc  x7, x7, x15
+            \\  stp x0, x1, [x19, #64]
+            \\  stp x2, x3, [x19, #80]
+            \\  stp x4, x5, [x19, #96]
+            \\  stp x6, x7, [x19, #112]
+            \\  ldp x29, x30, [sp, #160]
+            \\  ldp x21, x22, [sp, #144]
+            \\  ldp x19, x20, [sp, #128]
+            \\  add sp, sp, #176
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_sqr_16", true) ++
+            \\  sub sp, sp, #240
+            \\  stp x19, x20, [sp, #192]
+            \\  stp x21, x22, [sp, #208]
+            \\  stp x29, x30, [sp, #224]
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  bl  
+        ++ sym("nf_bigint_sqr_8") ++ "\n" ++
+            \\  add x0, x19, #128
+            \\  add x1, x20, #64
+            \\  bl  
+        ++ sym("nf_bigint_sqr_8") ++ "\n" ++
+            \\  ldp x0, x1, [x20]
+            \\  ldp x2, x3, [x20, #16]
+            \\  ldp x4, x5, [x20, #32]
+            \\  ldp x6, x7, [x20, #48]
+            \\  ldp x8,  x9,  [x20, #64]
+            \\  ldp x10, x11, [x20, #80]
+            \\  ldp x12, x13, [x20, #96]
+            \\  ldp x14, x15, [x20, #112]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  csetm x21, hs
+            \\  stp x0, x1, [sp, #128]
+            \\  stp x2, x3, [sp, #144]
+            \\  stp x4, x5, [sp, #160]
+            \\  stp x6, x7, [sp, #176]
+            \\  mov x0, sp
+            \\  add x1, sp, #128
+            \\  bl  
+        ++ sym("nf_bigint_sqr_8") ++ "\n" ++
+            \\  ldp x0, x1, [sp, #64]
+            \\  ldp x2, x3, [sp, #80]
+            \\  ldp x4, x5, [sp, #96]
+            \\  ldp x6, x7, [sp, #112]
+            \\  ldp x8,  x9,  [sp, #128]
+            \\  ldp x10, x11, [sp, #144]
+            \\  ldp x12, x13, [sp, #160]
+            \\  ldp x14, x15, [sp, #176]
+            \\  and x8,  x8,  x21
+            \\  and x9,  x9,  x21
+            \\  and x10, x10, x21
+            \\  and x11, x11, x21
+            \\  and x12, x12, x21
+            \\  and x13, x13, x21
+            \\  and x14, x14, x21
+            \\  and x15, x15, x21
+            \\  and x22, x21, #1
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  adc  x22, x22, xzr
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  adc  x16, x22, xzr
+            \\  stp x0, x1, [sp, #64]
+            \\  stp x2, x3, [sp, #80]
+            \\  stp x4, x5, [sp, #96]
+            \\  stp x6, x7, [sp, #112]
+            \\  mov x0, x19
+            \\  mov x1, sp
+            \\  mov x2, x16
+            \\  bl  
+        ++ sym("nf_bigint_combine_16") ++ "\n" ++
+            \\  ldp x29, x30, [sp, #224]
+            \\  ldp x21, x22, [sp, #208]
+            \\  ldp x19, x20, [sp, #192]
+            \\  add sp, sp, #240
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_mul_16", true) ++
+            \\  sub sp, sp, #320
+            \\  stp x19, x20, [sp, #256]
+            \\  stp x21, x22, [sp, #272]
+            \\  stp x23, x24, [sp, #288]
+            \\  stp x29, x30, [sp, #304]
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  mov x21, x2
+            \\  bl  
+        ++ sym("nf_bigint_mul_8") ++ "\n" ++
+            \\  add x0, x19, #128
+            \\  add x1, x20, #64
+            \\  add x2, x21, #64
+            \\  bl  
+        ++ sym("nf_bigint_mul_8") ++ "\n" ++
+            \\  ldp x0, x1, [x20]
+            \\  ldp x2, x3, [x20, #16]
+            \\  ldp x4, x5, [x20, #32]
+            \\  ldp x6, x7, [x20, #48]
+            \\  ldp x8,  x9,  [x20, #64]
+            \\  ldp x10, x11, [x20, #80]
+            \\  ldp x12, x13, [x20, #96]
+            \\  ldp x14, x15, [x20, #112]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  csetm x22, hs
+            \\  stp x0, x1, [sp, #128]
+            \\  stp x2, x3, [sp, #144]
+            \\  stp x4, x5, [sp, #160]
+            \\  stp x6, x7, [sp, #176]
+            \\  ldp x0, x1, [x21]
+            \\  ldp x2, x3, [x21, #16]
+            \\  ldp x4, x5, [x21, #32]
+            \\  ldp x6, x7, [x21, #48]
+            \\  ldp x8,  x9,  [x21, #64]
+            \\  ldp x10, x11, [x21, #80]
+            \\  ldp x12, x13, [x21, #96]
+            \\  ldp x14, x15, [x21, #112]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  csetm x23, hs
+            \\  stp x0, x1, [sp, #192]
+            \\  stp x2, x3, [sp, #208]
+            \\  stp x4, x5, [sp, #224]
+            \\  stp x6, x7, [sp, #240]
+            \\  mov x0, sp
+            \\  add x1, sp, #128
+            \\  add x2, sp, #192
+            \\  bl  
+        ++ sym("nf_bigint_mul_8") ++ "\n" ++
+            \\  and x24, x22, x23
+            \\  and x24, x24, #1
+            \\  ldp x0, x1, [sp, #64]
+            \\  ldp x2, x3, [sp, #80]
+            \\  ldp x4, x5, [sp, #96]
+            \\  ldp x6, x7, [sp, #112]
+            \\  ldp x8,  x9,  [sp, #192]
+            \\  ldp x10, x11, [sp, #208]
+            \\  ldp x12, x13, [sp, #224]
+            \\  ldp x14, x15, [sp, #240]
+            \\  and x8,  x8,  x22
+            \\  and x9,  x9,  x22
+            \\  and x10, x10, x22
+            \\  and x11, x11, x22
+            \\  and x12, x12, x22
+            \\  and x13, x13, x22
+            \\  and x14, x14, x22
+            \\  and x15, x15, x22
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  adc  x24, x24, xzr
+            \\  ldp x8,  x9,  [sp, #128]
+            \\  ldp x10, x11, [sp, #144]
+            \\  ldp x12, x13, [sp, #160]
+            \\  ldp x14, x15, [sp, #176]
+            \\  and x8,  x8,  x23
+            \\  and x9,  x9,  x23
+            \\  and x10, x10, x23
+            \\  and x11, x11, x23
+            \\  and x12, x12, x23
+            \\  and x13, x13, x23
+            \\  and x14, x14, x23
+            \\  and x15, x15, x23
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  adc  x16, x24, xzr
+            \\  stp x0, x1, [sp, #64]
+            \\  stp x2, x3, [sp, #80]
+            \\  stp x4, x5, [sp, #96]
+            \\  stp x6, x7, [sp, #112]
+            \\  mov x0, x19
+            \\  mov x1, sp
+            \\  mov x2, x16
+            \\  bl  
+        ++ sym("nf_bigint_combine_16") ++ "\n" ++
+            \\  ldp x29, x30, [sp, #304]
+            \\  ldp x23, x24, [sp, #288]
+            \\  ldp x21, x22, [sp, #272]
+            \\  ldp x19, x20, [sp, #256]
+            \\  add sp, sp, #320
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_sqr_32", true) ++
+            \\  stp x19, x20, [sp, #-48]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x29, x30, [sp, #32]
+            \\  sub sp, sp, #384
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  bl  
+        ++ sym("nf_bigint_sqr_16") ++ "\n" ++
+            \\  add x0, x19, #256
+            \\  add x1, x20, #128
+            \\  bl  
+        ++ sym("nf_bigint_sqr_16") ++ "\n" ++
+            \\  mov x3, x20
+            \\  add x4, x20, #128
+            \\  add x5, sp, #256
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_s32_add:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x5], #16
+            \\  stp x10, x11, [x5], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_s32_add
+            \\  csetm x21, hs
+            \\  mov x0, sp
+            \\  add x1, sp, #256
+            \\  bl  
+        ++ sym("nf_bigint_sqr_16") ++ "\n" ++
+            \\  and x22, x21, #1
+            \\  add x3, sp, #128
+            \\  add x4, sp, #256
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_s32_c1:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  and x12, x12, x21
+            \\  and x13, x13, x21
+            \\  and x14, x14, x21
+            \\  and x15, x15, x21
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_s32_c1
+            \\  adc x22, x22, xzr
+            \\  add x3, sp, #128
+            \\  add x4, sp, #256
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_s32_c2:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  and x12, x12, x21
+            \\  and x13, x13, x21
+            \\  and x14, x14, x21
+            \\  and x15, x15, x21
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_s32_c2
+            \\  adc x2, x22, xzr
+            \\  mov x0, x19
+            \\  mov x1, sp
+            \\  bl  
+        ++ sym("nf_bigint_combine_32") ++ "\n" ++
+            \\  add sp, sp, #384
+            \\  ldp x29, x30, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #48
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_mul_32", true) ++
+            \\  stp x19, x20, [sp, #-64]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x29, x30, [sp, #48]
+            \\  sub sp, sp, #512
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  mov x21, x2
+            \\  bl  
+        ++ sym("nf_bigint_mul_16") ++ "\n" ++
+            \\  add x0, x19, #256
+            \\  add x1, x20, #128
+            \\  add x2, x21, #128
+            \\  bl  
+        ++ sym("nf_bigint_mul_16") ++ "\n" ++
+            \\  mov x3, x20
+            \\  add x4, x20, #128
+            \\  add x5, sp, #256
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_m32_sa:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x5], #16
+            \\  stp x10, x11, [x5], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_m32_sa
+            \\  csetm x22, hs
+            \\  mov x3, x21
+            \\  add x4, x21, #128
+            \\  add x5, sp, #384
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_m32_sb:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x5], #16
+            \\  stp x10, x11, [x5], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_m32_sb
+            \\  csetm x23, hs
+            \\  mov x0, sp
+            \\  add x1, sp, #256
+            \\  add x2, sp, #384
+            \\  bl  
+        ++ sym("nf_bigint_mul_16") ++ "\n" ++
+            \\  and x24, x22, x23
+            \\  and x24, x24, #1
+            \\  add x3, sp, #128
+            \\  add x4, sp, #384
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_m32_c1:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  and x12, x12, x22
+            \\  and x13, x13, x22
+            \\  and x14, x14, x22
+            \\  and x15, x15, x22
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_m32_c1
+            \\  adc x24, x24, xzr
+            \\  add x3, sp, #128
+            \\  add x4, sp, #256
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_m32_c2:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  and x12, x12, x23
+            \\  and x13, x13, x23
+            \\  and x14, x14, x23
+            \\  and x15, x15, x23
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_m32_c2
+            \\  adc x2, x24, xzr
+            \\  mov x0, x19
+            \\  mov x1, sp
+            \\  bl  
+        ++ sym("nf_bigint_combine_32") ++ "\n" ++
+            \\  add sp, sp, #512
+            \\  ldp x29, x30, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #64
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_redc_step_fused", false) ++
+            \\  stp x19, x20, [sp, #-96]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x25, x26, [sp, #48]
+            \\  stp x27, x28, [sp, #64]
+            \\  stp x29, x30, [sp, #80]
+            \\  sub sp, sp, #1024
+            \\  str x0, [sp, #960]
+            \\  str x1, [sp, #968]
+            \\  str x2, [sp, #976]
+            \\  str x3, [sp, #984]
+            \\  str x4, [sp, #992]
+            \\  mov x27, x4
+            \\  mov x28, x2
+            \\  ldp x0, x1, [x28]
+            \\  ldp x2, x3, [x28, #16]
+            \\  ldp x4, x5, [x28, #32]
+            \\  ldp x6, x7, [x28, #48]
+            \\  ldp x8,  x9,  [x28, #64]
+            \\  ldp x10, x11, [x28, #80]
+            \\  ldp x12, x13, [x28, #96]
+            \\  ldp x14, x15, [x28, #112]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x13
+            \\  adcs x6, x6, x14
+            \\  adcs x7, x7, x15
+            \\  cset x19, hs
+            \\  add x20, sp, #896
+            \\  stp x0, x1, [x20]
+            \\  stp x2, x3, [x20, #16]
+            \\  stp x4, x5, [x20, #32]
+            \\  stp x6, x7, [x20, #48]
+            \\  add x20, x28, #64
+            \\
+        ++ gen_unpack_gp("x20", 0, null) ++
+            \\  add x20, sp, #896
+            \\
+        ++ gen_unpack_gp("x20", 80, "x19") ++
+            step_interleaved ++
+            \\  ldr x20, [sp, #968]
+            \\  add x20, x20, #128
+            \\
+        ++ gen_repack_abc_fast(160, "x20", null) ++
+            \\  add x20, sp, #160
+            \\
+        ++ gen_repack_abc_fast(448, "x20", "x21") ++
+            \\  ldr x0, [sp, #968]
+            \\  add x1, sp, #160
+            \\  mov x2, x21
+            \\  bl  
+        ++ sym("nf_bigint_combine_16") ++ "\n" ++
+            \\  ldr x19, [sp, #960]
+            \\  ldr x22, [sp, #984]
+            \\  ldp x0, x1, [x22]
+            \\  ldp x2, x3, [x22, #16]
+            \\  ldp x4, x5, [x22, #32]
+            \\  ldp x6, x7, [x22, #48]
+            \\  orr x0, x0, x1
+            \\  orr x2, x2, x3
+            \\  orr x4, x4, x5
+            \\  orr x6, x6, x7
+            \\  orr x0, x0, x2
+            \\  orr x4, x4, x6
+            \\  orr x0, x0, x4
+            \\  ldp x1, x2, [x22, #64]
+            \\  ldp x3, x4, [x22, #80]
+            \\  ldp x5, x6, [x22, #96]
+            \\  ldp x7, x8, [x22, #112]
+            \\  orr x1, x1, x2
+            \\  orr x3, x3, x4
+            \\  orr x5, x5, x6
+            \\  orr x0, x0, x1
+            \\  orr x3, x3, x5
+            \\  orr x0, x0, x3
+            \\  orr x0, x0, x7
+            \\  cmp x0, #0
+            \\  cset x9, ne
+            \\  orr x10, x0, x8
+            \\  cmp x10, #0
+            \\  cset x10, ne
+            \\  neg x11, x8
+            \\  sub x11, x11, x9
+            \\  ldr x12, [x28, #56]
+            \\  ldr x13, [x27, #56]
+            \\  umulh x12, x12, x13
+            \\  ldr x0, [sp, #736]
+            \\  ldr x1, [sp, #816]
+            \\  adds x0, x0, x1
+            \\  adc  x13, xzr, xzr
+            \\  adds x0, x0, x12
+            \\  adc  x13, x13, xzr
+            \\  cmp  x11, x0
+            \\  cset x14, lo
+            \\  add  x13, x13, x14
+            \\  add  x13, x13, x10
+            \\  ldp x0, x1, [x19]
+            \\  ldp x2, x3, [x19, #16]
+            \\  ldp x4, x5, [x19, #32]
+            \\  ldp x6, x7, [x19, #48]
+            \\  adds x0, x0, x13
+            \\  adcs x1, x1, xzr
+            \\  adcs x2, x2, xzr
+            \\  adcs x3, x3, xzr
+            \\  adcs x4, x4, xzr
+            \\  adcs x5, x5, xzr
+            \\  adcs x6, x6, xzr
+            \\  adcs x7, x7, xzr
+            \\  adc  x13, xzr, xzr
+            \\  add x20, sp, #744
+            \\  ldp x8,  x9,  [x20]
+            \\  ldp x10, x11, [x20, #16]
+            \\  ldp x12, x14, [x20, #32]
+            \\  ldp x15, x16, [x20, #48]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x14
+            \\  adcs x6, x6, x15
+            \\  adcs x7, x7, x16
+            \\  adc  x13, x13, xzr
+            \\  add x20, sp, #824
+            \\  ldp x8,  x9,  [x20]
+            \\  ldp x10, x11, [x20, #16]
+            \\  ldp x12, x14, [x20, #32]
+            \\  ldp x15, x16, [x20, #48]
+            \\  adds x0, x0, x8
+            \\  adcs x1, x1, x9
+            \\  adcs x2, x2, x10
+            \\  adcs x3, x3, x11
+            \\  adcs x4, x4, x12
+            \\  adcs x5, x5, x14
+            \\  adcs x6, x6, x15
+            \\  adcs x7, x7, x16
+            \\  adc  x13, x13, xzr
+            \\  stp x0, x1, [x19]
+            \\  stp x2, x3, [x19, #16]
+            \\  stp x4, x5, [x19, #32]
+            \\  stp x6, x7, [x19, #48]
+            \\  ldp x0, x1, [x19, #64]
+            \\  ldp x2, x3, [x19, #80]
+            \\  ldp x4, x5, [x19, #96]
+            \\  ldp x6, x7, [x19, #112]
+            \\  adds x0, x0, x13
+            \\  adcs x1, x1, xzr
+            \\  adcs x2, x2, xzr
+            \\  adcs x3, x3, xzr
+            \\  adcs x4, x4, xzr
+            \\  adcs x5, x5, xzr
+            \\  adcs x6, x6, xzr
+            \\  adc  x7, x7, xzr
+            \\  stp x0, x1, [x19, #64]
+            \\  stp x2, x3, [x19, #80]
+            \\  stp x4, x5, [x19, #96]
+            \\  stp x6, x7, [x19, #112]
+            \\  add sp, sp, #1024
+            \\  ldp x29, x30, [sp, #80]
+            \\  ldp x27, x28, [sp, #64]
+            \\  ldp x25, x26, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #96
+            \\  ret
+            \\
+        ++ fn_hdr("nf_bigint_redc_32_hybrid", true) ++
+            \\  stp x19, x20, [sp, #-64]!
+            \\  stp x21, x22, [sp, #16]
+            \\  stp x23, x24, [sp, #32]
+            \\  stp x29, x30, [sp, #48]
+            \\  sub sp, sp, #512
+            \\  mov x19, x0
+            \\  mov x20, x1
+            \\  mov x21, x2
+            \\  mov x0, sp
+            \\  mov x1, x20
+            \\  add x2, x21, #256
+            \\  bl  
+        ++ sym("nf_bigint_mul_low_16") ++ "\n" ++
+            \\  add x0, sp, #128
+            \\  add x1, sp, #256
+            \\  mov x2, sp
+            \\  mov x3, x20
+            \\  mov x4, x21
+            \\  bl  
+        ++ sym("nf_bigint_redc_step_fused") ++ "\n" ++
+            \\  add x3, sp, #256
+            \\  add x4, sp, #128
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_r1_hq:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r1_hq
+            \\  mov x6, #4
+            \\L_nf_r1_hp:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  adcs x8,  x8,  xzr
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r1_hp
+            \\  add x3, x20, #128
+            \\  add x4, sp, #256
+            \\  mov x6, #8
+            \\  adds xzr, xzr, xzr
+            \\L_nf_r1_add:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r1_add
+            \\  mov x6, #4
+            \\L_nf_r1_prop:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  adcs x8,  x8,  xzr
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r1_prop
+            \\  adc x23, xzr, xzr
+            \\  mov x0, sp
+            \\  add x1, x20, #128
+            \\  add x2, x21, #256
+            \\  bl  
+        ++ sym("nf_bigint_mul_low_16") ++ "\n" ++
+            \\  add x0, sp, #128
+            \\  add x1, sp, #256
+            \\  mov x2, sp
+            \\  add x3, x20, #128
+            \\  mov x4, x21
+            \\  bl  
+        ++ sym("nf_bigint_redc_step_fused") ++ "\n" ++
+            \\  add x3, sp, #256
+            \\  add x4, sp, #128
+            \\  mov x6, #4
+            \\  adds xzr, xzr, xzr
+            \\L_nf_r2_hq:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r2_hq
+            \\  mov x6, #4
+            \\L_nf_r2_hp:
+            \\  ldp x8,  x9,  [x3]
+            \\  ldp x10, x11, [x3, #16]
+            \\  adcs x8,  x8,  xzr
+            \\  adcs x9,  x9,  xzr
+            \\  adcs x10, x10, xzr
+            \\  adcs x11, x11, xzr
+            \\  stp x8,  x9,  [x3], #16
+            \\  stp x10, x11, [x3], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r2_hp
+            \\  add x3, x20, #256
+            \\  add x4, sp, #256
+            \\  mov x5, x19
+            \\  mov x6, #8
+            \\  adds xzr, xzr, xzr
+            \\L_nf_r2_add:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  adcs x8,  x8,  x12
+            \\  adcs x9,  x9,  x13
+            \\  adcs x10, x10, x14
+            \\  adcs x11, x11, x15
+            \\  stp x8,  x9,  [x5], #16
+            \\  stp x10, x11, [x5], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r2_add
+            \\  adc x23, x23, xzr
+            \\  mov x3, x19
+            \\  mov x4, x21
+            \\  mov x5, sp
+            \\  mov x6, #8
+            \\  subs xzr, xzr, xzr
+            \\L_nf_r2_sub:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  ldp x12, x13, [x4], #16
+            \\  ldp x14, x15, [x4], #16
+            \\  sbcs x8,  x8,  x12
+            \\  sbcs x9,  x9,  x13
+            \\  sbcs x10, x10, x14
+            \\  sbcs x11, x11, x15
+            \\  stp x8,  x9,  [x5], #16
+            \\  stp x10, x11, [x5], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r2_sub
+            \\  sbcs xzr, x23, xzr
+            \\  b.lo L_nf_r2_done
+            \\  mov x3, sp
+            \\  mov x4, x19
+            \\  mov x6, #8
+            \\L_nf_r2_cp:
+            \\  ldp x8,  x9,  [x3], #16
+            \\  ldp x10, x11, [x3], #16
+            \\  stp x8,  x9,  [x4], #16
+            \\  stp x10, x11, [x4], #16
+            \\  sub x6, x6, #1
+            \\  cbnz x6, L_nf_r2_cp
+            \\L_nf_r2_done:
+            \\  add sp, sp, #512
+            \\  ldp x29, x30, [sp, #48]
+            \\  ldp x23, x24, [sp, #32]
+            \\  ldp x21, x22, [sp, #16]
+            \\  ldp x19, x20, [sp], #64
+            \\  ret
+            \\
+        ;
+    };
+};
+
+comptime {
+    if (has_arm64_mont32) {
+        asm (arm64_mont32.asm_source);
+    }
 }
 
 /// One Knuth-D step: rem = (rem * 2^64 + w) mod dn, for dn normalized (top bit set),
@@ -945,5 +2898,63 @@ test "bigint: montgomery_sqr equals montgomery_mul(a, a)" {
         montgomery_mul(by_mul[0..n], a[0..n], a[0..n], m[0..n], constant, &scratch);
         montgomery_sqr(by_sqr[0..n], a[0..n], m[0..n], constant, &scratch);
         try testing.expectEqualSlices(Limb, by_mul[0..n], by_sqr[0..n]);
+    }
+}
+
+test "bigint: arm64 32-limb Montgomery context matches reference" {
+    if (comptime !has_arm64_mont32) return;
+    var prng = Prng.init(0x6d6f6e74_3332);
+    var scratch: [66]Limb = undefined;
+    for (0..200) |trial| {
+        var m: [32]Limb = undefined;
+        var a: [32]Limb = undefined;
+        var b: [32]Limb = undefined;
+        for (0..32) |i| {
+            m[i] = prng.int(u64);
+            a[i] = prng.int(u64);
+            b[i] = prng.int(u64);
+        }
+        m[0] |= 1;
+        if (trial == 0) {
+            @memset(&m, std.math.maxInt(Limb));
+            @memset(&a, std.math.maxInt(Limb));
+            a[0] -= 1;
+            @memset(&b, std.math.maxInt(Limb));
+            b[0] -= 1;
+        } else if (trial == 1) {
+            @memset(&m, 0);
+            m[0] = 1;
+            m[31] = 1;
+            @memset(&a, 0);
+            @memset(&b, 0);
+        } else if (trial % 4 == 0) {
+            m[31] = std.math.maxInt(Limb);
+        } else if (m[31] == 0) {
+            m[31] = 1;
+        }
+        while (compare(&a, &m) != .lt) a[31] >>= 1;
+        while (compare(&b, &m) != .lt) b[31] >>= 1;
+
+        const constant = montgomery_constant(m[0]);
+        const ctx = MontgomeryCtx32.init(&m);
+        var got_sqr: [32]Limb = a;
+        var want_sqr: [32]Limb = undefined;
+        ctx.mont_sqr(&got_sqr, &got_sqr);
+        montgomery_sqr(&want_sqr, &a, &m, constant, &scratch);
+        try testing.expectEqualSlices(Limb, &want_sqr, &got_sqr);
+
+        var got_mul: [32]Limb = a;
+        var want_mul: [32]Limb = undefined;
+        ctx.mont_mul(&got_mul, &got_mul, &b);
+        montgomery_mul(&want_mul, &a, &b, &m, constant, &scratch);
+        try testing.expectEqualSlices(Limb, &want_mul, &got_mul);
+
+        var one: [32]Limb = @splat(0);
+        one[0] = 1;
+        var got_from: [32]Limb = a;
+        var want_from: [32]Limb = undefined;
+        ctx.from_mont(&got_from, &got_from);
+        montgomery_mul(&want_from, &a, &one, &m, constant, &scratch);
+        try testing.expectEqualSlices(Limb, &want_from, &got_from);
     }
 }
