@@ -221,8 +221,11 @@ const secp256k1_reduce_weak_fast_asm =
     "umulh x17, x5,  x4\n" ++
     "adds  x0,  x8,  x16\n" ++
     "adcs  x1,  x9,  x17\n" ++
-    "adcs  x2,  x10, xzr\n" ++
-    "adcs  x3,  x11, xzr\n" ++
+    "mov   x2,  x10\n" ++
+    "mov   x3,  x11\n" ++
+    "b.lo  2f\n" ++
+    "adcs  x2,  x2,  xzr\n" ++
+    "adcs  x3,  x3,  xzr\n" ++
     "b.lo  2f\n" ++
     "adds  x0,  x0,  x4\n" ++
     "adc   x1,  x1,  xzr\n" ++

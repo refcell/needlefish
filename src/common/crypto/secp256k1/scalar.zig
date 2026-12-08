@@ -8,6 +8,8 @@
 //! constant time with respect to the scalar.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const arm64_u256 = @import("../arm64_u256.zig");
 const assert = std.debug.assert;
 const ct = @import("../ct.zig");
 
@@ -16,6 +18,7 @@ pub const n_int: u256 = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFE_BAAEDCE6_AF48A03B_
 /// 2^256 - n.
 const n_c_int: u256 = (1 << 256) - @as(u257, n_int);
 const n_c: [3]u64 = .{ @truncate(n_c_int), @truncate(n_c_int >> 64), @truncate(n_c_int >> 128) };
+const n_c_lo128: u128 = @truncate(n_c_int);
 
 /// GLV endomorphism constants (lambda^3 = 1 mod n) and the rounding multipliers
 /// g1, g2 and lattice vectors used to split k = r1 + r2 * lambda with |r1|, |r2| < 2^128.
@@ -25,6 +28,8 @@ const g1_int: u256 = 0x3086D221A7D46BCD_E86C90E49284EB15_3DAA8A1471E8CA7F_E89320
 const g2_int: u256 = 0xE4437ED6010E8828_6F547FA90ABFE4C4_221208AC9DF506C6_1571B4AE8AC47F71;
 const b1_negated_int: u256 = 0xE4437ED6010E8828_6F547FA90ABFE4C3;
 const b2_negated_int: u256 = n_int - 0x3086D221A7D46BCD_E86C90E49284EB15;
+const b1_pos_128: u128 = 0xE4437ED6010E8828_6F547FA90ABFE4C3;
+const b2_pos_128: u128 = 0x3086D221A7D46BCD_E86C90E49284EB15;
 
 comptime {
     assert(n_c[2] == 1);
@@ -33,6 +38,11 @@ comptime {
     const lambda: comptime_int = lambda_int;
     assert((lambda * lambda * lambda) % n == 1);
     assert(lambda != 1);
+    assert(n_c_int == (@as(u256, 1) << 128) + n_c_lo128);
+    assert(b1_pos_128 == b1_negated_int);
+    assert(n_int - b2_pos_128 == b2_negated_int);
+    assert((((@as(u512, n_int - 1) * g1_int) + (@as(u512, 1) << 383)) >> 384) < (1 << 128));
+    assert((((@as(u512, n_int - 1) * g2_int) + (@as(u512, 1) << 383)) >> 384) < (1 << 128));
 }
 
 pub const Scalar = struct {
@@ -183,58 +193,38 @@ pub const Scalar = struct {
         return scalar;
     }
 
-    /// low + high * n_c for a `high_len`-limb `high`, as `high_len + 4` limbs.
-    inline fn fold_step(
-        comptime high_len: u32,
-        low: [4]u64,
-        high: [high_len]u64,
-    ) [high_len + 4]u64 {
-        var out: [high_len + 4]u64 = @splat(0);
-        inline for (0..high_len) |i| {
-            var carry: u64 = 0;
-            inline for (0..3) |j| {
-                const product = @as(u128, high[i]) * n_c[j] + out[i + j] + carry;
-                out[i + j] = @truncate(product);
-                carry = @truncate(product >> 64);
-            }
-            out[i + 3] = carry;
+    inline fn mul_u512(a: u256, b: u256) u512 {
+        if (comptime builtin.cpu.arch == .aarch64) {
+            return arm64_u256.mul_u512(a, b);
         }
-        var accumulator: u128 = 0;
-        inline for (0..high_len + 4) |index| {
-            const addend: u64 = if (index < 4) low[index] else 0;
-            accumulator = (accumulator >> 64) + out[index] + addend;
-            out[index] = @truncate(accumulator);
-        }
-        assert(accumulator >> 64 == 0);
-        return out;
+        return std.math.mulWide(u256, a, b);
+    }
+
+    /// Multiplies 256-bit `h` by 129-bit `n_c = 2^128 + n_c_lo128` using two 128x128 muls.
+    inline fn mul_by_nc(h: u256) u512 {
+        const h_lo: u128 = @truncate(h);
+        const h_hi: u128 = @truncate(h >> 128);
+        const p0 = std.math.mulWide(u128, h_lo, n_c_lo128);
+        const p1 = std.math.mulWide(u128, h_hi, n_c_lo128);
+        return @as(u512, p0) + (@as(u512, p1) << 128) + (@as(u512, h) << 128);
     }
 
     pub fn mul(a: Scalar, b: Scalar) Scalar {
-        var wide: [8]u64 = @splat(0);
-        inline for (0..4) |i| {
-            var carry: u64 = 0;
-            inline for (0..4) |j| {
-                const product = @as(u128, a.limbs[i]) * b.limbs[j] + wide[i + j] + carry;
-                wide[i + j] = @truncate(product);
-                carry = @truncate(product >> 64);
-            }
-            wide[i + 4] = carry;
-        }
-        return reduce_wide(wide);
-    }
-
-    /// Reduces a 512-bit value modulo n.
-    fn reduce_wide(wide: [8]u64) Scalar {
-        // 512 -> 385 bits.
-        const m = fold_step(4, wide[0..4].*, wide[4..8].*);
-        assert(m[7] == 0);
-        // 385 -> 258 bits.
-        const p = fold_step(3, m[0..4].*, m[4..7].*);
-        assert(p[5] == 0 and p[6] == 0 and p[4] < 8);
-        // 258 -> 256 bits plus a carry bit; the value is then below 2n.
-        const r = fold_step(1, p[0..4].*, p[4..5].*);
-        assert(r[4] <= 1);
-        return reduce_once(r[0..4].*, r[4]);
+        const prod = mul_u512(@bitCast(a.limbs), @bitCast(b.limbs));
+        const s1 = @as(u512, @as(u256, @truncate(prod))) + mul_by_nc(@truncate(prod >> 256));
+        const hi2_lo: u128 = @truncate(s1 >> 256);
+        const hi2_top: u256 = @truncate(s1 >> 384);
+        assert(hi2_top <= 1);
+        const p2 = @as(u512, std.math.mulWide(u128, hi2_lo, n_c_lo128)) +
+            (@as(u512, hi2_lo) << 128) +
+            (@as(u512, hi2_top * n_c_int) << 128);
+        const s2 = @as(u512, @as(u256, @truncate(s1))) + p2;
+        const carry: u256 = @truncate(s2 >> 256);
+        assert(carry <= 2);
+        const r1 = @addWithOverflow(@as(u256, @truncate(s2)), carry * n_c_int);
+        const r2 = @addWithOverflow(r1[0], @as(u256, r1[1]) * n_c_int);
+        assert(r2[1] == 0);
+        return reduce_once(@bitCast(r2[0]), 0);
     }
 
     pub fn sqr(a: Scalar) Scalar {
@@ -269,19 +259,13 @@ pub const SignedHalf = struct {
     negative: bool,
 };
 
-fn signed_half(scalar: Scalar) SignedHalf {
-    const negative = scalar.is_high();
-    const magnitude = if (negative) scalar.neg() else scalar;
-    assert(magnitude.limbs[2] <= 1 and magnitude.limbs[3] == 0);
-    return .{ .magnitude = magnitude.limbs, .negative = negative };
-}
-
 /// round(k * g / 2^384), the GLV rounding step.
-fn mul_shift_384(k: u256, g: u256) Scalar {
-    const product = std.math.mulWide(u256, k, g);
+fn mul_shift_384(k: u256, g: u256) u128 {
+    assert(k < n_int);
+    const product = Scalar.mul_u512(k, g);
     const rounded = (product >> 384) + ((product >> 383) & 1);
-    assert(rounded < (1 << 129));
-    return Scalar.from_int(@intCast(rounded));
+    assert(rounded < (1 << 128));
+    return @intCast(rounded);
 }
 
 /// Splits k into (r1, r2) with k = r1 + r2 * lambda (mod n), both of small magnitude.
@@ -289,10 +273,42 @@ pub fn split_lambda(k: Scalar) [2]SignedHalf {
     const k_int = k.to_int();
     const c1 = mul_shift_384(k_int, g1_int);
     const c2 = mul_shift_384(k_int, g2_int);
-    const r2 = c1.mul(Scalar.from_int(b1_negated_int)).add(c2.mul(Scalar.from_int(b2_negated_int)));
-    const r1 = k.sub(r2.mul(Scalar.from_int(lambda_int)));
-    assert(r1.add(r2.mul(Scalar.from_int(lambda_int))).equal(k));
-    return .{ signed_half(r1), signed_half(r2) };
+    // b1_negated = b1_pos, b2_negated = -b2_pos (mod n), so r2 = p1 - p2 with |r2| < 2^128.
+    const p1 = std.math.mulWide(u128, c1, b1_pos_128);
+    const p2 = std.math.mulWide(u128, c2, b2_pos_128);
+    const r2_neg = p1 < p2;
+    const r2_abs: u256 = if (r2_neg) p2 - p1 else p1 - p2;
+    assert(r2_abs < (1 << 128));
+
+    // Compute (r2_abs * lambda) mod n via one 128x256 product and one 128x128 n_c fold.
+    const r2_128: u128 = @truncate(r2_abs);
+    const lam_lo: u128 = @truncate(lambda_int);
+    const lam_hi: u128 = @truncate(lambda_int >> 128);
+    const rl = @as(u512, std.math.mulWide(u128, r2_128, lam_lo)) +
+        (@as(u512, std.math.mulWide(u128, r2_128, lam_hi)) << 128);
+    const rl_hi: u128 = @truncate(rl >> 256);
+    const rl_f = @as(u512, @as(u256, @truncate(rl))) +
+        @as(u512, std.math.mulWide(u128, rl_hi, n_c_lo128)) +
+        (@as(u512, rl_hi) << 128);
+    const rl_c: u256 = @truncate(rl_f >> 256);
+    assert(rl_c <= 2);
+    const rl_r1 = @addWithOverflow(@as(u256, @truncate(rl_f)), rl_c * n_c_int);
+    const rl_r2 = @addWithOverflow(rl_r1[0], @as(u256, rl_r1[1]) * n_c_int);
+    assert(rl_r2[1] == 0);
+    const r2_lam = if (rl_r2[0] >= n_int) rl_r2[0] - n_int else rl_r2[0];
+
+    const r1: u256 = if (r2_neg) blk: {
+        const sum = @addWithOverflow(k_int, r2_lam);
+        break :blk if (sum[1] != 0 or sum[0] >= n_int) sum[0] -% n_int else sum[0];
+    } else if (k_int >= r2_lam) k_int - r2_lam else k_int +% (n_int - r2_lam);
+
+    const r1_neg = r1 > n_int / 2;
+    const r1_abs: u256 = if (r1_neg) n_int - r1 else r1;
+    assert(r1_abs < (1 << 129));
+    return .{
+        .{ .magnitude = @bitCast(r1_abs), .negative = r1_neg },
+        .{ .magnitude = @bitCast(r2_abs), .negative = r2_neg },
+    };
 }
 
 /// Maximum wNAF length for a magnitude below 2^129 (one extra digit for the carry).
