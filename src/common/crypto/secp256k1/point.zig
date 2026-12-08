@@ -1059,21 +1059,417 @@ const arm64_secp = struct {
             "8:\n";
     }
 
-    const half_fast_03 =
-        \\  and  x16, x0, #1
-        \\  neg  x16, x16
-        \\  and  x17, x28, x16
-        \\  subs x0,  x0,  x17
-        \\  sbcs x1,  x1,  xzr
-        \\  sbcs x2,  x2,  xzr
-        \\  sbcs x3,  x3,  xzr
-        \\  sbc  x16, xzr, x16
-        \\  extr x0,  x1,  x0,  #1
-        \\  extr x1,  x2,  x1,  #1
-        \\  extr x2,  x3,  x2,  #1
-        \\  extr x3,  x16, x3,  #1
+    const half_bl_03 =
+        \\  tst  x0, #1
+        \\  csel x16, x28, xzr, ne
+        \\  subs x0, x0, x16
+        \\  sbcs x1, x1, xzr
+        \\  sbcs x2, x2, xzr
+        \\  sbcs x3, x3, xzr
+        \\  csel x17, x16, xzr, hs
+        \\  extr x0, x1, x0, #1
+        \\  extr x1, x2, x1, #1
+        \\  extr x2, x3, x2, #1
+        \\  lsr  x3, x3, #1
+        \\  orr  x3, x3, x17, lsl #63
         \\
     ;
+
+    const ColdAsm = struct {
+        hot: []const u8 = "",
+        cold: []const u8 = "",
+        id: usize = 0,
+        pfx: []const u8,
+
+        fn emit(comptime self: *ColdAsm, comptime s: []const u8) void {
+            self.hot = self.hot ++ s;
+        }
+
+        fn reduce_cold(comptime self: *ColdAsm) void {
+            const n = self.id;
+            self.id += 1;
+            const lbl = std.fmt.comptimePrint("L_sp_{s}_rc_{}", .{ self.pfx, n });
+            const ret = std.fmt.comptimePrint("L_sp_{s}_rr_{}", .{ self.pfx, n });
+            self.hot = self.hot ++
+                \\  mul   x16, x12, x28
+                \\  mul   x17, x13, x28
+                \\  adds  x8,  x8,  x16
+                \\  mul   x16, x14, x28
+                \\  adcs  x9,  x9,  x17
+                \\  mul   x17, x15, x28
+                \\  adcs  x10, x10, x16
+                \\  adcs  x11, x11, x17
+                \\  adc   x4,  xzr, xzr
+                \\  umulh x16, x12, x28
+                \\  umulh x17, x13, x28
+                \\  adds  x9,  x9,  x16
+                \\  umulh x16, x14, x28
+                \\  adcs  x10, x10, x17
+                \\  umulh x17, x15, x28
+                \\  adcs  x11, x11, x16
+                \\  adc   x4,  x4,  x17
+                \\  mul   x16, x4,  x28
+                \\  umulh x17, x4,  x28
+                \\  adds  x0,  x8,  x16
+                \\  adcs  x1,  x9,  x17
+                \\  mov   x2,  x10
+                \\  mov   x3,  x11
+                \\
+            ++ "  b.hs " ++ lbl ++ "\n" ++ ret ++ ":\n";
+            self.cold = self.cold ++ lbl ++ ":\n" ++
+                \\  adcs  x2,  x2,  xzr
+                \\  adcs  x3,  x3,  xzr
+                \\  b.lo  1f
+                \\  adds  x0,  x0,  x28
+                \\  adc   x1,  x1,  xzr
+                \\1:
+                \\
+            ++ "  b " ++ ret ++ "\n";
+        }
+
+        fn add_cold(
+            comptime self: *ColdAsm,
+            comptime d: [4][]const u8,
+            comptime a: [4][]const u8,
+            comptime b: [4][]const u8,
+        ) void {
+            const n = self.id;
+            self.id += 1;
+            const lbl = std.fmt.comptimePrint("L_sp_{s}_ac_{}", .{ self.pfx, n });
+            const ret = std.fmt.comptimePrint("L_sp_{s}_ar_{}", .{ self.pfx, n });
+            self.hot = self.hot ++
+                "  adds " ++ d[0] ++ ", " ++ a[0] ++ ", " ++ b[0] ++ "\n" ++
+                "  adcs " ++ d[1] ++ ", " ++ a[1] ++ ", " ++ b[1] ++ "\n" ++
+                "  adcs " ++ d[2] ++ ", " ++ a[2] ++ ", " ++ b[2] ++ "\n" ++
+                "  adcs " ++ d[3] ++ ", " ++ a[3] ++ ", " ++ b[3] ++ "\n" ++
+                "  csel x16, x28, xzr, hs\n" ++
+                "  adds " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b.hs " ++ lbl ++ "\n" ++ ret ++ ":\n";
+            self.cold = self.cold ++ lbl ++ ":\n" ++
+                "  adcs " ++ d[1] ++ ", " ++ d[1] ++ ", xzr\n" ++
+                "  adcs " ++ d[2] ++ ", " ++ d[2] ++ ", xzr\n" ++
+                "  adcs " ++ d[3] ++ ", " ++ d[3] ++ ", xzr\n" ++
+                "  csel x16, x28, xzr, hs\n" ++
+                "  add  " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b " ++ ret ++ "\n";
+        }
+
+        fn sub_cold(
+            comptime self: *ColdAsm,
+            comptime d: [4][]const u8,
+            comptime a: [4][]const u8,
+            comptime b: [4][]const u8,
+        ) void {
+            const n = self.id;
+            self.id += 1;
+            const lbl = std.fmt.comptimePrint("L_sp_{s}_sc_{}", .{ self.pfx, n });
+            const ret = std.fmt.comptimePrint("L_sp_{s}_sr_{}", .{ self.pfx, n });
+            self.hot = self.hot ++
+                "  subs " ++ d[0] ++ ", " ++ a[0] ++ ", " ++ b[0] ++ "\n" ++
+                "  sbcs " ++ d[1] ++ ", " ++ a[1] ++ ", " ++ b[1] ++ "\n" ++
+                "  sbcs " ++ d[2] ++ ", " ++ a[2] ++ ", " ++ b[2] ++ "\n" ++
+                "  sbcs " ++ d[3] ++ ", " ++ a[3] ++ ", " ++ b[3] ++ "\n" ++
+                "  csel x16, x28, xzr, lo\n" ++
+                "  subs " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b.lo " ++ lbl ++ "\n" ++ ret ++ ":\n";
+            self.cold = self.cold ++ lbl ++ ":\n" ++
+                "  sbcs " ++ d[1] ++ ", " ++ d[1] ++ ", xzr\n" ++
+                "  sbcs " ++ d[2] ++ ", " ++ d[2] ++ ", xzr\n" ++
+                "  sbcs " ++ d[3] ++ ", " ++ d[3] ++ ", xzr\n" ++
+                "  csel x16, x28, xzr, lo\n" ++
+                "  sub  " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b " ++ ret ++ "\n";
+        }
+
+        fn dbl_cold(
+            comptime self: *ColdAsm,
+            comptime d: [4][]const u8,
+            comptime a: [4][]const u8,
+        ) void {
+            const n = self.id;
+            self.id += 1;
+            const lbl = std.fmt.comptimePrint("L_sp_{s}_dc_{}", .{ self.pfx, n });
+            const ret = std.fmt.comptimePrint("L_sp_{s}_dr_{}", .{ self.pfx, n });
+            self.hot = self.hot ++
+                "  tst  " ++ a[3] ++ ", #0x8000000000000000\n" ++
+                "  csel x16, x28, xzr, ne\n" ++
+                "  extr " ++ d[3] ++ ", " ++ a[3] ++ ", " ++ a[2] ++ ", #63\n" ++
+                "  extr " ++ d[2] ++ ", " ++ a[2] ++ ", " ++ a[1] ++ ", #63\n" ++
+                "  extr " ++ d[1] ++ ", " ++ a[1] ++ ", " ++ a[0] ++ ", #63\n" ++
+                "  lsl  " ++ d[0] ++ ", " ++ a[0] ++ ", #1\n" ++
+                "  adds " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b.hs " ++ lbl ++ "\n" ++ ret ++ ":\n";
+            self.cold = self.cold ++ lbl ++ ":\n" ++
+                "  adcs " ++ d[1] ++ ", " ++ d[1] ++ ", xzr\n" ++
+                "  adcs " ++ d[2] ++ ", " ++ d[2] ++ ", xzr\n" ++
+                "  adcs " ++ d[3] ++ ", " ++ d[3] ++ ", xzr\n" ++
+                "  csel x16, x28, xzr, hs\n" ++
+                "  add  " ++ d[0] ++ ", " ++ d[0] ++ ", x16\n" ++
+                "  b " ++ ret ++ "\n";
+        }
+    };
+
+    const r03 = [4][]const u8{ "x0", "x1", "x2", "x3" };
+    const r47 = [4][]const u8{ "x4", "x5", "x6", "x7" };
+    const rx1 = [4][]const u8{ "x19", "x20", "x21", "x22" };
+    const ry1 = [4][]const u8{ "x23", "x24", "x25", "x26" };
+
+    fn emit_dbl_top(comptime b: *ColdAsm) void {
+        b.emit(
+            \\.p2align 5
+            \\L_sp_ec_dbl_n:
+            \\  stp x23, x24, [sp, #128]
+            \\  stp x25, x26, [sp, #144]
+            \\  mov x0, x19
+            \\  mov x1, x20
+            \\  mov x2, x21
+            \\  mov x3, x22
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+        b.emit("  mov x4, x0\n  mov x5, x1\n  mov x6, x2\n  mov x7, x3\n" ++ half_bl_03);
+        b.add_cold(r03, r47, r03);
+        b.emit(
+            \\  stp x0, x1, [sp, #96]
+            \\  stp x2, x3, [sp, #112]
+            \\  mov x0, x23
+            \\  mov x1, x24
+            \\  mov x2, x25
+            \\  mov x3, x26
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #32]
+            \\  stp x2, x3, [sp, #48]
+            \\  ldp x0, x1, [sp, #96]
+            \\  ldp x2, x3, [sp, #112]
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+    }
+
+    fn build_dbl_v5_asm() []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        var b = ColdAsm{ .pfx = "dbl" };
+        emit_dbl_top(&b);
+        b.emit(
+            \\  stp x0, x1, [sp, #64]
+            \\  stp x2, x3, [sp, #80]
+            \\  ldp x0, x1, [sp, #32]
+            \\  ldp x2, x3, [sp, #48]
+            \\  mov x4, x19
+            \\  mov x5, x20
+            \\  mov x6, x21
+            \\  mov x7, x22
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit("  stp x0, x1, [sp, #160]\n  stp x2, x3, [sp, #176]\n");
+        b.dbl_cold(r47, r03);
+        b.emit(
+            \\  stp x4, x5, [sp, #224]
+            \\  stp x6, x7, [sp, #240]
+            \\  ldp x0, x1, [sp, #32]
+            \\  ldp x2, x3, [sp, #48]
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #192]
+            \\  stp x2, x3, [sp, #208]
+            \\  ldp x0, x1, [sp, #64]
+            \\  ldp x2, x3, [sp, #80]
+            \\  ldp x4, x5, [sp, #224]
+            \\  ldp x6, x7, [sp, #240]
+            \\
+        );
+        b.sub_cold(rx1, r03, r47);
+        b.emit("  ldp x4, x5, [sp, #160]\n  ldp x6, x7, [sp, #176]\n");
+        b.sub_cold(r03, r47, rx1);
+        b.emit("  ldp x4, x5, [sp, #96]\n  ldp x6, x7, [sp, #112]\n" ++ mul_4x4);
+        b.reduce_cold();
+        b.emit("  ldp x4, x5, [sp, #192]\n  ldp x6, x7, [sp, #208]\n");
+        b.sub_cold(ry1, r03, r47);
+        b.emit(
+            \\  ldp x0, x1, [sp, #128]
+            \\  ldp x2, x3, [sp, #144]
+            \\  tbnz w27, #1, L_sp_ec_dz1_cold
+            \\  ldp x4, x5, [sp, #0]
+            \\  ldp x6, x7, [sp, #16]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        return b.hot ++
+            \\L_sp_ec_dzs:
+            \\  stp x0, x1, [sp, #0]
+            \\  stp x2, x3, [sp, #16]
+            \\  subs w29, w29, #1
+            \\  b.ne L_sp_ec_dbl_n
+            \\  ret
+            \\L_sp_ec_dz1_cold:
+            \\  and w27, w27, #~2
+            \\  b L_sp_ec_dzs
+            \\
+        ++ b.cold;
+    }
+
+    fn emit_add_setup(comptime b: *ColdAsm) void {
+        b.emit(
+            \\.p2align 5
+            \\L_sp_ec_add_r:
+            \\  tbnz w27, #0, L_sp_ec_infr
+            \\  ldp x0, x1, [sp, #0]
+            \\  ldp x2, x3, [sp, #16]
+            \\  b   L_sp_ec_addc
+            \\.p2align 5
+            \\L_sp_ec_add_g:
+            \\  tbnz w27, #0, L_sp_ec_infg
+            \\  ldp x0, x1, [sp, #0]
+            \\  ldp x2, x3, [sp, #16]
+            \\  ldp x4, x5, [sp, #256]
+            \\  ldp x6, x7, [sp, #272]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit("L_sp_ec_addc:\n  stp x0, x1, [sp, #64]\n  stp x2, x3, [sp, #80]\n" ++ sqr_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #32]
+            \\  stp x2, x3, [sp, #48]
+            \\  ldp x4, x5, [sp, #288]
+            \\  ldp x6, x7, [sp, #304]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.sub_cold(r03, r03, rx1);
+        b.emit(
+            \\  orr x16, x0, x1
+            \\  orr x17, x2, x3
+            \\  orr x16, x16, x17
+            \\  cbz x16, L_sp_ec_ahz
+            \\  mvn x16, x3
+            \\  cbz x16, L_sp_ec_chkp
+            \\L_sp_ec_ahok:
+            \\  stp x0, x1, [sp, #96]
+            \\  stp x2, x3, [sp, #112]
+            \\
+        );
+    }
+
+    fn emit_add_mid(comptime b: *ColdAsm) void {
+        b.emit(
+            \\  ldp x0, x1, [sp, #32]
+            \\  ldp x2, x3, [sp, #48]
+            \\  ldp x4, x5, [sp, #64]
+            \\  ldp x6, x7, [sp, #80]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #64]
+            \\  stp x2, x3, [sp, #80]
+            \\  ldp x0, x1, [sp, #96]
+            \\  ldp x2, x3, [sp, #112]
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #128]
+            \\  stp x2, x3, [sp, #144]
+            \\  ldp x0, x1, [sp, #64]
+            \\  ldp x2, x3, [sp, #80]
+            \\  ldp x4, x5, [sp, #320]
+            \\  ldp x6, x7, [sp, #336]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.sub_cold(r03, r03, ry1);
+        b.emit(
+            \\  stp x0, x1, [sp, #64]
+            \\  stp x2, x3, [sp, #80]
+            \\  ldp x0, x1, [sp, #128]
+            \\  ldp x2, x3, [sp, #144]
+            \\  ldp x4, x5, [sp, #96]
+            \\  ldp x6, x7, [sp, #112]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #160]
+            \\  stp x2, x3, [sp, #176]
+            \\  ldp x0, x1, [sp, #64]
+            \\  ldp x2, x3, [sp, #80]
+            \\
+        ++ sqr_4x4);
+        b.reduce_cold();
+    }
+
+    fn build_add_v1_asm() []const u8 {
+        @setEvalBranchQuota(1_000_000);
+        var b = ColdAsm{ .pfx = "add" };
+        emit_add_setup(&b);
+        emit_add_mid(&b);
+        b.emit(
+            \\  stp x0, x1, [sp, #224]
+            \\  stp x2, x3, [sp, #240]
+            \\  ldp x0, x1, [sp, #128]
+            \\  ldp x2, x3, [sp, #144]
+            \\  mov x4, x19
+            \\  mov x5, x20
+            \\  mov x6, x21
+            \\  mov x7, x22
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit("  stp x0, x1, [sp, #192]\n  stp x2, x3, [sp, #208]\n");
+        b.dbl_cold(r03, r03);
+        b.emit("  ldp x4, x5, [sp, #160]\n  ldp x6, x7, [sp, #176]\n");
+        b.add_cold(r03, r03, r47);
+        b.emit(
+            \\  stp x0, x1, [sp, #128]
+            \\  stp x2, x3, [sp, #144]
+            \\  ldp x0, x1, [sp, #160]
+            \\  ldp x2, x3, [sp, #176]
+            \\  mov x4, x23
+            \\  mov x5, x24
+            \\  mov x6, x25
+            \\  mov x7, x26
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        b.emit(
+            \\  stp x0, x1, [sp, #160]
+            \\  stp x2, x3, [sp, #176]
+            \\  ldp x0, x1, [sp, #224]
+            \\  ldp x2, x3, [sp, #240]
+            \\  ldp x4, x5, [sp, #128]
+            \\  ldp x6, x7, [sp, #144]
+            \\
+        );
+        b.sub_cold(rx1, r03, r47);
+        b.emit("  ldp x4, x5, [sp, #192]\n  ldp x6, x7, [sp, #208]\n");
+        b.sub_cold(r03, r47, rx1);
+        b.emit("  ldp x4, x5, [sp, #64]\n  ldp x6, x7, [sp, #80]\n" ++ mul_4x4);
+        b.reduce_cold();
+        b.emit("  ldp x4, x5, [sp, #160]\n  ldp x6, x7, [sp, #176]\n");
+        b.sub_cold(ry1, r03, r47);
+        b.emit(
+            \\  ldp x0, x1, [sp, #0]
+            \\  ldp x2, x3, [sp, #16]
+            \\  ldp x4, x5, [sp, #96]
+            \\  ldp x6, x7, [sp, #112]
+            \\
+        ++ mul_4x4);
+        b.reduce_cold();
+        return b.hot ++
+            \\  stp x0, x1, [sp, #0]
+            \\  stp x2, x3, [sp, #16]
+            \\  and w27, w27, #~2
+            \\  ret
+            \\
+        ++ b.cold;
+    }
 
     const decompress_asm =
         text_section ++
@@ -1285,27 +1681,27 @@ const arm64_secp = struct {
         ".p2align 5\n" ++
         hidden_dir ++ sym_prefix ++ "nf_secp256k1_ecmul_ev3\n" ++
         sym_prefix ++ "nf_secp256k1_ecmul_ev3:\n" ++
-        \\  sub sp, sp, #1424
-        \\  stp x19, x20, [sp, #304]
-        \\  stp x21, x22, [sp, #320]
-        \\  stp x23, x24, [sp, #336]
-        \\  stp x25, x26, [sp, #352]
-        \\  stp x27, x28, [sp, #368]
-        \\  stp x29, x30, [sp, #384]
+        \\  sub sp, sp, #1536
+        \\  stp x19, x20, [sp, #416]
+        \\  stp x21, x22, [sp, #432]
+        \\  stp x23, x24, [sp, #448]
+        \\  stp x25, x26, [sp, #464]
+        \\  stp x27, x28, [sp, #480]
+        \\  stp x29, x30, [sp, #496]
         \\  movz x28, #0x03d1
         \\  movk x28, #0x0001, lsl #32
-        \\  stp x1, x2, [sp, #256]
+        \\  stp x1, x2, [sp, #352]
         \\  add x8, x2, x3, lsl #3
-        \\  stp x8, x4, [sp, #272]
-        \\  stp x6, x5, [sp, #288]
+        \\  stp x8, x4, [sp, #368]
+        \\  stp x6, x5, [sp, #384]
         \\  ldp x19, x20, [x0]
         \\  ldp x21, x22, [x0, #16]
         \\  ldp x23, x24, [x0, #32]
         \\  ldp x25, x26, [x0, #48]
-        \\  stp x19, x20, [sp, #192]
-        \\  stp x21, x22, [sp, #208]
-        \\  stp x23, x24, [sp, #224]
-        \\  stp x25, x26, [sp, #240]
+        \\  stp x19, x20, [sp, #288]
+        \\  stp x21, x22, [sp, #304]
+        \\  stp x23, x24, [sp, #320]
+        \\  stp x25, x26, [sp, #336]
         \\  mov x0, x19
         \\  mov x1, x20
         \\  mov x2, x21
@@ -1314,7 +1710,7 @@ const arm64_secp = struct {
         \\  stp x0, x1, [sp, #32]
         \\  stp x2, x3, [sp, #48]
         \\
-        ++ half_fast_03 ++
+        ++ half_bl_03 ++
         \\  ldp x4, x5, [sp, #32]
         \\  ldp x6, x7, [sp, #48]
         \\
@@ -1335,8 +1731,9 @@ const arm64_secp = struct {
         \\  bl  L_sp_ec_mul
         \\  stp x0, x1, [sp, #96]
         \\  stp x2, x3, [sp, #112]
-        \\  stp x0, x1, [sp, #400]
-        \\  stp x2, x3, [sp, #416]
+        \\  add x8, sp, #512
+        \\  stp x0, x1, [x8]
+        \\  stp x2, x3, [x8, #16]
         \\  mov x19, x0
         \\  mov x20, x1
         \\  mov x21, x2
@@ -1346,8 +1743,9 @@ const arm64_secp = struct {
         \\  bl  L_sp_ec_sqr
         \\  stp x0, x1, [sp, #128]
         \\  stp x2, x3, [sp, #144]
-        \\  stp x0, x1, [sp, #432]
-        \\  stp x2, x3, [sp, #448]
+        \\  add x8, sp, #512
+        \\  stp x0, x1, [x8, #32]
+        \\  stp x2, x3, [x8, #48]
         \\  mov x23, x0
         \\  mov x24, x1
         \\  mov x25, x2
@@ -1360,8 +1758,8 @@ const arm64_secp = struct {
         \\
         ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
         sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  stp x0, x1, [sp, #192]
-        \\  stp x2, x3, [sp, #208]
+        \\  stp x0, x1, [sp, #288]
+        \\  stp x2, x3, [sp, #304]
         \\  mov x4, x0
         \\  mov x5, x1
         \\  mov x6, x2
@@ -1377,17 +1775,17 @@ const arm64_secp = struct {
         \\  ldp x6, x7, [sp, #144]
         \\
         ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  stp x0, x1, [sp, #160]
-        \\  stp x2, x3, [sp, #176]
+        \\  stp x0, x1, [sp, #256]
+        \\  stp x2, x3, [sp, #272]
         \\  mov w27, #1
         \\L_sp_ec_ofwd:
-        \\  ldp x0, x1, [sp, #192]
-        \\  ldp x2, x3, [sp, #208]
+        \\  ldp x0, x1, [sp, #288]
+        \\  ldp x2, x3, [sp, #304]
         \\
         ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x19", "x20", "x21", "x22" }) ++
         \\  stp x0, x1, [sp, #32]
         \\  stp x2, x3, [sp, #48]
-        \\  add x4, sp, #912
+        \\  add x4, sp, #1024
         \\  add x4, x4, x27, lsl #5
         \\  stp x0, x1, [x4]
         \\  stp x2, x3, [x4, #16]
@@ -1408,8 +1806,8 @@ const arm64_secp = struct {
         \\  bl  L_sp_ec_mul
         \\  stp x0, x1, [sp, #128]
         \\  stp x2, x3, [sp, #144]
-        \\  ldp x0, x1, [sp, #160]
-        \\  ldp x2, x3, [sp, #176]
+        \\  ldp x0, x1, [sp, #256]
+        \\  ldp x2, x3, [sp, #272]
         \\
         ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x23", "x24", "x25", "x26" }) ++
         \\  stp x0, x1, [sp, #32]
@@ -1456,7 +1854,7 @@ const arm64_secp = struct {
         \\  mov x24, x1
         \\  mov x25, x2
         \\  mov x26, x3
-        \\  add x4, sp, #400
+        \\  add x4, sp, #512
         \\  add x4, x4, x27, lsl #6
         \\  stp x19, x20, [x4]
         \\  stp x21, x22, [x4, #16]
@@ -1470,15 +1868,15 @@ const arm64_secp = struct {
         \\  ldp x6, x7, [sp, #112]
         \\
         ++ add_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  stp x0, x1, [sp, #192]
-        \\  stp x2, x3, [sp, #208]
-        \\  ldp x0, x1, [sp, #160]
-        \\  ldp x2, x3, [sp, #176]
+        \\  stp x0, x1, [sp, #288]
+        \\  stp x2, x3, [sp, #304]
+        \\  ldp x0, x1, [sp, #256]
+        \\  ldp x2, x3, [sp, #272]
         \\  ldp x4, x5, [sp, #96]
         \\  ldp x6, x7, [sp, #112]
         \\  bl  L_sp_ec_mul
-        \\  stp x0, x1, [sp, #160]
-        \\  stp x2, x3, [sp, #176]
+        \\  stp x0, x1, [sp, #256]
+        \\  stp x2, x3, [sp, #272]
         \\  add w27, w27, #1
         \\  b   L_sp_ec_ofwd
         \\L_sp_ec_ofwd_end:
@@ -1488,11 +1886,9 @@ const arm64_secp = struct {
         \\  mov x22, #0
         \\  mov w27, #7
         \\L_sp_ec_obwd:
-        \\  add x4, sp, #912
-        \\  add x4, x4, x27, lsl #5
-        \\  ldp x4, x5, [x4]
-        \\  add x8, sp, #912
+        \\  add x8, sp, #1024
         \\  add x8, x8, x27, lsl #5
+        \\  ldp x4, x5, [x8]
         \\  ldp x6, x7, [x8, #16]
         \\  mov x0, x19
         \\  mov x1, x20
@@ -1514,14 +1910,14 @@ const arm64_secp = struct {
         \\  stp x0, x1, [sp, #64]
         \\  stp x2, x3, [sp, #80]
         \\  sub w27, w27, #1
-        \\  add x8, sp, #400
+        \\  add x8, sp, #512
         \\  add x8, x8, x27, lsl #6
         \\  ldp x0, x1, [x8]
         \\  ldp x2, x3, [x8, #16]
         \\  ldp x4, x5, [sp, #32]
         \\  ldp x6, x7, [sp, #48]
         \\  bl  L_sp_ec_mul
-        \\  add x8, sp, #400
+        \\  add x8, sp, #512
         \\  add x8, x8, x27, lsl #6
         \\  stp x0, x1, [x8]
         \\  stp x2, x3, [x8, #16]
@@ -1530,7 +1926,7 @@ const arm64_secp = struct {
         \\  ldp x4, x5, [sp, #64]
         \\  ldp x6, x7, [sp, #80]
         \\  bl  L_sp_ec_mul
-        \\  add x8, sp, #400
+        \\  add x8, sp, #512
         \\  add x8, x8, x27, lsl #6
         \\  stp x0, x1, [x8, #32]
         \\  stp x2, x3, [x8, #48]
@@ -1539,22 +1935,22 @@ const arm64_secp = struct {
         \\  mov x1, x20
         \\  mov x2, x21
         \\  mov x3, x22
-        \\  ldp x4, x5, [sp, #224]
-        \\  ldp x6, x7, [sp, #240]
+        \\  ldp x4, x5, [sp, #320]
+        \\  ldp x6, x7, [sp, #336]
         \\  bl  L_sp_ec_mul
-        \\  stp x0, x1, [sp, #160]
-        \\  stp x2, x3, [sp, #176]
+        \\  stp x0, x1, [sp, #256]
+        \\  stp x2, x3, [sp, #272]
         \\  mov w27, #0
         \\L_sp_ec_obeta:
-        \\  add x8, sp, #400
+        \\  add x8, sp, #512
         \\  add x8, x8, x27, lsl #6
         \\  ldp x0, x1, [x8]
         \\  ldp x2, x3, [x8, #16]
-        \\  ldr x9, [sp, #296]
+        \\  ldr x9, [sp, #392]
         \\  ldp x4, x5, [x9]
         \\  ldp x6, x7, [x9, #16]
         \\  bl  L_sp_ec_mul
-        \\  add x8, sp, #400
+        \\  add x8, sp, #512
         \\  add x8, x8, x27, lsl #6
         \\  add x9, x8, #512
         \\  stp x0, x1, [x9]
@@ -1569,38 +1965,32 @@ const arm64_secp = struct {
         \\  mov w27, #1
         \\.p2align 5
         \\L_sp_ec_loop:
-        \\  ldp x0, x1, [sp, #264]
+        \\  ldp x0, x1, [sp, #360]
         \\  cmp x0, x1
         \\  b.eq L_sp_ec_tail
         \\  ldr x2, [x0], #8
-        \\  str x0, [sp, #264]
-        \\  ldr x4, [sp, #256]
+        \\  str x0, [sp, #360]
+        \\  ldr x4, [sp, #352]
         \\  add x4, x4, x2, lsr #32
         \\  prfm pldl1keep, [x4]
         \\  and w29, w2, #0xff
         \\  cbz w29, L_sp_ec_nodbl
         \\  tbnz w27, #0, L_sp_ec_nodbl
-        \\  str x2, [sp, #128]
+        \\  str x2, [sp, #400]
         \\  bl  L_sp_ec_dbl_n
-        \\  ldr x2, [sp, #128]
+        \\  ldr x2, [sp, #400]
         \\L_sp_ec_nodbl:
         \\  ubfx x4, x2, #16, #16
-        \\  ubfx w1, w2, #8, #8
-        \\  tbnz w1, #1, L_sp_ec_isg
-        \\  add x5, sp, #400
+        \\  ubfx w9, w2, #8, #8
+        \\  tbnz w9, #1, L_sp_ec_isg
+        \\  add x5, sp, #512
         \\  add x4, x5, x4, lsl #6
         \\  ldp x5, x6, [x4]
         \\  ldp x7, x8, [x4, #16]
-        \\  stp x5, x6, [sp, #192]
-        \\  stp x7, x8, [sp, #208]
+        \\  stp x5, x6, [sp, #288]
+        \\  stp x7, x8, [sp, #304]
         \\  ldp x0, x1, [x4, #32]
         \\  ldp x2, x3, [x4, #48]
-        \\  ldr x9, [sp, #264]
-        \\  ldrb w9, [x9, #-7]
-        \\  tbz w9, #0, L_sp_ec_rnoy
-        \\  mvn x16, x28
-        \\  add x16, x16, #1
-        \\  mov x17, #-1
         \\  adds x5, x0, x28
         \\  adcs x6, x1, xzr
         \\  adcs x7, x2, xzr
@@ -1609,62 +1999,71 @@ const arm64_secp = struct {
         \\  csel x1, x6, x1, hs
         \\  csel x2, x7, x2, hs
         \\  csel x3, x8, x3, hs
-        \\  subs x0, x16, x0
-        \\  sbcs x1, x17, x1
-        \\  sbcs x2, x17, x2
-        \\  sbc  x3, x17, x3
-        \\L_sp_ec_rnoy:
-        \\  stp x0, x1, [sp, #224]
-        \\  stp x2, x3, [sp, #240]
+        \\  mvn x16, x28
+        \\  add x16, x16, #1
+        \\  mov x17, #-1
+        \\  subs x5, x16, x0
+        \\  sbcs x6, x17, x1
+        \\  sbcs x7, x17, x2
+        \\  sbc  x8, x17, x3
+        \\  tst w9, #1
+        \\  csel x0, x5, x0, ne
+        \\  csel x1, x6, x1, ne
+        \\  csel x2, x7, x2, ne
+        \\  csel x3, x8, x3, ne
+        \\  stp x0, x1, [sp, #320]
+        \\  stp x2, x3, [sp, #336]
         \\  bl  L_sp_ec_add_r
         \\  b   L_sp_ec_loop
         \\L_sp_ec_isg:
-        \\  ldr x5, [sp, #256]
+        \\  ldr x5, [sp, #352]
         \\  add x4, x5, x4, lsl #6
-        \\  stp x4, x1, [sp, #128]
+        \\  stp x4, x9, [sp, #400]
         \\  ldp x0, x1, [x4, 
         ++ gx_lo_str ++ "]\n" ++
         \\  ldp x2, x3, [x4, 
         ++ gx_hi_str ++ "]\n" ++
-        \\  ldr w9, [sp, #136]
         \\  tbz w9, #2, L_sp_ec_gxb
-        \\  ldr x8, [sp, #296]
+        \\  ldr x8, [sp, #392]
         \\  ldp x4, x5, [x8]
         \\  ldp x6, x7, [x8, #16]
         \\  bl  L_sp_ec_mul
         \\L_sp_ec_gxb:
-        \\  stp x0, x1, [sp, #192]
-        \\  stp x2, x3, [sp, #208]
-        \\  ldp x4, x9, [sp, #128]
+        \\  stp x0, x1, [sp, #288]
+        \\  stp x2, x3, [sp, #304]
+        \\  ldp x4, x9, [sp, #400]
         \\  ldp x0, x1, [x4, 
         ++ gy_lo_str ++ "]\n" ++
         \\  ldp x2, x3, [x4, 
         ++ gy_hi_str ++ "]\n" ++
-        \\  tbz w9, #0, L_sp_ec_gnoy
         \\  mvn x16, x28
         \\  add x16, x16, #1
         \\  mov x17, #-1
-        \\  subs x0, x16, x0
-        \\  sbcs x1, x17, x1
-        \\  sbcs x2, x17, x2
-        \\  sbc  x3, x17, x3
-        \\L_sp_ec_gnoy:
-        \\  stp x0, x1, [sp, #224]
-        \\  stp x2, x3, [sp, #240]
+        \\  subs x5, x16, x0
+        \\  sbcs x6, x17, x1
+        \\  sbcs x7, x17, x2
+        \\  sbc  x8, x17, x3
+        \\  tst w9, #1
+        \\  csel x0, x5, x0, ne
+        \\  csel x1, x6, x1, ne
+        \\  csel x2, x7, x2, ne
+        \\  csel x3, x8, x3, ne
+        \\  stp x0, x1, [sp, #320]
+        \\  stp x2, x3, [sp, #336]
         \\  bl  L_sp_ec_add_g
         \\  b   L_sp_ec_loop
         \\L_sp_ec_tail:
         \\  tbnz w27, #0, L_sp_ec_inf
-        \\  ldr w29, [sp, #280]
+        \\  ldr w29, [sp, #376]
         \\  cbz w29, L_sp_ec_fin
         \\  bl  L_sp_ec_dbl_n
         \\L_sp_ec_fin:
         \\  ldp x0, x1, [sp, #0]
         \\  ldp x2, x3, [sp, #16]
-        \\  ldp x4, x5, [sp, #160]
-        \\  ldp x6, x7, [sp, #176]
+        \\  ldp x4, x5, [sp, #256]
+        \\  ldp x6, x7, [sp, #272]
         \\  bl  L_sp_ec_mul
-        \\  ldr x8, [sp, #288]
+        \\  ldr x8, [sp, #384]
         \\  stp x19, x20, [x8]
         \\  stp x21, x22, [x8, #16]
         \\  stp x23, x24, [x8, #32]
@@ -1676,246 +2075,35 @@ const arm64_secp = struct {
         \\L_sp_ec_inf:
         \\  mov w0, #1
         \\L_sp_ec_ret:
-        \\  ldp x19, x20, [sp, #304]
-        \\  ldp x21, x22, [sp, #320]
-        \\  ldp x23, x24, [sp, #336]
-        \\  ldp x25, x26, [sp, #352]
-        \\  ldp x27, x28, [sp, #368]
-        \\  ldp x29, x30, [sp, #384]
-        \\  add sp, sp, #1424
+        \\  ldp x19, x20, [sp, #416]
+        \\  ldp x21, x22, [sp, #432]
+        \\  ldp x23, x24, [sp, #448]
+        \\  ldp x25, x26, [sp, #464]
+        \\  ldp x27, x28, [sp, #480]
+        \\  ldp x29, x30, [sp, #496]
+        \\  add sp, sp, #1536
         \\  ret
-        \\.p2align 5
-        \\L_sp_ec_dbl_n:
-        \\  mov x0, x23
-        \\  mov x1, x24
-        \\  mov x2, x25
-        \\  mov x3, x26
-        \\  tbnz w27, #1, L_sp_ec_dz1
-        \\  ldp x4, x5, [sp, #0]
-        \\  ldp x6, x7, [sp, #16]
         \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  b   L_sp_ec_dzs
-        \\L_sp_ec_dz1:
-        \\  and w27, w27, #~2
-        \\L_sp_ec_dzs:
-        \\  stp x0, x1, [sp, #0]
-        \\  stp x2, x3, [sp, #16]
-        \\  mov x0, x23
-        \\  mov x1, x24
-        \\  mov x2, x25
-        \\  mov x3, x26
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #32]
-        \\  stp x2, x3, [sp, #48]
-        \\  mov x4, x19
-        \\  mov x5, x20
-        \\  mov x6, x21
-        \\  mov x7, x22
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #64]
-        \\  stp x2, x3, [sp, #80]
-        \\  mov x0, x19
-        \\  mov x1, x20
-        \\  mov x2, x21
-        \\  mov x3, x22
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #96]
-        \\  stp x2, x3, [sp, #112]
-        \\
-        ++ half_fast_03 ++
-        \\  ldp x4, x5, [sp, #96]
-        \\  ldp x6, x7, [sp, #112]
-        \\
-        ++ add_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  stp x0, x1, [sp, #96]
-        \\  stp x2, x3, [sp, #112]
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  ldp x4, x5, [sp, #64]
-        \\  ldp x6, x7, [sp, #80]
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  mov x19, x0
-        \\  mov x20, x1
-        \\  mov x21, x2
-        \\  mov x22, x3
-        \\  mov x0, x4
-        \\  mov x1, x5
-        \\  mov x2, x6
-        \\  mov x3, x7
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x19", "x20", "x21", "x22" }) ++
-        \\  ldp x4, x5, [sp, #96]
-        \\  ldp x6, x7, [sp, #112]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  mov x23, x0
-        \\  mov x24, x1
-        \\  mov x25, x2
-        \\  mov x26, x3
-        \\  ldp x0, x1, [sp, #32]
-        \\  ldp x2, x3, [sp, #48]
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        sub_fast(.{ "x23", "x24", "x25", "x26" }, .{ "x0", "x1", "x2", "x3" }) ++
-        \\  subs w29, w29, #1
-        \\  b.ne L_sp_ec_dbl_n
-        \\  ret
-        \\.p2align 5
-        \\L_sp_ec_add_r:
-        \\  tbnz w27, #0, L_sp_ec_infr
-        \\  ldp x0, x1, [sp, #0]
-        \\  ldp x2, x3, [sp, #16]
-        \\  b   L_sp_ec_addc
-        \\.p2align 5
-        \\L_sp_ec_add_g:
-        \\  tbnz w27, #0, L_sp_ec_infg
-        \\  ldp x0, x1, [sp, #0]
-        \\  ldp x2, x3, [sp, #16]
-        \\  ldp x4, x5, [sp, #160]
-        \\  ldp x6, x7, [sp, #176]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\L_sp_ec_addc:
-        \\  stp x0, x1, [sp, #96]
-        \\  stp x2, x3, [sp, #112]
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #32]
-        \\  stp x2, x3, [sp, #48]
-        \\  ldp x4, x5, [sp, #96]
-        \\  ldp x6, x7, [sp, #112]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  ldp x4, x5, [sp, #224]
-        \\  ldp x6, x7, [sp, #240]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #64]
-        \\  stp x2, x3, [sp, #80]
-        \\  ldp x0, x1, [sp, #32]
-        \\  ldp x2, x3, [sp, #48]
-        \\  ldp x4, x5, [sp, #192]
-        \\  ldp x6, x7, [sp, #208]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x19", "x20", "x21", "x22" }) ++
-        \\  orr x16, x0, x1
-        \\  orr x17, x2, x3
-        \\  orr x16, x16, x17
-        \\  cbz x16, L_sp_ec_ahz
-        \\  mvn x16, x3
-        \\  cbz x16, L_sp_ec_chkp
-        \\L_sp_ec_ahok:
-        \\  stp x0, x1, [sp, #32]
-        \\  stp x2, x3, [sp, #48]
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #96]
-        \\  stp x2, x3, [sp, #112]
-        \\  ldp x4, x5, [sp, #32]
-        \\  ldp x6, x7, [sp, #48]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #128]
-        \\  stp x2, x3, [sp, #144]
-        \\  ldp x0, x1, [sp, #0]
-        \\  ldp x2, x3, [sp, #16]
-        \\  ldp x4, x5, [sp, #32]
-        \\  ldp x6, x7, [sp, #48]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #0]
-        \\  stp x2, x3, [sp, #16]
-        \\  and w27, w27, #~2
-        \\  mov x0, x19
-        \\  mov x1, x20
-        \\  mov x2, x21
-        \\  mov x3, x22
-        \\  ldp x4, x5, [sp, #96]
-        \\  ldp x6, x7, [sp, #112]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #96]
-        \\  stp x2, x3, [sp, #112]
-        \\  ldp x0, x1, [sp, #64]
-        \\  ldp x2, x3, [sp, #80]
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x23", "x24", "x25", "x26" }) ++
-        \\  stp x0, x1, [sp, #64]
-        \\  stp x2, x3, [sp, #80]
-        \\
-        ++ sqr_4x4 ++ reduce_fast2 ++
-        \\  ldp x4, x5, [sp, #128]
-        \\  ldp x6, x7, [sp, #144]
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  ldp x4, x5, [sp, #96]
-        \\  ldp x6, x7, [sp, #112]
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  mov x19, x0
-        \\  mov x20, x1
-        \\  mov x21, x2
-        \\  mov x22, x3
-        \\  mov x0, x4
-        \\  mov x1, x5
-        \\  mov x2, x6
-        \\  mov x3, x7
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x19", "x20", "x21", "x22" }) ++
-        \\  ldp x4, x5, [sp, #64]
-        \\  ldp x6, x7, [sp, #80]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  stp x0, x1, [sp, #64]
-        \\  stp x2, x3, [sp, #80]
-        \\  mov x0, x23
-        \\  mov x1, x24
-        \\  mov x2, x25
-        \\  mov x3, x26
-        \\  ldp x4, x5, [sp, #128]
-        \\  ldp x6, x7, [sp, #144]
-        \\
-        ++ mul_4x4 ++ reduce_fast2 ++
-        \\  mov x4, x0
-        \\  mov x5, x1
-        \\  mov x6, x2
-        \\  mov x7, x3
-        \\  ldp x0, x1, [sp, #64]
-        \\  ldp x2, x3, [sp, #80]
-        \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x4", "x5", "x6", "x7" }) ++
-        \\  mov x23, x0
-        \\  mov x24, x1
-        \\  mov x25, x2
-        \\  mov x26, x3
-        \\  ret
+        ++ build_dbl_v5_asm() ++ build_add_v1_asm() ++
         \\L_sp_ec_infr:
-        \\  ldp x19, x20, [sp, #192]
-        \\  ldp x21, x22, [sp, #208]
-        \\  ldp x23, x24, [sp, #224]
-        \\  ldp x25, x26, [sp, #240]
+        \\  ldp x19, x20, [sp, #288]
+        \\  ldp x21, x22, [sp, #304]
+        \\  ldp x23, x24, [sp, #320]
+        \\  ldp x25, x26, [sp, #336]
         \\  mov x0, #1
         \\  stp x0,  xzr, [sp, #0]
         \\  stp xzr, xzr, [sp, #16]
         \\  mov w27, #2
         \\  ret
         \\L_sp_ec_infg:
-        \\  ldp x0, x1, [sp, #160]
-        \\  ldp x2, x3, [sp, #176]
+        \\  ldp x0, x1, [sp, #256]
+        \\  ldp x2, x3, [sp, #272]
         \\
         ++ sqr_4x4 ++ reduce_fast2 ++
         \\  stp x0, x1, [sp, #32]
         \\  stp x2, x3, [sp, #48]
-        \\  ldp x4, x5, [sp, #192]
-        \\  ldp x6, x7, [sp, #208]
+        \\  ldp x4, x5, [sp, #288]
+        \\  ldp x6, x7, [sp, #304]
         \\
         ++ mul_4x4 ++ reduce_fast2 ++
         \\  mov x19, x0
@@ -1924,12 +2112,12 @@ const arm64_secp = struct {
         \\  mov x22, x3
         \\  ldp x0, x1, [sp, #32]
         \\  ldp x2, x3, [sp, #48]
-        \\  ldp x4, x5, [sp, #160]
-        \\  ldp x6, x7, [sp, #176]
+        \\  ldp x4, x5, [sp, #256]
+        \\  ldp x6, x7, [sp, #272]
         \\
         ++ mul_4x4 ++ reduce_fast2 ++
-        \\  ldp x4, x5, [sp, #224]
-        \\  ldp x6, x7, [sp, #240]
+        \\  ldp x4, x5, [sp, #320]
+        \\  ldp x6, x7, [sp, #336]
         \\
         ++ mul_4x4 ++ reduce_fast2 ++
         \\  mov x23, x0
@@ -1951,10 +2139,17 @@ const arm64_secp = struct {
         \\  orr  x16, x16, x17
         \\  cbnz x16, L_sp_ec_ahok
         \\L_sp_ec_ahz:
-        \\  ldp x0, x1, [sp, #64]
-        \\  ldp x2, x3, [sp, #80]
+        \\  ldp x0, x1, [sp, #32]
+        \\  ldp x2, x3, [sp, #48]
+        \\  ldp x4, x5, [sp, #64]
+        \\  ldp x6, x7, [sp, #80]
         \\
-        ++ sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x23", "x24", "x25", "x26" }) ++
+        ++ mul_4x4 ++ reduce_fast2 ++
+        \\  ldp x4, x5, [sp, #320]
+        \\  ldp x6, x7, [sp, #336]
+        \\
+        ++ mul_4x4 ++ reduce_fast2 ++
+        sub_fast(.{ "x0", "x1", "x2", "x3" }, .{ "x23", "x24", "x25", "x26" }) ++
         \\  orr x16, x0, x1
         \\  orr x17, x2, x3
         \\  orr x16, x16, x17
