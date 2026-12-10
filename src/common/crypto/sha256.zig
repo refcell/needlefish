@@ -16,9 +16,64 @@ pub const digest_length = 32;
 pub const block_length = 64;
 pub const Digest = [digest_length]u8;
 
-/// True when the compression function uses the ARMv8 SHA2 instructions.
+/// True when the compression function uses ARMv8 SHA2 instructions at comptime.
 pub const hardware_accelerated = builtin.cpu.arch == .aarch64 and
     builtin.zig_backend != .stage2_c and builtin.cpu.has(.aarch64, .sha2);
+
+const x86_shani_supported = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and
+    builtin.zig_backend == .stage2_llvm;
+const static_x86_shani = x86_shani_supported and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .sha) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .sse4_1);
+var x86_shani_cache: std.atomic.Value(u8) = .init(0);
+
+pub inline fn has_x86_shani() bool {
+    if (comptime !x86_shani_supported) return false;
+    if (comptime static_x86_shani) return true;
+    const cached = x86_shani_cache.load(.monotonic);
+    if (cached == 0) {
+        @branchHint(.unlikely);
+        return detect_x86_shani();
+    }
+    return cached == 2;
+}
+
+noinline fn detect_x86_shani() bool {
+    comptime assert(x86_shani_supported);
+    var max_leaf: u32 = undefined;
+    asm volatile (
+        \\pushq %%rbx
+        \\cpuid
+        \\popq %%rbx
+        : [eax] "={eax}" (max_leaf),
+        : [in_eax] "{eax}" (@as(u32, 0)),
+        : .{ .ecx = true, .edx = true, .cc = true });
+    var ok = false;
+    if (max_leaf >= 7) {
+        var ecx1: u32 = undefined;
+        asm volatile (
+            \\pushq %%rbx
+            \\cpuid
+            \\popq %%rbx
+            : [ecx] "={ecx}" (ecx1),
+            : [in_eax] "{eax}" (@as(u32, 1)),
+            : .{ .eax = true, .edx = true, .cc = true });
+        var ebx7: u32 = undefined;
+        asm volatile (
+            \\pushq %%rbx
+            \\cpuid
+            \\movl %%ebx, %[out]
+            \\popq %%rbx
+            : [out] "=r" (ebx7),
+            : [in_eax] "{eax}" (@as(u32, 7)),
+              [in_ecx] "{ecx}" (@as(u32, 0)),
+            : .{ .eax = true, .ecx = true, .edx = true, .cc = true });
+        const sse_mask: u32 = (1 << 9) | (1 << 19); // SSSE3 | SSE4.1
+        ok = (ecx1 & sse_mask) == sse_mask and (ebx7 & (1 << 29)) != 0; // SHA-NI
+    }
+    x86_shani_cache.store(if (ok) 2 else 1, .monotonic);
+    return ok;
+}
 
 comptime {
     assert(block_length == 64);
@@ -30,7 +85,7 @@ const initial_state = [8]u32{
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 };
 
-const round_constants = [64]u32{
+const round_constants: [64]u32 align(16) = .{
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -54,10 +109,107 @@ pub fn compress(state: *[8]u32, first: []const u8, second: []const u8) void {
     assert(second.len % block_length == 0);
     if (hardware_accelerated) {
         compress_hardware(state, first, second);
+    } else if (has_x86_shani()) {
+        if (first.len > 0) x86_shani_compress(state, first.ptr, first.len, &round_constants);
+        if (second.len > 0) x86_shani_compress(state, second.ptr, second.len, &round_constants);
     } else {
         compress_scalar(state, first);
         compress_scalar(state, second);
     }
+}
+
+const bswap_mask: [16]u8 align(16) = .{ 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12 };
+
+const x86_shani_msg = [4][]const u8{ "%xmm3", "%xmm4", "%xmm5", "%xmm6" };
+
+fn emit_x86_shani_body() []const u8 {
+    var out: []const u8 =
+        \\movdqu 0(%rdi), %xmm8
+        \\movdqu 16(%rdi), %xmm9
+        \\pshufd $0x1b, %xmm8, %xmm8
+        \\pshufd $0x1b, %xmm9, %xmm9
+        \\movdqa %xmm9, %xmm1
+        \\punpckhqdq %xmm8, %xmm1
+        \\movdqa %xmm9, %xmm2
+        \\punpcklqdq %xmm8, %xmm2
+        \\movdqa (%r8), %xmm10
+        \\.p2align 4
+        \\1:
+        \\movdqa %xmm1, %xmm8
+        \\movdqa %xmm2, %xmm9
+        \\
+    ;
+    for (0..16) |g| {
+        const cur = x86_shani_msg[g % 4];
+        if (g < 4) {
+            out = out ++ std.fmt.comptimePrint(
+                "movdqu {d}(%rsi), {s}\npshufb %xmm10, {s}\n",
+                .{ g * 16, cur, cur },
+            );
+        }
+        out = out ++ std.fmt.comptimePrint(
+            "movdqa {s}, %xmm0\npaddd {d}(%rcx), %xmm0\n" ++
+                "sha256rnds2 %xmm0, %xmm1, %xmm2\npshufd $0x0e, %xmm0, %xmm0\n",
+            .{ cur, g * 16 },
+        );
+        if (g >= 3 and g <= 14) {
+            const prev = x86_shani_msg[(g - 1) % 4];
+            const dst = x86_shani_msg[(g - 3) % 4];
+            out = out ++ std.fmt.comptimePrint(
+                "movdqa {s}, %xmm7\npalignr $4, {s}, %xmm7\npaddd %xmm7, {s}\n" ++
+                    "sha256msg2 {s}, {s}\n",
+                .{ cur, prev, dst, cur, dst },
+            );
+        }
+        out = out ++ "sha256rnds2 %xmm0, %xmm2, %xmm1\n";
+        if (g >= 1 and g <= 12) {
+            const prev = x86_shani_msg[(g - 1) % 4];
+            out = out ++ std.fmt.comptimePrint("sha256msg1 {s}, {s}\n", .{ cur, prev });
+        }
+    }
+    return out ++
+        \\paddd %xmm8, %xmm1
+        \\paddd %xmm9, %xmm2
+        \\addq $64, %rsi
+        \\subq $64, %rdx
+        \\jnz 1b
+        \\movdqa %xmm2, %xmm8
+        \\punpckhqdq %xmm1, %xmm8
+        \\pshufd $0x1b, %xmm8, %xmm8
+        \\movdqa %xmm2, %xmm9
+        \\punpcklqdq %xmm1, %xmm9
+        \\pshufd $0x1b, %xmm9, %xmm9
+        \\movdqu %xmm8, 0(%rdi)
+        \\movdqu %xmm9, 16(%rdi)
+        \\retq
+        \\
+    ;
+}
+
+comptime {
+    if (x86_shani_supported) {
+        asm (".text\n.p2align 4\n.globl nf_sha256_x86_shani\nnf_sha256_x86_shani:\n" ++
+                emit_x86_shani_body());
+    }
+}
+
+extern fn nf_sha256_x86_shani(
+    state: *[8]u32,
+    blocks: [*]const u8,
+    len: usize,
+    constants: *const [64]u32,
+    mask: *const [16]u8,
+) callconv(.c) void;
+
+fn x86_shani_compress(
+    state: *[8]u32,
+    blocks: [*]const u8,
+    len: usize,
+    constants: *const [64]u32,
+) void {
+    assert(len > 0 and len % block_length == 0);
+    assert(@intFromPtr(constants) % 16 == 0);
+    nf_sha256_x86_shani(state, blocks, len, constants, &bswap_mask);
 }
 
 fn compress_hardware(state: *[8]u32, first: []const u8, second: []const u8) void {
