@@ -19,6 +19,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const montgomery = @import("montgomery.zig");
+const safegcd = @import("safegcd.zig");
 const Prng = @import("../../testing/prng.zig").Prng;
 
 const p_int: u256 = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
@@ -27,8 +28,254 @@ const b_int: u256 = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27
 const gx_int: u256 = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296;
 const gy_int: u256 = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
 
-/// Base field GF(p) and scalar field GF(n), both in Montgomery form.
-pub const Fp = montgomery.Field(4, p_int);
+/// Special-prime Montgomery field GF(p) for NIST P-256 (`p_0 = -1`, `p_2 = 0`).
+/// Pure `[4]u64` register-resident CIOS multiplication (16 muls + 0-mul reduction)
+/// and symmetric squaring (10 muls + 0-mul reduction).
+pub const Fp = struct {
+    pub const limbs = 4;
+    pub const modulus: u256 = p_int;
+    const p_limbs: [4]u64 = .{
+        0xffffffffffffffff,
+        0x00000000ffffffff,
+        0x0000000000000000,
+        0xffffffff00000001,
+    };
+    const r_mod: u512 = (@as(u512, 1) << 256) % p_int;
+    const r_squared: [4]u64 = int_to_limbs(@intCast((r_mod * r_mod) % p_int));
+    const r_cubed: [4]u64 = int_to_limbs(@intCast((r_mod * ((r_mod * r_mod) % p_int)) % p_int));
+    const inv_mod = safegcd.Modulus(u256, p_int);
+
+    v: [4]u64,
+
+    pub const zero: Fp = .{ .v = .{ 0, 0, 0, 0 } };
+    pub const one: Fp = from_int_comptime(1);
+
+    inline fn int_to_limbs(x: u256) [4]u64 {
+        return .{
+            @truncate(x),
+            @truncate(x >> 64),
+            @truncate(x >> 128),
+            @truncate(x >> 192),
+        };
+    }
+
+    inline fn limbs_to_int(x: [4]u64) u256 {
+        return @as(u256, x[0]) | (@as(u256, x[1]) << 64) |
+            (@as(u256, x[2]) << 128) | (@as(u256, x[3]) << 192);
+    }
+
+    pub fn from_int_comptime(comptime value: comptime_int) Fp {
+        const reduced: u256 = @intCast(@mod(value, @as(comptime_int, p_int)));
+        const mont: u256 = @intCast((@as(u512, reduced) << 256) % p_int);
+        return .{ .v = comptime int_to_limbs(mont) };
+    }
+
+    pub fn from_int(value: u256) Fp {
+        const reduced = if (value >= p_int) value - p_int else value;
+        return mul(.{ .v = int_to_limbs(reduced) }, .{ .v = r_squared });
+    }
+
+    pub fn to_int(self: Fp) u256 {
+        assert(limbs_to_int(self.v) < p_int);
+        const plain = mont_reduce_4(self.v);
+        return limbs_to_int(plain.v);
+    }
+
+    pub fn from_bytes_be(bytes: *const [32]u8) ?Fp {
+        const x = std.mem.readInt(u256, bytes, .big);
+        if (x >= p_int) return null;
+        return from_int(x);
+    }
+
+    pub inline fn is_zero(self: Fp) bool {
+        return (self.v[0] | self.v[1] | self.v[2] | self.v[3]) == 0;
+    }
+
+    pub inline fn eql(a: Fp, b: Fp) bool {
+        return ((a.v[0] ^ b.v[0]) | (a.v[1] ^ b.v[1]) |
+            (a.v[2] ^ b.v[2]) | (a.v[3] ^ b.v[3])) == 0;
+    }
+
+    inline fn adc(a: u64, b: u64, carry: u1) struct { u64, u1 } {
+        const s1 = @addWithOverflow(a, b);
+        const s2 = @addWithOverflow(s1[0], carry);
+        return .{ s2[0], s1[1] | s2[1] };
+    }
+
+    inline fn sbb(a: u64, b: u64, borrow: u1) struct { u64, u1 } {
+        const d1 = @subWithOverflow(a, b);
+        const d2 = @subWithOverflow(d1[0], borrow);
+        return .{ d2[0], d1[1] | d2[1] };
+    }
+
+    inline fn reduce_once(t: [4]u64, top: u64) Fp {
+        const d0 = @subWithOverflow(t[0], p_limbs[0]);
+        const d1 = sbb(t[1], p_limbs[1], d0[1]);
+        const d2 = sbb(t[2], 0, d1[1]);
+        const d3 = sbb(t[3], p_limbs[3], d2[1]);
+        const keep = top == 0 and d3[1] == 1;
+        const out: [4]u64 = if (keep) t else .{ d0[0], d1[0], d2[0], d3[0] };
+        assert(limbs_to_int(out) < p_int);
+        return .{ .v = out };
+    }
+
+    pub inline fn add(a: Fp, b: Fp) Fp {
+        const s0 = @addWithOverflow(a.v[0], b.v[0]);
+        const s1 = adc(a.v[1], b.v[1], s0[1]);
+        const s2 = adc(a.v[2], b.v[2], s1[1]);
+        const s3 = adc(a.v[3], b.v[3], s2[1]);
+        return reduce_once(.{ s0[0], s1[0], s2[0], s3[0] }, s3[1]);
+    }
+
+    pub inline fn sub(a: Fp, b: Fp) Fp {
+        const d0 = @subWithOverflow(a.v[0], b.v[0]);
+        const d1 = sbb(a.v[1], b.v[1], d0[1]);
+        const d2 = sbb(a.v[2], b.v[2], d1[1]);
+        const d3 = sbb(a.v[3], b.v[3], d2[1]);
+        if (d3[1] == 0) return .{ .v = .{ d0[0], d1[0], d2[0], d3[0] } };
+        const r0 = @addWithOverflow(d0[0], p_limbs[0]);
+        const r1 = adc(d1[0], p_limbs[1], r0[1]);
+        const r2 = adc(d2[0], 0, r1[1]);
+        const r3 = adc(d3[0], p_limbs[3], r2[1]);
+        return .{ .v = .{ r0[0], r1[0], r2[0], r3[0] } };
+    }
+
+    pub inline fn neg(a: Fp) Fp {
+        if (a.is_zero()) return zero;
+        const d0 = @subWithOverflow(p_limbs[0], a.v[0]);
+        const d1 = sbb(p_limbs[1], a.v[1], d0[1]);
+        const d2 = sbb(0, a.v[2], d1[1]);
+        const d3 = sbb(p_limbs[3], a.v[3], d2[1]);
+        return .{ .v = .{ d0[0], d1[0], d2[0], d3[0] } };
+    }
+
+    pub inline fn double(a: Fp) Fp {
+        const top = a.v[3] >> 63;
+        const s: [4]u64 = .{
+            a.v[0] << 1,
+            (a.v[1] << 1) | (a.v[0] >> 63),
+            (a.v[2] << 1) | (a.v[1] >> 63),
+            (a.v[3] << 1) | (a.v[2] >> 63),
+        };
+        return reduce_once(s, top);
+    }
+
+    /// One zero-multiply P-256 Montgomery reduction step on a 4-limb window.
+    /// Eliminates w[0] via `w = (w >> 64) + w[0] * (p + 1) / 2^64` (proven no 256-bit overflow).
+    inline fn reduce_step_4(w: *[4]u64) void {
+        const m = w[0];
+        const lo = m << 32;
+        const hi = m >> 32;
+        const b = @subWithOverflow(m, lo);
+        const s0 = @addWithOverflow(w[1], lo);
+        const s1 = adc(w[2], hi, s0[1]);
+        const s2 = adc(w[3], b[0], s1[1]);
+        const s3 = (m - hi - b[1]) + s2[1];
+        w.* = .{ s0[0], s1[0], s2[0], s3 };
+    }
+
+    inline fn mont_reduce_4(lo_limbs: [4]u64) Fp {
+        var w = lo_limbs;
+        inline for (0..4) |_| reduce_step_4(&w);
+        return reduce_once(w, 0);
+    }
+
+    inline fn mont_reduce_8(t: [8]u64) Fp {
+        var w: [4]u64 = .{ t[0], t[1], t[2], t[3] };
+        inline for (0..4) |_| reduce_step_4(&w);
+        const s0 = @addWithOverflow(w[0], t[4]);
+        const s1 = adc(w[1], t[5], s0[1]);
+        const s2 = adc(w[2], t[6], s1[1]);
+        const s3 = adc(w[3], t[7], s2[1]);
+        return reduce_once(.{ s0[0], s1[0], s2[0], s3[0] }, s3[1]);
+    }
+
+    pub fn mul(a: Fp, b: Fp) Fp {
+        var t: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        inline for (0..4) |i| {
+            // Compute 4 products in parallel, then add low and high halves in two carry chains.
+            var lo: [4]u64 = undefined;
+            var hi: [4]u64 = undefined;
+            inline for (0..4) |j| {
+                const prod = @as(u128, a.v[j]) * b.v[i];
+                lo[j] = @truncate(prod);
+                hi[j] = @truncate(prod >> 64);
+            }
+            var c: u1 = 0;
+            inline for (0..4) |j| {
+                const s = adc(t[i + j], lo[j], c);
+                t[i + j] = s[0];
+                c = s[1];
+            }
+            t[i + 4] = c;
+            c = 0;
+            inline for (0..4) |j| {
+                const s = adc(t[i + j + 1], hi[j], c);
+                t[i + j + 1] = s[0];
+                c = s[1];
+            }
+            assert(c == 0);
+        }
+        return mont_reduce_8(t);
+    }
+
+    pub fn square(a: Fp) Fp {
+        // 6 cross-products (a[i]*a[j], i < j) doubled + 4 diagonals = 10 64x64 multiplies.
+        var p = @as(u128, a.v[0]) * a.v[1];
+        var t1: u64 = @truncate(p);
+        var c: u64 = @truncate(p >> 64);
+        p = @as(u128, a.v[0]) * a.v[2] + c;
+        var t2: u64 = @truncate(p);
+        c = @truncate(p >> 64);
+        p = @as(u128, a.v[0]) * a.v[3] + c;
+        var t3: u64 = @truncate(p);
+        var t4: u64 = @truncate(p >> 64);
+
+        p = @as(u128, a.v[1]) * a.v[2] + t3;
+        t3 = @truncate(p);
+        c = @truncate(p >> 64);
+        p = @as(u128, a.v[1]) * a.v[3] + t4 + c;
+        t4 = @truncate(p);
+        var t5: u64 = @truncate(p >> 64);
+
+        p = @as(u128, a.v[2]) * a.v[3] + t5;
+        t5 = @truncate(p);
+        var t6: u64 = @truncate(p >> 64);
+
+        // Double cross-products into (t1..t7).
+        var t7: u64 = t6 >> 63;
+        t6 = (t6 << 1) | (t5 >> 63);
+        t5 = (t5 << 1) | (t4 >> 63);
+        t4 = (t4 << 1) | (t3 >> 63);
+        t3 = (t3 << 1) | (t2 >> 63);
+        t2 = (t2 << 1) | (t1 >> 63);
+        t1 = t1 << 1;
+
+        // Add 4 diagonal squares a[i]^2.
+        const d0 = @as(u128, a.v[0]) * a.v[0];
+        const t0: u64 = @truncate(d0);
+        const s1 = @addWithOverflow(t1, @as(u64, @truncate(d0 >> 64)));
+        const d1 = @as(u128, a.v[1]) * a.v[1];
+        const s2 = adc(t2, @truncate(d1), s1[1]);
+        const s3 = adc(t3, @truncate(d1 >> 64), s2[1]);
+        const d2 = @as(u128, a.v[2]) * a.v[2];
+        const s4 = adc(t4, @truncate(d2), s3[1]);
+        const s5 = adc(t5, @truncate(d2 >> 64), s4[1]);
+        const d3 = @as(u128, a.v[3]) * a.v[3];
+        const s6 = adc(t6, @truncate(d3), s5[1]);
+        const s7 = t7 +% @as(u64, @truncate(d3 >> 64)) +% s6[1];
+        t7 = s7;
+        return mont_reduce_8(.{ t0, s1[0], s2[0], s3[0], s4[0], s5[0], s6[0], t7 });
+    }
+
+    pub fn inverse(a: Fp) Fp {
+        assert(!a.is_zero());
+        const inv = inv_mod.invert(limbs_to_int(a.v));
+        return mul(.{ .v = int_to_limbs(inv) }, .{ .v = r_cubed });
+    }
+};
+
+/// Scalar field GF(n) in Montgomery form.
 pub const Fn = montgomery.Field(4, n_int);
 
 /// Input length of the P256VERIFY precompile.
@@ -647,6 +894,35 @@ fn fuzz_one(_: void, smith: *testing.Smith) anyerror!void {
         input[128..160].*,
     );
     try testing.expectEqual(expected, output != null);
+}
+
+test "p256: Wycheproof edge scalars s = 2^128 and s = n - 2^128" {
+    var prng = Prng.init(0x483_484);
+    var seed: [Ecdsa.KeyPair.seed_length]u8 = undefined;
+    prng.fill(&seed);
+    const kp = try Ecdsa.KeyPair.generateDeterministic(seed);
+    const sec1 = kp.public_key.toUncompressedSec1();
+    const qx = sec1[1..33].*;
+    const qy = sec1[33..65].*;
+    const d_int = std.mem.readInt(u256, &kp.secret_key.bytes, .big);
+    // k = 2 => r = x(2G) mod n.
+    const r_int: u256 =
+        0x7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978 % n_int;
+    for ([_]u256{ @as(u256, 1) << 128, n_int - (@as(u256, 1) << 128) }) |s_edge| {
+        const ks = (@as(u512, 2) * s_edge) % n_int;
+        const rd = (@as(u512, r_int) * d_int) % n_int;
+        const h_edge: u256 = @intCast((ks + n_int - rd) % n_int);
+        var hb: [32]u8 = undefined;
+        var rb: [32]u8 = undefined;
+        var sb: [32]u8 = undefined;
+        std.mem.writeInt(u256, &hb, h_edge, .big);
+        std.mem.writeInt(u256, &rb, r_int, .big);
+        std.mem.writeInt(u256, &sb, s_edge, .big);
+        try testing.expect(verify(hb, rb, sb, qx, qy));
+        var bad_hb = hb;
+        bad_hb[31] ^= 1;
+        try testing.expect(!verify(bad_hb, rb, sb, qx, qy));
+    }
 }
 
 test "p256: coverage-guided fuzz over precompile input" {
