@@ -1473,41 +1473,38 @@ fn finalize(state: *evm.State, fork: evm.Fork) void {
 }
 
 /// The bloom of `logs`, the same as `consensus.Logs.bloom` of their encoding, with addresses
-/// and topics hashed `keccak.batch_width` at a time (in two queues: `keccak256_batch` takes
-/// inputs of one length).
+/// and topics hashed together via `keccak256_batch_varlen`.
 fn logs_bloom(logs: []const evm.state.Log) primitives.Bloom {
     var bloom = primitives.Bloom.zero;
-    var addresses: BloomBatch = .{};
-    var topics: BloomBatch = .{};
+    var batch: BloomBatch = .{};
     for (logs) |*log| {
-        addresses.add(&bloom, &log.address);
-        for (log.topic_slice()) |*topic| topics.add(&bloom, topic);
+        batch.add(&bloom, &log.address);
+        for (log.topic_slice()) |*topic| batch.add(&bloom, topic);
     }
-    addresses.flush(&bloom);
-    topics.flush(&bloom);
+    batch.flush(&bloom);
     return bloom;
 }
 
 const BloomBatch = struct {
-    inputs: [keccak.batch_width][]const u8 = undefined,
+    const capacity = 64;
+
+    inputs: [capacity][]const u8 = undefined,
     len: u32 = 0,
 
     fn add(batch: *BloomBatch, bloom: *primitives.Bloom, input: []const u8) void {
-        assert(batch.len < keccak.batch_width);
-        assert(batch.len == 0 or batch.inputs[0].len == input.len);
+        assert(batch.len < capacity);
         batch.inputs[batch.len] = input;
         batch.len += 1;
-        if (batch.len < keccak.batch_width) return;
-        var digests: [keccak.batch_width]keccak.Digest = undefined;
-        keccak.keccak256_batch(&batch.inputs, &digests);
-        for (digests) |digest| bloom.accrue_hash(.{ .bytes = digest });
-        batch.len = 0;
+        if (batch.len == capacity) batch.flush(bloom);
     }
 
-    /// Hashes the inputs short of a full batch one at a time.
     fn flush(batch: *BloomBatch, bloom: *primitives.Bloom) void {
-        assert(batch.len < keccak.batch_width);
-        for (batch.inputs[0..batch.len]) |input| bloom.accrue(input);
+        assert(batch.len <= capacity);
+        if (batch.len == 0) return;
+        var digests: [capacity]keccak.Digest = undefined;
+        const count = batch.len;
+        keccak.keccak256_batch_varlen(batch.inputs[0..count], digests[0..count]);
+        for (digests[0..count]) |digest| bloom.accrue_hash(.{ .bytes = digest });
         batch.len = 0;
     }
 };
