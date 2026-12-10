@@ -375,6 +375,10 @@ pub fn keccak256_batch(inputs: *const [batch_width][]const u8, out: *[batch_widt
             return;
         }
     }
+    if (!@inComptime() and comptime arm64.supported and batch_width == 2) {
+        arm64.hash_2way_varlen(inputs, out);
+        return;
+    }
 
     var state: [25]BatchLane = @splat(@splat(0));
     var offset: usize = 0;
@@ -420,6 +424,11 @@ pub fn keccak256_batch_varlen(inputs: []const []const u8, out: []Digest) void {
             out[i] = avx512.hash_oneshot(inputs[i]);
         }
         return;
+    }
+    if (!@inComptime() and comptime arm64.supported) {
+        while (i + 2 <= inputs.len) : (i += 2) {
+            arm64.hash_2way_varlen(inputs[i..][0..2], out[i..][0..2]);
+        }
     }
     while (i < inputs.len) : (i += 1) {
         out[i] = keccak256(inputs[i]);
@@ -504,6 +513,24 @@ fn fuzz_one(_: void, smith: *testing.Smith) anyerror!void {
     hasher.update(data[0..split]);
     hasher.update(data[split..]);
     try testing.expectEqual(oracle(data), hasher.final());
+}
+
+test "keccak256_batch_varlen: mixed lengths match std oracle" {
+    var prng = Prng.init(0x7661726c656e);
+    var raw: [19][600]u8 = undefined;
+    var inputs: [19][]const u8 = undefined;
+    var out: [19]Digest = undefined;
+    for (0..32) |_| {
+        for (0..inputs.len) |idx| {
+            const len: usize = @intCast(prng.below(601));
+            prng.fill(raw[idx][0..len]);
+            inputs[idx] = raw[idx][0..len];
+        }
+        keccak256_batch_varlen(&inputs, &out);
+        for (inputs, out) |msg, got| {
+            try testing.expectEqual(oracle(msg), got);
+        }
+    }
 }
 
 test "keccak256: coverage-guided fuzz vs std" {
