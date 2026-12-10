@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const Prng = @import("../../testing/prng.zig").Prng;
 pub const arm64 = @import("keccak_arm64.zig");
 pub const x86_64 = @import("keccak_x86_64.zig");
+pub const avx512 = @import("keccak_x86_avx512.zig");
 
 pub const digest_length = 32;
 pub const Digest = [digest_length]u8;
@@ -159,7 +160,8 @@ inline fn xor3(a: Spread, b: Spread, c: Spread) Spread {
 
 fn permute_one(state: *[25]u64) void {
     if (comptime arm64.supported) return arm64.permute(state);
-    if (!@inComptime() and x86_64.supported and !spread_lanes) return x86_64.permute(state);
+    if (!@inComptime() and avx512.has_avx512()) return avx512.permute(state);
+    if (!@inComptime() and x86_64.supported) return x86_64.permute(state);
     if (comptime !spread_lanes) return permute(u64, state);
     var lanes: [25]Spread = undefined;
     inline for (0..25) |lane| lanes[lane] = .{ state[lane], 0 };
@@ -253,6 +255,9 @@ pub fn keccak256(data: []const u8) Digest {
     if (comptime arm64.supported) {
         if (data.len == 32) return arm64.hash_32(data[0..32]);
         if (data.len == 64) return arm64.hash_64(data[0..64]);
+    }
+    if (!@inComptime() and avx512.has_avx512()) {
+        return avx512.hash_oneshot(data);
     }
     if (comptime spread_lanes) {
         if (data.len < rate_bytes) return keccak256_short(data);
@@ -360,6 +365,16 @@ fn absorb_batch_block(
 pub fn keccak256_batch(inputs: *const [batch_width][]const u8, out: *[batch_width]Digest) void {
     const length = inputs[0].len;
     for (inputs) |input| assert(input.len == length);
+    if (!@inComptime() and avx512.has_avx512()) {
+        if (comptime batch_width == 8) {
+            avx512.hash_8way_varlen(inputs, out);
+            return;
+        }
+        if (comptime batch_width == 4) {
+            avx512.hash_4way_varlen(inputs, out);
+            return;
+        }
+    }
 
     var state: [25]BatchLane = @splat(@splat(0));
     var offset: usize = 0;
@@ -382,6 +397,32 @@ pub fn keccak256_batch(inputs: *const [batch_width][]const u8, out: *[batch_widt
         for (out, words) |*digest, word| {
             std.mem.writeInt(u64, digest[lane * 8 ..][0..8], word, .little);
         }
+    }
+}
+
+/// Hashes an arbitrary slice of variable-length messages using the widest safe SIMD kernel
+/// at runtime: 8-way 25-ZMM (on AMD Zen, or burst >= 16 on Intel), 4-way 25-YMM (0 ZMM),
+/// and 1-way 25-XMM / native fast path for remainders.
+pub fn keccak256_batch_varlen(inputs: []const []const u8, out: []Digest) void {
+    assert(inputs.len == out.len);
+    var i: usize = 0;
+    if (!@inComptime() and avx512.has_avx512()) {
+        const use_zmm = avx512.prefer_zmm_for_small_batch() or inputs.len >= 16;
+        if (use_zmm) {
+            while (i + 8 <= inputs.len) : (i += 8) {
+                avx512.hash_8way_varlen(inputs[i..][0..8], out[i..][0..8]);
+            }
+        }
+        while (i + 4 <= inputs.len) : (i += 4) {
+            avx512.hash_4way_varlen(inputs[i..][0..4], out[i..][0..4]);
+        }
+        while (i < inputs.len) : (i += 1) {
+            out[i] = avx512.hash_oneshot(inputs[i]);
+        }
+        return;
+    }
+    while (i < inputs.len) : (i += 1) {
+        out[i] = keccak256(inputs[i]);
     }
 }
 
