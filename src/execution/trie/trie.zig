@@ -1000,53 +1000,57 @@ pub fn TrieType(comptime config: Config) type {
             return count;
         }
 
-        /// Hashes one level. Sorting by encoding length puts equal-length encodings next to
-        /// each other, the input shape `keccak256_batch` requires.
+        /// Hashes one level. Bucketing by Keccak block count (`len / 136`) packs nodes that
+        /// need the same permutation count into contiguous runs for `keccak256_batch_varlen`.
         fn hash_level(self: *Self, level: []u64) void {
             assert(level.len > 0);
             for (level) |*entry| {
                 const index: NodeIndex = @truncate(entry.*);
                 const length = self.encoded_length(&self.nodes[index]);
                 assert(length > 0 and length <= node_bytes_max);
-                entry.* = length << 32 | index;
+                const bucket: u64 = if (length < 32) 0 else length / keccak.rate_bytes + 1;
+                entry.* = bucket << 32 | index;
             }
             std.sort.pdq(u64, level, {}, std.sort.asc(u64));
             var start: usize = 0;
             while (start < level.len) {
-                const length = level[start] >> 32;
+                const bucket = level[start] >> 32;
                 var end = start + 1;
-                while (end < level.len and level[end] >> 32 == length) end += 1;
-                self.hash_run(level[start..end], length);
+                while (end < level.len and level[end] >> 32 == bucket) end += 1;
+                self.hash_run(level[start..end], bucket);
                 start = end;
             }
         }
 
-        /// Hashes nodes whose encodings are all `length` bytes, `batch_width` at a time.
-        fn hash_run(self: *Self, run: []const u64, length: u64) void {
+        /// Hashes nodes in one block-count bucket using varlen SIMD batches (up to 8 at a time).
+        fn hash_run(self: *Self, run: []const u64, bucket: u64) void {
             assert(run.len > 0);
-            var start: usize = 0;
-            if (length >= 32) {
-                var buffers: [keccak.batch_width][node_bytes_max]u8 = undefined;
-                var inputs: [keccak.batch_width][]const u8 = undefined;
-                var digests: [keccak.batch_width]keccak.Digest = undefined;
-                while (run.len - start >= keccak.batch_width) : (start += keccak.batch_width) {
-                    for (&inputs, &buffers, run[start..][0..keccak.batch_width]) |*input, *b, e| {
-                        const index: NodeIndex = @truncate(e);
-                        input.* = self.encode_full(&self.nodes[index], b);
-                        assert(input.len == length);
-                    }
-                    keccak.keccak256_batch(&inputs, &digests);
-                    for (digests, run[start..][0..keccak.batch_width]) |digest, entry| {
-                        const index: NodeIndex = @truncate(entry);
-                        self.cache[index] = RlpNode.from_hash(digest);
-                    }
+            if (bucket == 0) {
+                for (run) |entry| {
+                    const index: NodeIndex = @truncate(entry);
+                    self.cache[index] = self.encode_ref(&self.nodes[index]);
+                    assert(self.cache[index].len > 0 and !self.cache[index].is_hash());
                 }
+                return;
             }
-            for (run[start..]) |entry| {
-                const index: NodeIndex = @truncate(entry);
-                self.cache[index] = self.encode_ref(&self.nodes[index]);
-                assert(self.cache[index].len > 0);
-                assert(self.cache[index].is_hash() == (length >= 32));
+            const chunk_max: usize = if (node_bytes_max <= 2048) 8 else keccak.batch_width;
+            var buffers: [chunk_max][node_bytes_max]u8 = undefined;
+            var inputs: [chunk_max][]const u8 = undefined;
+            var digests: [chunk_max]keccak.Digest = undefined;
+            var start: usize = 0;
+            while (start < run.len) {
+                const chunk = @min(chunk_max, run.len - start);
+                for (0..chunk) |slot| {
+                    const index: NodeIndex = @truncate(run[start + slot]);
+                    inputs[slot] = self.encode_full(&self.nodes[index], &buffers[slot]);
+                    assert(inputs[slot].len >= 32);
+                }
+                keccak.keccak256_batch_varlen(inputs[0..chunk], digests[0..chunk]);
+                for (0..chunk) |slot| {
+                    const index: NodeIndex = @truncate(run[start + slot]);
+                    self.cache[index] = RlpNode.from_hash(digests[slot]);
+                }
+                start += chunk;
             }
         }
 

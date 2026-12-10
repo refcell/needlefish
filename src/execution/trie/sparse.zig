@@ -40,26 +40,24 @@ pub const value_bytes_max = 112;
 pub const depth_max = key_nibbles * 2 + 2;
 /// Longest node encoding: a branch of sixteen hashed children and no value.
 const encoding_bytes_max = 3 + 16 * 33 + 1;
-const batch_width = keccak.batch_width;
-/// Encodings waiting for a batch partner: `batch_width - 1` per encoding length.
-const pending_bytes = (encoding_bytes_max + 1) * (batch_width - 1) * encoding_bytes_max;
+const varlen_batch_max = 8;
+/// Keccak block-count buckets covering encodings up to `encoding_bytes_max` (532 / 136 = 3).
+const bucket_count = encoding_bytes_max / keccak.rate_bytes + 1;
+/// Encodings waiting for a same-block-count batch partner (4 * 8 * 532 = 17 KiB, L1-resident).
+const pending_bytes = bucket_count * varlen_batch_max * encoding_bytes_max;
 
 comptime {
-    assert(batch_width >= 2);
+    assert(varlen_batch_max >= 2);
     assert(encoding_bytes_max == 532);
+    assert(bucket_count == 4);
     // A leaf (hex-prefixed path and the largest value) and an extension fit too.
     assert(3 + 34 + 2 + value_bytes_max <= encoding_bytes_max);
 }
 
-/// keccak256 of each of `inputs` (all of one length) into `out`, `batch_width` at a time.
+/// keccak256 of each of `inputs` into `out` using runtime-dispatched varlen SIMD batching.
 pub fn keccak256_many(inputs: []const []const u8, out: []Hash) void {
     assert(inputs.len == out.len);
-    var start: usize = 0;
-    while (inputs.len - start >= batch_width) : (start += batch_width) {
-        keccak.keccak256_batch(inputs[start..][0..batch_width], out[start..][0..batch_width]);
-    }
-    for (inputs[start..], out[start..]) |input, *digest| digest.* = node.keccak256(input);
-    assert(inputs.len - start < batch_width);
+    keccak.keccak256_batch_varlen(inputs, out);
 }
 
 pub const Error = error{ WitnessIncomplete, InvalidWitness, SparseFull };
@@ -1090,55 +1088,67 @@ pub const SparseTrie = struct {
         return count;
     }
 
-    fn pending_slot(self: *SparseTrie, length: usize, slot: usize) []u8 {
-        assert(length <= encoding_bytes_max and slot < batch_width - 1);
-        const start = (length * (batch_width - 1) + slot) * encoding_bytes_max;
-        return self.pending[start..][0..length];
+    fn pending_slot(self: *SparseTrie, bucket: usize, slot: usize) []u8 {
+        assert(bucket < bucket_count and slot < varlen_batch_max);
+        const start = (bucket * varlen_batch_max + slot) * encoding_bytes_max;
+        return self.pending[start..][0..encoding_bytes_max];
     }
 
-    /// References of one level's nodes. An encoding of 32 bytes or more waits in `pending`
-    /// until `batch_width` encodings of its length are there, then they hash together;
-    /// leftovers hash one by one at the end of the level.
+    fn flush_bucket(
+        self: *SparseTrie,
+        bucket: usize,
+        count: usize,
+        indices: *const [varlen_batch_max]NodeIndex,
+        lengths: *const [varlen_batch_max]u16,
+    ) void {
+        assert(count > 0 and count <= varlen_batch_max);
+        var inputs: [varlen_batch_max][]const u8 = undefined;
+        for (0..count) |slot| {
+            inputs[slot] = self.pending_slot(bucket, slot)[0..lengths[slot]];
+        }
+        var digests: [varlen_batch_max]Hash = undefined;
+        keccak.keccak256_batch_varlen(inputs[0..count], digests[0..count]);
+        for (0..count) |slot| {
+            self.nodes[indices[slot]].ref = RlpNode.from_hash(digests[slot]);
+        }
+        if (self.sink) |sink| {
+            for (0..count) |slot| sink.add(sink.context, &digests[slot], inputs[slot]);
+        }
+    }
+
+    /// References of one level's nodes. Encodings >= 32B group into 4 Keccak block-count
+    /// buckets (`len / 136`) and flush in up to 8-wide varlen SIMD batches.
     fn hash_level(self: *SparseTrie, level: []const NodeIndex) void {
         assert(level.len > 0);
-        var waiting: [encoding_bytes_max + 1]u8 = @splat(0);
-        var waiting_index: [encoding_bytes_max + 1][batch_width - 1]NodeIndex = undefined;
+        var waiting: [bucket_count]u8 = @splat(0);
+        var waiting_index: [bucket_count][varlen_batch_max]NodeIndex = undefined;
+        var waiting_len: [bucket_count][varlen_batch_max]u16 = undefined;
         var buffer: [encoding_bytes_max]u8 = undefined;
         for (level) |index| {
             const encoded = self.encode_dirty(index, &buffer);
-            const length = encoded.len;
-            if (length < 32) {
+            if (encoded.len < 32) {
                 self.nodes[index].ref = RlpNode.from_rlp(encoded);
                 continue;
             }
-            if (waiting[length] + 1 < batch_width) {
-                @memcpy(self.pending_slot(length, waiting[length]), encoded);
-                waiting_index[length][waiting[length]] = index;
-                waiting[length] += 1;
-                continue;
+            const bucket = encoded.len / keccak.rate_bytes;
+            const slot = waiting[bucket];
+            @memcpy(self.pending_slot(bucket, slot)[0..encoded.len], encoded);
+            waiting_index[bucket][slot] = index;
+            waiting_len[bucket][slot] = @intCast(encoded.len);
+            waiting[bucket] = slot + 1;
+            if (waiting[bucket] == varlen_batch_max) {
+                self.flush_bucket(
+                    bucket,
+                    varlen_batch_max,
+                    &waiting_index[bucket],
+                    &waiting_len[bucket],
+                );
+                waiting[bucket] = 0;
             }
-            var inputs: [batch_width][]const u8 = undefined;
-            for (inputs[0 .. batch_width - 1], 0..) |*input, slot| {
-                input.* = self.pending_slot(length, slot);
-            }
-            inputs[batch_width - 1] = encoded;
-            var digests: [batch_width]Hash = undefined;
-            keccak.keccak256_batch(&inputs, &digests);
-            for (waiting_index[length], digests[0 .. batch_width - 1]) |waiting_node, digest| {
-                self.nodes[waiting_node].ref = RlpNode.from_hash(digest);
-            }
-            self.nodes[index].ref = RlpNode.from_hash(digests[batch_width - 1]);
-            if (self.sink) |sink| {
-                for (inputs, &digests) |input, *digest| sink.add(sink.context, digest, input);
-            }
-            waiting[length] = 0;
         }
-        for (waiting, 0..) |waiting_count, length| {
-            for (waiting_index[length][0..waiting_count], 0..) |waiting_node, slot| {
-                const encoded = self.pending_slot(length, slot);
-                const digest = node.keccak256(encoded);
-                self.nodes[waiting_node].ref = RlpNode.from_hash(digest);
-                if (self.sink) |sink| sink.add(sink.context, &digest, encoded);
+        for (waiting, 0..) |count, bucket| {
+            if (count > 0) {
+                self.flush_bucket(bucket, count, &waiting_index[bucket], &waiting_len[bucket]);
             }
         }
         for (level) |index| assert(self.nodes[index].ref.len > 0);

@@ -11,6 +11,8 @@ const assert = std.debug.assert;
 const node = @import("node.zig");
 const Nibbles = @import("nibbles.zig").Nibbles;
 const HashBuilderType = @import("hash_builder.zig").HashBuilderType;
+const nibbles_module = @import("nibbles.zig");
+const keccak = @import("../../common/crypto/keccak.zig");
 
 /// `rlp(u64)` is at most 9 bytes: 18 nibbles.
 pub const OrderedHashBuilder = HashBuilderType(18);
@@ -46,7 +48,121 @@ pub fn adjust_index_for_rlp(step: u64, count: u64) u64 {
 
 /// Root of the trie mapping `rlp(i)` to `items[i]`. Items are already-encoded values.
 pub fn ordered_trie_root(items: []const []const u8) node.Hash {
-    return ordered_trie_root_with_nodes(items, null);
+    if (items.len < 4) return ordered_trie_root_with_nodes(items, null);
+    return ordered_trie_root_batched(items);
+}
+
+const SliceWriter = struct {
+    buf: []u8,
+    pos: usize = 0,
+    pub fn write(self: *SliceWriter, bytes: []const u8) void {
+        @memcpy(self.buf[self.pos..][0..bytes.len], bytes);
+        self.pos += bytes.len;
+    }
+};
+
+fn key_for_step(step: u64, count: u64) Nibbles {
+    var key_buffer: [9]u8 = undefined;
+    return Nibbles.from_bytes(encode_index(adjust_index_for_rlp(step, count), &key_buffer));
+}
+
+fn flush_leaf_batch(
+    count: usize,
+    inputs: *const [16][]const u8,
+    slots: *const [16]u8,
+    refs: *[16]node.RlpNode,
+) void {
+    assert(count > 0 and count <= 16);
+    var order: [16]u8 = undefined;
+    for (0..count) |i| order[i] = @intCast(i);
+    // Insertion sort by Keccak block count (`len / 136`) so SIMD lanes finish together.
+    for (1..count) |i| {
+        const cur = order[i];
+        const key = inputs[cur].len / keccak.rate_bytes;
+        var j = i;
+        while (j > 0 and inputs[order[j - 1]].len / keccak.rate_bytes > key) : (j -= 1) {
+            order[j] = order[j - 1];
+        }
+        order[j] = cur;
+    }
+    var sorted_in: [16][]const u8 = undefined;
+    for (0..count) |i| sorted_in[i] = inputs[order[i]];
+    var digests: [16]keccak.Digest = undefined;
+    var start: usize = 0;
+    while (start < count) {
+        const b = sorted_in[start].len / keccak.rate_bytes;
+        var end = start + 1;
+        while (end < count and sorted_in[end].len / keccak.rate_bytes == b) end += 1;
+        keccak.keccak256_batch_varlen(sorted_in[start..end], digests[start..end]);
+        for (start..end) |i| {
+            refs[slots[order[i]]] = node.RlpNode.from_hash(digests[i]);
+        }
+        start = end;
+    }
+}
+
+fn ordered_trie_root_batched(items: []const []const u8) node.Hash {
+    assert(items.len >= 4);
+    const chunk_cap = 16;
+    const leaf_buf_max = 1024;
+    var builder = OrderedHashBuilder.init();
+    var step: u64 = 0;
+    var prev_key: Nibbles = .{};
+    var cur_key: Nibbles = key_for_step(0, items.len);
+    var bufs: [chunk_cap][leaf_buf_max]u8 = undefined;
+    while (step < items.len) {
+        const chunk: usize = @intCast(@min(@as(u64, chunk_cap), items.len - step));
+        var keys: [chunk_cap]Nibbles = undefined;
+        var refs: [chunk_cap]node.RlpNode = undefined;
+        var is_large: [chunk_cap]bool = @splat(false);
+        var vals: [chunk_cap][]const u8 = undefined;
+        var batch_in: [chunk_cap][]const u8 = undefined;
+        var batch_slot: [chunk_cap]u8 = undefined;
+        var batch_len: usize = 0;
+        for (0..chunk) |j| {
+            const s = step + j;
+            const next_key = if (s + 1 < items.len) key_for_step(s + 1, items.len) else Nibbles{};
+            const lcp_prev = if (s > 0)
+                nibbles_module.common_prefix_length(prev_key.slice(), cur_key.slice())
+            else
+                0;
+            const lcp_next = if (s + 1 < items.len)
+                nibbles_module.common_prefix_length(cur_key.slice(), next_key.slice())
+            else
+                0;
+            const short_key = cur_key.slice()[@max(lcp_prev, lcp_next) + 1 ..];
+            const val = items[@intCast(adjust_index_for_rlp(s, items.len))];
+            keys[j] = cur_key;
+            vals[j] = val;
+            var hp: [nibbles_module.hex_prefix_bytes_max]u8 = undefined;
+            const compact = hp[0..nibbles_module.hex_prefix_encode(short_key, true, &hp)];
+            const enc_len = node.leaf_length_compact(compact, val);
+            if (enc_len < 32) {
+                refs[j] = node.leaf_ref_compact(compact, val);
+            } else if (enc_len <= leaf_buf_max) {
+                var w = SliceWriter{ .buf = bufs[batch_len][0..enc_len] };
+                node.encode_leaf_compact(&w, compact, val);
+                assert(w.pos == enc_len);
+                batch_in[batch_len] = bufs[batch_len][0..enc_len];
+                batch_slot[batch_len] = @intCast(j);
+                batch_len += 1;
+            } else {
+                is_large[j] = true;
+            }
+            prev_key = cur_key;
+            cur_key = next_key;
+        }
+        if (batch_len > 0) flush_leaf_batch(batch_len, &batch_in, &batch_slot, &refs);
+        for (0..chunk) |j| {
+            if (is_large[j]) {
+                builder.add_leaf(keys[j].slice(), vals[j]);
+            } else {
+                builder.add_leaf_ref(keys[j].slice(), refs[j]);
+            }
+        }
+        step += chunk;
+    }
+    return builder.root();
 }
 
 /// `ordered_trie_root`, also streaming every hashed node's encoding to `sink`.

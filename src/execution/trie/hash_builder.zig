@@ -109,6 +109,7 @@ pub fn HashBuilderType(comptime depth_max: u32) type {
         const Value = union(enum) {
             none,
             leaf: []const u8,
+            leaf_ref: RlpNode,
             hash: Hash,
         };
 
@@ -139,6 +140,15 @@ pub fn HashBuilderType(comptime depth_max: u32) type {
             assert(self.branch_sink == null or (depth_max == 64 and key.len == 64));
             self.advance(key);
             self.value = .{ .leaf = value };
+        }
+
+        /// Adds a leaf whose `RlpNode` reference was precomputed by the caller (e.g. batched).
+        pub fn add_leaf_ref(self: *Self, key: []const u8, ref: RlpNode) void {
+            assert(key.len > 0 and key.len <= depth_max);
+            assert(ref.len > 0);
+            assert(self.node_sink == null and self.branch_sink == null);
+            self.advance(key);
+            self.value = .{ .leaf_ref = ref };
         }
 
         /// Adds the hash of a whole subtrie rooted at path `key`. The hash must belong to a
@@ -240,6 +250,7 @@ pub fn HashBuilderType(comptime depth_max: u32) type {
                             self.push(node.leaf_ref(short_key, value));
                             if (self.branch_sink) |sink| self.track_leaf(sink);
                         },
+                        .leaf_ref => |ref| self.push(ref),
                         .hash => |hash| {
                             self.push(RlpNode.from_hash(hash));
                             build_extensions = true;
