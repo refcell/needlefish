@@ -459,7 +459,7 @@ fn check_channel_sequence(change: eip8130.ConfigChange, current: AccountState) E
 /// keccak256(concat(keccak256(LEAF_TYPEHASH, op, keccak256(payload))))).
 pub fn changes_digest(account: Address, local_chain_id: u64, change: eip8130.ConfigChange) B256 {
     const chain_id: u64 = if (change.channel == .local) local_chain_id else 0;
-    var packed_hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    var packed_hasher = crypto.keccak.Hasher.init();
     var changes = change.changes.iterator();
     var count: u32 = 0;
     while (changes.next()) |item| : (count += 1) {
@@ -470,8 +470,7 @@ pub fn changes_digest(account: Address, local_chain_id: u64, change: eip8130.Con
         leaf[64..96].* = crypto.keccak256(item.payload);
         packed_hasher.update(&crypto.keccak256(&leaf));
     }
-    var changes_hash: [32]u8 = undefined;
-    packed_hasher.final(&changes_hash);
+    const changes_hash = packed_hasher.final();
     var outer: [160]u8 = @splat(0);
     outer[0..32].* = signed_account_changes_typehash;
     outer[44..64].* = account;
