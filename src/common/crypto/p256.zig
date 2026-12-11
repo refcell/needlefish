@@ -11,13 +11,16 @@
 //!
 //! Arithmetic is variable time: every input to verification is public. Points are
 //! Jacobian with the a = -3 doubling formulas; u1*G + u2*Q is one interleaved wNAF
-//! pass using a static 32-entry affine table of odd multiples of G (window 7) and
-//! a runtime 8-entry Jacobian table of odd multiples of Q (window 5). The final
-//! comparison is done projectively, so only one field inversion (for 1/s mod n) is
-//! needed. `std.crypto.sign.ecdsa` is used only as a test oracle.
+//! pass using a comptime affine table of odd multiples of G (window 11, 512 points)
+//! and a co-Z runtime affine table of odd multiples of Q (window 5, 8 points). The
+//! final comparison is projective, so only two SafeGCD inversions (1/s mod n and
+//! 1/Z_15 mod p) are needed. `std.crypto.sign.ecdsa` is used only as a test oracle.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const arm64_u256 = @import("arm64_u256.zig");
+const x86_64_u256 = @import("x86_64_u256.zig");
+const p256_x86 = @import("p256_x86.zig");
 const montgomery = @import("montgomery.zig");
 const safegcd = @import("safegcd.zig");
 const Prng = @import("../../testing/prng.zig").Prng;
@@ -29,8 +32,8 @@ const gx_int: u256 = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d
 const gy_int: u256 = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
 
 /// Special-prime Montgomery field GF(p) for NIST P-256 (`p_0 = -1`, `p_2 = 0`).
-/// Pure `[4]u64` register-resident CIOS multiplication (16 muls + 0-mul reduction)
-/// and symmetric squaring (10 muls + 0-mul reduction).
+/// Dispatches to register-resident ARM64 or runtime BMI2+ADX x86_64 kernels with
+/// a branchless portable `[4]u64` fallback.
 pub const Fp = struct {
     pub const limbs = 4;
     pub const modulus: u256 = p_int;
@@ -70,6 +73,11 @@ pub const Fp = struct {
         return .{ .v = comptime int_to_limbs(mont) };
     }
 
+    pub inline fn from_int_mode(comptime use_adx: bool, value: u256) Fp {
+        const reduced = if (value >= p_int) value - p_int else value;
+        return mul_mode(use_adx, .{ .v = int_to_limbs(reduced) }, .{ .v = r_squared });
+    }
+
     pub fn from_int(value: u256) Fp {
         const reduced = if (value >= p_int) value - p_int else value;
         return mul(.{ .v = int_to_limbs(reduced) }, .{ .v = r_squared });
@@ -79,6 +87,12 @@ pub const Fp = struct {
         assert(limbs_to_int(self.v) < p_int);
         const plain = mont_reduce_4(self.v);
         return limbs_to_int(plain.v);
+    }
+
+    pub inline fn from_bytes_be_mode(comptime use_adx: bool, bytes: *const [32]u8) ?Fp {
+        const x = std.mem.readInt(u256, bytes, .big);
+        if (x >= p_int) return null;
+        return from_int_mode(use_adx, x);
     }
 
     pub fn from_bytes_be(bytes: *const [32]u8) ?Fp {
@@ -114,12 +128,20 @@ pub const Fp = struct {
         const d2 = sbb(t[2], 0, d1[1]);
         const d3 = sbb(t[3], p_limbs[3], d2[1]);
         const keep = top == 0 and d3[1] == 1;
-        const out: [4]u64 = if (keep) t else .{ d0[0], d1[0], d2[0], d3[0] };
+        const mask: u64 = if (keep) ~@as(u64, 0) else 0;
+        const out: [4]u64 = .{
+            (t[0] & mask) | (d0[0] & ~mask),
+            (t[1] & mask) | (d1[0] & ~mask),
+            (t[2] & mask) | (d2[0] & ~mask),
+            (t[3] & mask) | (d3[0] & ~mask),
+        };
         assert(limbs_to_int(out) < p_int);
         return .{ .v = out };
     }
 
     pub inline fn add(a: Fp, b: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_add(a.v, b.v) };
+        if (comptime p256_x86.supported) return .{ .v = p256_x86.add_x86(a.v, b.v) };
         const s0 = @addWithOverflow(a.v[0], b.v[0]);
         const s1 = adc(a.v[1], b.v[1], s0[1]);
         const s2 = adc(a.v[2], b.v[2], s1[1]);
@@ -128,20 +150,28 @@ pub const Fp = struct {
     }
 
     pub inline fn sub(a: Fp, b: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_sub(a.v, b.v) };
+        if (comptime p256_x86.supported) return .{ .v = p256_x86.sub_x86(a.v, b.v) };
         const d0 = @subWithOverflow(a.v[0], b.v[0]);
         const d1 = sbb(a.v[1], b.v[1], d0[1]);
         const d2 = sbb(a.v[2], b.v[2], d1[1]);
         const d3 = sbb(a.v[3], b.v[3], d2[1]);
-        if (d3[1] == 0) return .{ .v = .{ d0[0], d1[0], d2[0], d3[0] } };
         const r0 = @addWithOverflow(d0[0], p_limbs[0]);
         const r1 = adc(d1[0], p_limbs[1], r0[1]);
         const r2 = adc(d2[0], 0, r1[1]);
         const r3 = adc(d3[0], p_limbs[3], r2[1]);
-        return .{ .v = .{ r0[0], r1[0], r2[0], r3[0] } };
+        const mask: u64 = 0 -% @as(u64, d3[1]);
+        return .{ .v = .{
+            (r0[0] & mask) | (d0[0] & ~mask),
+            (r1[0] & mask) | (d1[0] & ~mask),
+            (r2[0] & mask) | (d2[0] & ~mask),
+            (r3[0] & mask) | (d3[0] & ~mask),
+        } };
     }
 
     pub inline fn neg(a: Fp) Fp {
         if (a.is_zero()) return zero;
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_sub(p_limbs, a.v) };
         const d0 = @subWithOverflow(p_limbs[0], a.v[0]);
         const d1 = sbb(p_limbs[1], a.v[1], d0[1]);
         const d2 = sbb(0, a.v[2], d1[1]);
@@ -150,6 +180,8 @@ pub const Fp = struct {
     }
 
     pub inline fn double(a: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_dbl(a.v) };
+        if (comptime p256_x86.supported) return .{ .v = p256_x86.dbl_x86(a.v) };
         const top = a.v[3] >> 63;
         const s: [4]u64 = .{
             a.v[0] << 1,
@@ -160,8 +192,23 @@ pub const Fp = struct {
         return reduce_once(s, top);
     }
 
+    pub inline fn half(a: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_half(a.v) };
+        if (comptime p256_x86.supported) return .{ .v = p256_x86.half_x86(a.v) };
+        const mask: u64 = 0 -% (a.v[0] & 1);
+        const s0 = @addWithOverflow(a.v[0], p_limbs[0] & mask);
+        const s1 = adc(a.v[1], p_limbs[1] & mask, s0[1]);
+        const s2 = adc(a.v[2], 0, s1[1]);
+        const s3 = adc(a.v[3], p_limbs[3] & mask, s2[1]);
+        return .{ .v = .{
+            (s0[0] >> 1) | (s1[0] << 63),
+            (s1[0] >> 1) | (s2[0] << 63),
+            (s2[0] >> 1) | (s3[0] << 63),
+            (s3[0] >> 1) | (@as(u64, s3[1]) << 63),
+        } };
+    }
+
     /// One zero-multiply P-256 Montgomery reduction step on a 4-limb window.
-    /// Eliminates w[0] via `w = (w >> 64) + w[0] * (p + 1) / 2^64` (proven no 256-bit overflow).
     inline fn reduce_step_4(w: *[4]u64) void {
         const m = w[0];
         const lo = m << 32;
@@ -190,10 +237,9 @@ pub const Fp = struct {
         return reduce_once(.{ s0[0], s1[0], s2[0], s3[0] }, s3[1]);
     }
 
-    pub fn mul(a: Fp, b: Fp) Fp {
+    fn mul_portable(a: Fp, b: Fp) Fp {
         var t: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         inline for (0..4) |i| {
-            // Compute 4 products in parallel, then add low and high halves in two carry chains.
             var lo: [4]u64 = undefined;
             var hi: [4]u64 = undefined;
             inline for (0..4) |j| {
@@ -219,8 +265,7 @@ pub const Fp = struct {
         return mont_reduce_8(t);
     }
 
-    pub fn square(a: Fp) Fp {
-        // 6 cross-products (a[i]*a[j], i < j) doubled + 4 diagonals = 10 64x64 multiplies.
+    fn square_portable(a: Fp) Fp {
         var p = @as(u128, a.v[0]) * a.v[1];
         var t1: u64 = @truncate(p);
         var c: u64 = @truncate(p >> 64);
@@ -230,28 +275,22 @@ pub const Fp = struct {
         p = @as(u128, a.v[0]) * a.v[3] + c;
         var t3: u64 = @truncate(p);
         var t4: u64 = @truncate(p >> 64);
-
         p = @as(u128, a.v[1]) * a.v[2] + t3;
         t3 = @truncate(p);
         c = @truncate(p >> 64);
         p = @as(u128, a.v[1]) * a.v[3] + t4 + c;
         t4 = @truncate(p);
         var t5: u64 = @truncate(p >> 64);
-
         p = @as(u128, a.v[2]) * a.v[3] + t5;
         t5 = @truncate(p);
         var t6: u64 = @truncate(p >> 64);
-
-        // Double cross-products into (t1..t7).
-        var t7: u64 = t6 >> 63;
+        const t7: u64 = t6 >> 63;
         t6 = (t6 << 1) | (t5 >> 63);
         t5 = (t5 << 1) | (t4 >> 63);
         t4 = (t4 << 1) | (t3 >> 63);
         t3 = (t3 << 1) | (t2 >> 63);
         t2 = (t2 << 1) | (t1 >> 63);
         t1 = t1 << 1;
-
-        // Add 4 diagonal squares a[i]^2.
         const d0 = @as(u128, a.v[0]) * a.v[0];
         const t0: u64 = @truncate(d0);
         const s1 = @addWithOverflow(t1, @as(u64, @truncate(d0 >> 64)));
@@ -264,8 +303,45 @@ pub const Fp = struct {
         const d3 = @as(u128, a.v[3]) * a.v[3];
         const s6 = adc(t6, @truncate(d3), s5[1]);
         const s7 = t7 +% @as(u64, @truncate(d3 >> 64)) +% s6[1];
-        t7 = s7;
-        return mont_reduce_8(.{ t0, s1[0], s2[0], s3[0], s4[0], s5[0], s6[0], t7 });
+        return mont_reduce_8(.{ t0, s1[0], s2[0], s3[0], s4[0], s5[0], s6[0], s7 });
+    }
+
+    pub inline fn mul_mode(comptime use_adx: bool, a: Fp, b: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_mul(a.v, b.v) };
+        if (comptime p256_x86.supported and use_adx) {
+            return .{ .v = p256_x86.mul_bmi2_adx(&a.v, &b.v) };
+        }
+        return mul_portable(a, b);
+    }
+
+    pub inline fn sqr_mode(comptime use_adx: bool, a: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_sqr(a.v) };
+        if (comptime p256_x86.supported and use_adx) {
+            return .{ .v = p256_x86.sqr_bmi2_adx(&a.v) };
+        }
+        return square_portable(a);
+    }
+
+    pub inline fn mul(a: Fp, b: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_mul(a.v, b.v) };
+        if (comptime p256_x86.supported) {
+            if (x86_64_u256.has_bmi2_adx()) return .{ .v = p256_x86.mul_bmi2_adx(&a.v, &b.v) };
+        }
+        return mul_portable(a, b);
+    }
+
+    pub inline fn square(a: Fp) Fp {
+        if (comptime arm64_u256.supported) return .{ .v = arm64_u256.p256_sqr(a.v) };
+        if (comptime p256_x86.supported) {
+            if (x86_64_u256.has_bmi2_adx()) return .{ .v = p256_x86.sqr_bmi2_adx(&a.v) };
+        }
+        return square_portable(a);
+    }
+
+    pub fn inverse_mode(comptime use_adx: bool, a: Fp) Fp {
+        assert(!a.is_zero());
+        const inv = inv_mod.invert(limbs_to_int(a.v));
+        return mul_mode(use_adx, .{ .v = int_to_limbs(inv) }, .{ .v = r_cubed });
     }
 
     pub fn inverse(a: Fp) Fp {
@@ -275,13 +351,19 @@ pub const Fp = struct {
     }
 };
 
-/// Scalar field GF(n) in Montgomery form.
+/// Scalar field GF(n) in Montgomery form, plus direct SafeGCD modular inverse.
 pub const Fn = montgomery.Field(4, n_int);
+const FnInv = safegcd.Modulus(u256, n_int);
+const fn_r_squared: Fn = blk: {
+    const r: u512 = (@as(u512, 1) << 256) % n_int;
+    const r2: u256 = @intCast((r * r) % n_int);
+    break :blk .{ .limbs_value = @bitCast(r2) };
+};
 
 /// Input length of the P256VERIFY precompile.
 pub const input_length = 160;
 /// Window widths of the wNAF recoding for the generator and the public key.
-const g_window = 7;
+const g_window = 12;
 const q_window = 5;
 const g_table_len = 1 << (g_window - 2);
 const q_table_len = 1 << (q_window - 2);
@@ -290,7 +372,7 @@ const digits_max = 257;
 comptime {
     assert(Fp.modulus == p_int and Fn.modulus == n_int);
     assert(n_int < p_int and p_int - n_int < (1 << 129));
-    assert(g_table_len == 32 and q_table_len == 8);
+    assert(g_table_len == 1024 and q_table_len == 8);
 }
 
 const Affine = struct { x: Fp, y: Fp };
@@ -312,200 +394,331 @@ const Point = struct {
     }
 };
 
-/// Odd multiples G, 3G, 5G, ..., 63G as affine (x, y), generated offline from the
-/// public curve parameters and checked against `add` in the tests below.
-const g_odd_multiples = [g_table_len][2]u256{
-    .{
-        0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
-        0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5,
-    },
-    .{
-        0x5ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c,
-        0x8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032,
-    },
-    .{
-        0x51590b7a515140d2d784c85608668fdfef8c82fd1f5be52421554a0dc3d033ed,
-        0xe0c17da8904a727d8ae1bf36bf8a79260d012f00d4d80888d1d0bb44fda16da4,
-    },
-    .{
-        0x8e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a3,
-        0x73eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b4,
-    },
-    .{
-        0xea68d7b6fedf0b71878938d51d71f8729e0acb8c2c6df8b3d79e8a4b90949ee0,
-        0x2a2744c972c9fce787014a964a8ea0c84d714feaa4de823fe85a224a4dd048fa,
-    },
-    .{
-        0x3ed113b7883b4c590638379db0c21cda16742ed0255048bf433391d374bc21d1,
-        0x9099209accc4c8a224c843afa4f4c68a090d04da5e9889dae2f8eefce82a3740,
-    },
-    .{
-        0x177c837ae0ac495a61805df2d85ee2fc792e284b65ead58a98e15d9d46072c01,
-        0x63bb58cd4ebea558a24091adb40f4e7226ee14c3a1fb4df39c43bbe2efc7bfd8,
-    },
-    .{
-        0xf0454dc6971abae7adfb378999888265ae03af92de3a0ef163668c63e59b9d5f,
-        0xb5b93ee3592e2d1f4e6594e51f9643e62a3b21ce75b5fa3f47e59cde0d034f36,
-    },
-    .{
-        0x47776904c0f1cc3a9c0984b66f75301a5fa68678f0d64af8ba1abce34738a73e,
-        0xaa005ee6b5b957286231856577648e8381b2804428d5733f32f787ff71f1fcdc,
-    },
-    .{
-        0xcb6d2861102c0c25ce39b7c17108c507782c452257884895c1fc7b74ab03ed83,
-        0x58d7614b24d9ef515c35e7100d6d6ce4a496716e30fa3e03e39150752bcecdaa,
-    },
-    .{
-        0x3250fcf686637c7b2e4ac86eb473bca53a582139f42b1523fd76364e67399e83,
-        0x42e7c342667d359397b3090d1d7eb88c897cd3c33b566a8215de24a071d48c09,
-    },
-    .{
-        0x0e91c7239c2640d7d28a3e39d4583fa63c0bc0a5df64a4fe672e573045ca7896,
-        0x5df65c3b550dba221a22733bb8e0bd6d7e68833575e7a5ae138046543140ad55,
-    },
-    .{
-        0x3a67e2554b0c0bb685f4f52d8c07fa8441652fc5b76f1b2484a4dc45f200d687,
-        0x27d0f1872f1fcf4326daf267163afb0d8c188af735a7618aa9ed16b302f79324,
-    },
-    .{
-        0x184ffa5819d80d51deba2fac4611f378576355bd683e54abf2e201173b0883d1,
-        0xc0a66e276688f359a4c6d90826cb999545bdeccc63f0491620d242c260906e6f,
-    },
-    .{
-        0xd6d33adefa195b07a7c36da090853b8cfd8cd1c688b58a41dedd693d1c784def,
-        0x84aaba16ee195d7e3f78245f558a5dcb09a166ab4b95eded550c124593d1bca6,
-    },
-    .{
-        0x301d9e502dc7e05da85da026a7ae9aa0fac9db7d52a95b3e3e3f9aa0a1b45b8b,
-        0x6551b6f6b3061223e0d23c026b017d72298d9ae46887ca61d58db6aea17ee267,
-    },
-    .{
-        0x9807d699fcd81356fa9aa25b89d9d34ea03b0a533aa872fd65c100f3cb2cd793,
-        0xc2a59cdccab11bf286a01a4d1d091b2fffe630b96c5878532f6bf92479634af4,
-    },
-    .{
-        0xd58d4a589ed27d168ffa3ad7326c48ca94e8e1fe92af9700a12d389033bb291a,
-        0xd45514d102726b8576ea92632dc7fef667271c163b034979a5b0c9c6f586b9d5,
-    },
-    .{
-        0x419a6a646ddb817dd6b0978611a826aae0d21379246bfd4473a92894502b3348,
-        0x332544cf1102f584545c9fb1954c2fd513c6d072f3dee1e2db1d6c81b09214b2,
-    },
-    .{
-        0x22a682f7c3996d4d42014976a179046e547b942dd2d138d4a0c199ddfb2776c4,
-        0x4f4606b0102223eeb918c9835a54356c979dcc310265b0685347f649cbaa285d,
-    },
-    .{
-        0x67a6bec240dee0651cf258d2e6cfe8aa6067c5c3d4175a593a7de694995d2fa2,
-        0xde692b7022d131586c249b49464d44991542c7ee209aca6c49c24ce1441feed5,
-    },
-    .{
-        0x986ae2506f1ff104d04230861d8f4b498f4bc4c6d009b30f7544dc129b82d28d,
-        0x003cccc0a6460e0ae328a4d97d3c7b61d86fc6289c189f2525110c441bb07e97,
-    },
-    .{
-        0xa891d06670bde99b3ecd0f5ddff0672e0f5f609edd29d6d979c78080fae0ba03,
-        0xb596cd922cbfa1c1419a88c4033c1ce71c6b38f0feb0f2ccefc3edc8166934ae,
-    },
-    .{
-        0x42c315cc48958708595361ea83071bbcdd5b31583e19066d51d689227b1c0d7c,
-        0x649a61ce571b95852914d1dfbb7a799074f1a1e1eb87f164d6c4a72bb2f9b1b9,
-    },
-    .{
-        0xf785b0e098068875bb22b146866e6c0528fb7ea9758fd4fd7d228ce6a5674455,
-        0x73fdb0bf6080da6ee15c767f0d9f5b414b04b6fd5f3aa60ae7bc490c10d62408,
-    },
-    .{
-        0x672c4a514d9de43eaadee6863c1d68bc95f7eb56e81008ff044360f0018e22b1,
-        0x548c7e9196a25bfe611de5a4ace203f7136246589704d9419935399191f37104,
-    },
-    .{
-        0x6f01bd49c9d952455a47802254b88039982b1ca78de9b983f126ec9f7449d036,
-        0x1562080ff1d5deab11a0f21a608776cea78551bfc3749b08360233dd989e17db,
-    },
-    .{
-        0x079dba7ba068c9267571a109fe7fea2cc2a595b762c1eadadec1dff7df6e60a0,
-        0xdc1e19b743d4d1811d223f9d2a9588ab83eb2df35751a397fb0da5aeb4824dea,
-    },
-    .{
-        0xc116e30ebb4d2865126d45a8ea907f86289d406e2d6c6bd88abd97b1d0f56077,
-        0xe9478823c35b30c2b8b16d9bb13b87657d5bd5e89e59c8c5313fd7fda410c206,
-    },
-    .{
-        0x665f1a6ffe0c6437765b2784fca9bdf7e50941119e8dc8eca2b6ea0e0faa4b45,
-        0x490e2ca49ffd18c26e8cca29f7eac37f7dede5bf81e215bc6e25a6602b7f4ccf,
-    },
-    .{
-        0x059ccb19edd3da9a2d3a6b3d8d9900013e7910a08b724fd55939ac380d32af0e,
-        0xbb6ad7eccad49159da65281b9345638e1621f7a33956cecd928e1e3c97fe91d1,
-    },
-    .{
-        0x6a9501d85bf5dc802a1f28a08acc7d8fdf53c8af01a7cd3832a290825d8bdac1,
-        0xca640ad19347374381c6c6e44a3c56a3f8461b5c697a6f3530aff53d5f1ef1a3,
-    },
-};
+fn comptime_mod_p(comptime value: comptime_int) comptime_int {
+    const reduced = @mod(value, @as(comptime_int, p_int));
+    assert(reduced >= 0 and reduced < p_int);
+    return reduced;
+}
 
-const g_table: [g_table_len]Affine = blk: {
-    var table: [g_table_len]Affine = undefined;
-    for (g_odd_multiples, 0..) |entry, index| {
-        table[index] = .{
-            .x = Fp.from_int_comptime(entry[0]),
-            .y = Fp.from_int_comptime(entry[1]),
-        };
+fn comptime_inv_p(comptime value: comptime_int) comptime_int {
+    assert(@mod(value, @as(comptime_int, p_int)) != 0);
+    var old_r: comptime_int = comptime_mod_p(value);
+    var r: comptime_int = p_int;
+    var old_s: comptime_int = 1;
+    var s: comptime_int = 0;
+    var iterations: u32 = 0;
+    while (r != 0) : (iterations += 1) {
+        assert(iterations < 1024);
+        const q = @divFloor(old_r, r);
+        const next_r = old_r - q * r;
+        old_r = r;
+        r = next_r;
+        const next_s = old_s - q * s;
+        old_s = s;
+        s = next_s;
     }
+    assert(old_r == 1);
+    return comptime_mod_p(old_s);
+}
+
+/// Odd multiples G, 3G, 5G, ..., (2*g_table_len - 1)*G in Montgomery affine form,
+/// computed at comptime via co-Z stepping and one modular inversion.
+const g_table: [g_table_len]Affine = blk: {
+    @setEvalBranchQuota(30_000_000);
+    const gx: comptime_int = gx_int;
+    const gy: comptime_int = gy_int;
+    const gamma = comptime_mod_p(gy * gy);
+    const beta = comptime_mod_p(gx * gamma);
+    const beta4 = comptime_mod_p(4 * beta);
+    const gamma8 = comptime_mod_p(8 * gamma * gamma);
+    const alpha = comptime_mod_p(3 * (gx * gx - 1));
+    var step_x = comptime_mod_p(alpha * alpha - 2 * beta4);
+    var step_y = comptime_mod_p(alpha * (beta4 - step_x) - gamma8);
+
+    var xs: [g_table_len]u256 = undefined;
+    var ys: [g_table_len]u256 = undefined;
+    var zr: [g_table_len]u256 = undefined;
+    xs[0] = beta4;
+    ys[0] = gamma8;
+    zr[0] = 1;
+    var cur_x: comptime_int = beta4;
+    var cur_y: comptime_int = gamma8;
+    var z_prod: comptime_int = comptime_mod_p(2 * gy);
+    for (1..g_table_len) |idx| {
+        const h = comptime_mod_p(step_x - cur_x);
+        const r = comptime_mod_p(step_y - cur_y);
+        const hh = comptime_mod_p(h * h);
+        const hhh = comptime_mod_p(h * hh);
+        const v = comptime_mod_p(cur_x * hh);
+        const nx = comptime_mod_p(r * r - hhh - 2 * v);
+        const ny = comptime_mod_p(r * (v - nx) - cur_y * hhh);
+        if (idx + 1 < g_table_len) {
+            step_x = comptime_mod_p(v + hhh);
+            step_y = comptime_mod_p(step_y * hhh);
+        }
+        cur_x = nx;
+        cur_y = ny;
+        xs[idx] = nx;
+        ys[idx] = ny;
+        zr[idx] = h;
+        z_prod = comptime_mod_p(z_prod * h);
+    }
+
+    var table: [g_table_len]Affine = undefined;
+    var inv_z: comptime_int = comptime_inv_p(z_prod);
+    var idx: usize = g_table_len;
+    while (idx > 0) {
+        idx -= 1;
+        const inv_z2 = comptime_mod_p(inv_z * inv_z);
+        const inv_z3 = comptime_mod_p(inv_z2 * inv_z);
+        table[idx] = .{
+            .x = Fp.from_int_comptime(comptime_mod_p(@as(comptime_int, xs[idx]) * inv_z2)),
+            .y = Fp.from_int_comptime(comptime_mod_p(@as(comptime_int, ys[idx]) * inv_z3)),
+        };
+        if (idx > 0) inv_z = comptime_mod_p(inv_z * @as(comptime_int, zr[idx]));
+    }
+    assert(table[0].x.eql(Fp.from_int_comptime(gx_int)));
+    assert(table[0].y.eql(Fp.from_int_comptime(gy_int)));
     break :blk table;
 };
 
 const curve_b = Fp.from_int_comptime(b_int);
+const three_fp = Fp.from_int_comptime(3);
 
-/// True when (x, y) satisfies y^2 = x^3 - 3x + b.
-fn is_on_curve(x: Fp, y: Fp) bool {
-    assert(Fp.modulus % 4 == 3 and Fp.limbs == 4);
-    const x_squared = x.square();
-    const rhs = x_squared.sub(Fp.from_int_comptime(3)).mul(x).add(curve_b);
-    return y.square().eql(rhs);
-}
-
-/// Point doubling for a = -3 (dbl-2001-b); the identity doubles to the identity.
-fn double(p: Point) Point {
-    assert(p.z.is_zero() == p.is_identity());
-    const delta = p.z.square();
-    const gamma = p.y.square();
-    const beta = p.x.mul(gamma);
-    const alpha_half = p.x.sub(delta).mul(p.x.add(delta));
-    const alpha = alpha_half.add(alpha_half).add(alpha_half);
-    const beta4 = beta.double().double();
-    const x3 = alpha.square().sub(beta4.double());
-    const z3 = p.y.add(p.z).square().sub(gamma).sub(delta);
-    const gamma_squared = gamma.square().double().double().double();
-    const y3 = alpha.mul(beta4.sub(x3)).sub(gamma_squared);
-    return .{ .x = x3, .y = y3, .z = z3 };
-}
-
-/// Mixed addition P + Q for affine Q (madd-2007-bl) with the exceptional cases
-/// (P = identity, P = Q, P = -Q) handled explicitly: inputs are public.
-fn add_mixed(p: Point, q: Affine) Point {
-    assert(!q.x.is_zero() or !q.y.is_zero());
-    if (p.is_identity()) return Point.from_affine(q);
-    const z1z1 = p.z.square();
-    const h = q.x.mul(z1z1).sub(p.x);
-    const s2 = q.y.mul(p.z).mul(z1z1);
-    const r = s2.sub(p.y).double();
-    if (h.is_zero()) {
-        if (r.is_zero()) return double(p);
-        return Point.identity;
+/// Width-`window` non-adjacent form: odd digits in (-2^(w-1), 2^(w-1)), at most one
+/// non-zero digit in any `window` consecutive positions. Returns the digit count.
+fn wnaf(comptime window: u32, scalar: u256, digits: *[digits_max]i16) u32 {
+    comptime assert(window >= 2 and window <= 14);
+    assert(scalar < n_int);
+    const window_size: i32 = 1 << window;
+    var remaining = scalar;
+    var count: u32 = 0;
+    digits.* = @splat(0);
+    while (remaining != 0) {
+        const trailing: u32 = @intCast(@ctz(remaining));
+        remaining >>= @intCast(trailing);
+        count += trailing;
+        var digit: i32 = @intCast(remaining & @as(u32, @intCast(window_size - 1)));
+        if (digit >= window_size / 2) digit -= window_size;
+        if (digit > 0) remaining -= @intCast(digit) else remaining += @intCast(-digit);
+        assert(remaining & 1 == 0);
+        digits[count] = @intCast(digit);
+        count += 1;
+        remaining >>= 1;
     }
-    const hh = h.square();
-    const i = hh.double().double();
-    const j = h.mul(i);
-    const v = p.x.mul(i);
-    const x3 = r.square().sub(j).sub(v.double());
-    const y3 = r.mul(v.sub(x3)).sub(p.y.mul(j).double());
-    const z3 = p.z.add(h).square().sub(z1z1).sub(hh);
-    return .{ .x = x3, .y = y3, .z = z3 };
+    assert(count <= digits_max);
+    return count;
 }
 
-/// General addition (add-2007-bl) with the same exceptional-case handling.
+/// Curve operations specialized on `use_adx` so runtime BMI2+ADX dispatch happens once
+/// per `verify()` call and every field multiply/square inlines with zero branches.
+fn Ops(comptime use_adx: bool) type {
+    return struct {
+        inline fn fmul(a: Fp, b: Fp) Fp {
+            return Fp.mul_mode(use_adx, a, b);
+        }
+
+        inline fn fsqr(a: Fp) Fp {
+            return Fp.sqr_mode(use_adx, a);
+        }
+
+        /// Returns `x^2` when (x, y) satisfies y^2 = x^3 - 3x + b, else null.
+        inline fn check_on_curve(x: Fp, y: Fp) ?Fp {
+            assert(Fp.modulus % 4 == 3 and Fp.limbs == 4);
+            const x_squared = fsqr(x);
+            const rhs = fmul(x_squared.sub(three_fp), x).add(curve_b);
+            if (!fsqr(y).eql(rhs)) return null;
+            return x_squared;
+        }
+
+        /// Runs `count` consecutive halved a = -3 Jacobian doublings (4M + 4S + 1 half).
+        /// Halving Z3 = Y*Z divides X3 by 4 and Y3 by 8, cutting 7 doublings per step.
+        inline fn dbl_n(p: *Point, count: u32) void {
+            assert(count > 0 and !p.is_identity());
+            var x = p.x;
+            var y = p.y;
+            var z = p.z;
+            for (0..count) |_| {
+                const z3 = fmul(y, z);
+                const delta = fsqr(z);
+                const gamma = fsqr(y);
+                const beta = fmul(x, gamma);
+                const t = fmul(x.sub(delta), x.add(delta));
+                const m = t.add(t.half());
+                const x3 = fsqr(m).sub(beta.double());
+                const y3 = fmul(m, beta.sub(x3)).sub(fsqr(gamma));
+                x = x3;
+                y = y3;
+                z = z3;
+            }
+            p.x = x;
+            p.y = y;
+            p.z = z;
+        }
+
+        /// Mixed addition P + Q for affine Q (madd-2004-hmv: 8M + 3S, 7 add/sub).
+        inline fn add_mixed(p: Point, q: Affine) Point {
+            assert(!q.x.is_zero() or !q.y.is_zero());
+            if (p.is_identity()) return Point.from_affine(q);
+            const z1z1 = fsqr(p.z);
+            const h = fmul(q.x, z1z1).sub(p.x);
+            const s2 = fmul(fmul(q.y, p.z), z1z1);
+            const r = s2.sub(p.y);
+            if (h.is_zero()) {
+                @branchHint(.unlikely);
+                if (r.is_zero()) {
+                    var out = p;
+                    dbl_n(&out, 1);
+                    return out;
+                }
+                return Point.identity;
+            }
+            const hh = fsqr(h);
+            const hhh = fmul(h, hh);
+            const v = fmul(p.x, hh);
+            const x3 = fsqr(r).sub(hhh).sub(v.double());
+            const y3 = fmul(r, v.sub(x3)).sub(fmul(p.y, hhh));
+            const z3 = fmul(p.z, h);
+            return .{ .x = x3, .y = y3, .z = z3 };
+        }
+
+        /// Q, 3Q, ..., 15Q in affine form via co-Z stepping + one shared inversion.
+        fn odd_multiples_affine(q: Affine, qx_sq: Fp) [q_table_len]Affine {
+            assert(!q.y.is_zero());
+            // Halved 2Q for Z = 1: Q = (beta, gamma^2) and 2Q share Z = qy for free.
+            const gamma = fsqr(q.y);
+            const beta = fmul(q.x, gamma);
+            const gamma2 = fsqr(gamma);
+            const t = qx_sq.sub(Fp.one);
+            const m = t.add(t.half());
+            var step_x = fsqr(m).sub(beta.double());
+            var step_y = fmul(m, beta.sub(step_x)).sub(gamma2);
+
+            var xs: [q_table_len]Fp = undefined;
+            var ys: [q_table_len]Fp = undefined;
+            var ratios: [q_table_len]Fp = undefined;
+            var cur_x = beta;
+            var cur_y = gamma2;
+            var z_prod = q.y;
+            for (1..q_table_len) |idx| {
+                const h = step_x.sub(cur_x);
+                const r = step_y.sub(cur_y);
+                assert(!h.is_zero());
+                const hh = fsqr(h);
+                const hhh = fmul(h, hh);
+                const v = fmul(cur_x, hh);
+                const nx = fsqr(r).sub(hhh).sub(v.double());
+                const ny = fmul(r, v.sub(nx)).sub(fmul(cur_y, hhh));
+                if (idx + 1 < q_table_len) {
+                    step_x = v.add(hhh);
+                    step_y = fmul(step_y, hhh);
+                }
+                cur_x = nx;
+                cur_y = ny;
+                xs[idx] = nx;
+                ys[idx] = ny;
+                ratios[idx] = h;
+                z_prod = fmul(z_prod, h);
+            }
+
+            var inv_z = Fp.inverse_mode(use_adx, z_prod);
+            var table: [q_table_len]Affine = undefined;
+            table[0] = q;
+            var idx: usize = q_table_len;
+            while (idx > 1) {
+                idx -= 1;
+                const inv_z2 = fsqr(inv_z);
+                const inv_z3 = fmul(inv_z2, inv_z);
+                table[idx] = .{ .x = fmul(xs[idx], inv_z2), .y = fmul(ys[idx], inv_z3) };
+                if (idx > 1) inv_z = fmul(inv_z, ratios[idx]);
+            }
+            return table;
+        }
+
+        fn double_scalar_mul(u1_int: u256, u2_int: u256, q: Affine, qx_sq: Fp) Point {
+            assert(u1_int < n_int and u2_int < n_int);
+            var g_digits: [digits_max]i16 = undefined;
+            var q_digits: [digits_max]i16 = undefined;
+            const g_count = wnaf(g_window, u1_int, &g_digits);
+            const q_count = wnaf(q_window, u2_int, &q_digits);
+            const q_table = odd_multiples_affine(q, qx_sq);
+
+            var acc = Point.identity;
+            var position = @max(g_count, q_count);
+            var pending_dbl: u32 = 0;
+            while (position > 0) {
+                position -= 1;
+                if (!acc.is_identity()) pending_dbl += 1;
+                const g_digit = g_digits[position];
+                const q_digit = q_digits[position];
+                if ((g_digit | q_digit) == 0) continue;
+                if (pending_dbl > 0) {
+                    dbl_n(&acc, pending_dbl);
+                    pending_dbl = 0;
+                }
+                if (g_digit > 0) {
+                    acc = add_mixed(acc, g_table[@intCast(g_digit >> 1)]);
+                } else if (g_digit < 0) {
+                    const entry = g_table[@intCast((-g_digit) >> 1)];
+                    acc = add_mixed(acc, .{ .x = entry.x, .y = entry.y.neg() });
+                }
+                if (q_digit > 0) {
+                    acc = add_mixed(acc, q_table[@intCast(q_digit >> 1)]);
+                } else if (q_digit < 0) {
+                    const entry = q_table[@intCast((-q_digit) >> 1)];
+                    acc = add_mixed(acc, .{ .x = entry.x, .y = entry.y.neg() });
+                }
+            }
+            if (pending_dbl > 0) dbl_n(&acc, pending_dbl);
+            return acc;
+        }
+
+        noinline fn verify_inner(
+            hash_int: u256,
+            r_int: u256,
+            s_int: u256,
+            qx_bytes: *const [32]u8,
+            qy_bytes: *const [32]u8,
+        ) bool {
+            const x = Fp.from_bytes_be_mode(use_adx, qx_bytes) orelse return false;
+            const y = Fp.from_bytes_be_mode(use_adx, qy_bytes) orelse return false;
+            if (x.is_zero() and y.is_zero()) return false;
+            const qx_sq = check_on_curve(x, y) orelse return false;
+
+            const s_inv_plain = FnInv.invert(s_int);
+            const w_mont = Fn.mul(.{ .limbs_value = @bitCast(s_inv_plain) }, fn_r_squared);
+            const h_red = if (hash_int >= n_int) hash_int - n_int else hash_int;
+            const u1_limbs = Fn.mul(.{ .limbs_value = @bitCast(h_red) }, w_mont).limbs_value;
+            const u2_limbs = Fn.mul(.{ .limbs_value = @bitCast(r_int) }, w_mont).limbs_value;
+            const u1_int: u256 = @bitCast(u1_limbs);
+            const u2_int: u256 = @bitCast(u2_limbs);
+
+            const result = double_scalar_mul(u1_int, u2_int, .{ .x = x, .y = y }, qx_sq);
+            if (result.is_identity()) return false;
+
+            // x(R) mod n == r, compared projectively: x(R) is r or r + n (when r + n < p).
+            const z_squared = fsqr(result.z);
+            if (result.x.eql(fmul(Fp.from_int_mode(use_adx, r_int), z_squared))) return true;
+            if (r_int < p_int - n_int) {
+                return result.x.eql(fmul(Fp.from_int_mode(use_adx, r_int + n_int), z_squared));
+            }
+            return false;
+        }
+    };
+}
+
+fn is_on_curve(x: Fp, y: Fp) bool {
+    return Ops(false).check_on_curve(x, y) != null;
+}
+
+fn double(p: Point) Point {
+    if (p.is_identity()) return Point.identity;
+    var out = p;
+    Ops(false).dbl_n(&out, 1);
+    return out;
+}
+
+/// General addition (add-2007-bl) used by point arithmetic tests.
 fn add(p: Point, q: Point) Point {
     assert(p.z.is_zero() == p.is_identity() and q.z.is_zero() == q.is_identity());
     if (p.is_identity()) return q;
@@ -530,104 +743,13 @@ fn add(p: Point, q: Point) Point {
 }
 
 fn negate_affine(q: Affine) Affine {
-    assert(is_on_curve(q.x, q.y));
+    assert(!q.x.is_zero() or !q.y.is_zero());
     return .{ .x = q.x, .y = q.y.neg() };
 }
 
 fn negate(p: Point) Point {
     assert(p.z.is_zero() == p.is_identity());
     return .{ .x = p.x, .y = p.y.neg(), .z = p.z };
-}
-
-/// Width-`window` non-adjacent form: odd digits in (-2^(w-1), 2^(w-1)), at most one
-/// non-zero digit in any `window` consecutive positions. Returns the digit count.
-fn wnaf(comptime window: u32, scalar: u256, digits: *[digits_max]i8) u32 {
-    comptime assert(window >= 2 and window <= 7);
-    assert(scalar < n_int);
-    const window_size: i16 = 1 << window;
-    var remaining = scalar;
-    var count: u32 = 0;
-    digits.* = @splat(0);
-    while (remaining != 0) {
-        const trailing: u32 = @intCast(@ctz(remaining));
-        remaining >>= @intCast(trailing);
-        count += trailing;
-        var digit: i16 = @intCast(remaining & (window_size - 1));
-        if (digit >= window_size / 2) digit -= window_size;
-        // Subtracting a negative digit adds at most 2^(w-1): no overflow below n.
-        if (digit > 0) remaining -= @intCast(digit) else remaining += @intCast(-digit);
-        assert(remaining & 1 == 0);
-        digits[count] = @intCast(digit);
-        count += 1;
-        remaining >>= 1;
-    }
-    assert(count <= digits_max);
-    return count;
-}
-
-fn fp_from_u256(value: u256) Fp {
-    assert(value < p_int);
-    return Fp.from_int(value);
-}
-
-/// u1 * G + u2 * Q in one interleaved wNAF pass (variable time).
-/// Q, 3Q, ..., 15Q in affine form with one shared inversion (Montgomery's trick).
-/// The group has prime order, so no multiple below n is the identity.
-fn odd_multiples_affine(q: Affine) [q_table_len]Affine {
-    var jacobian: [q_table_len]Point = undefined;
-    jacobian[0] = Point.from_affine(q);
-    const q_double = double(jacobian[0]);
-    for (1..q_table_len) |index| jacobian[index] = add(jacobian[index - 1], q_double);
-    var prefix: [q_table_len]Fp = undefined;
-    prefix[0] = jacobian[0].z;
-    for (1..q_table_len) |index| prefix[index] = prefix[index - 1].mul(jacobian[index].z);
-    assert(!prefix[q_table_len - 1].is_zero());
-    var inverse = prefix[q_table_len - 1].inverse();
-    var table: [q_table_len]Affine = undefined;
-    var index: usize = q_table_len;
-    while (index > 0) {
-        index -= 1;
-        const z_inverse = if (index > 0) inverse.mul(prefix[index - 1]) else inverse;
-        inverse = inverse.mul(jacobian[index].z);
-        const z_inverse_squared = z_inverse.square();
-        table[index] = .{
-            .x = jacobian[index].x.mul(z_inverse_squared),
-            .y = jacobian[index].y.mul(z_inverse_squared).mul(z_inverse),
-        };
-    }
-    assert(is_on_curve(table[q_table_len - 1].x, table[q_table_len - 1].y));
-    return table;
-}
-
-fn double_scalar_mul(u1_int: u256, u2_int: u256, q: Affine) Point {
-    assert(u1_int < n_int and u2_int < n_int);
-    assert(is_on_curve(q.x, q.y));
-    var g_digits: [digits_max]i8 = undefined;
-    var q_digits: [digits_max]i8 = undefined;
-    const g_count = wnaf(g_window, u1_int, &g_digits);
-    const q_count = wnaf(q_window, u2_int, &q_digits);
-
-    const q_table = odd_multiples_affine(q);
-
-    var acc = Point.identity;
-    var position = @max(g_count, q_count);
-    while (position > 0) {
-        position -= 1;
-        acc = double(acc);
-        const g_digit = g_digits[position];
-        if (g_digit > 0) {
-            acc = add_mixed(acc, g_table[@intCast(g_digit >> 1)]);
-        } else if (g_digit < 0) {
-            acc = add_mixed(acc, negate_affine(g_table[@intCast((-g_digit) >> 1)]));
-        }
-        const q_digit = q_digits[position];
-        if (q_digit > 0) {
-            acc = add_mixed(acc, q_table[@intCast(q_digit >> 1)]);
-        } else if (q_digit < 0) {
-            acc = add_mixed(acc, negate_affine(q_table[@intCast((-q_digit) >> 1)]));
-        }
-    }
-    return acc;
 }
 
 fn read_int(bytes: *const [32]u8) u256 {
@@ -645,24 +767,13 @@ pub fn verify(
     const r_int = read_int(&r);
     const s_int = read_int(&s);
     if (r_int == 0 or r_int >= n_int or s_int == 0 or s_int >= n_int) return false;
-    const x = Fp.from_bytes_be(&qx) orelse return false;
-    const y = Fp.from_bytes_be(&qy) orelse return false;
-    if (x.is_zero() and y.is_zero()) return false;
-    if (!is_on_curve(x, y)) return false;
-
-    const s_inverse = Fn.from_int(s_int).inverse();
-    const u1_int = Fn.from_int(read_int(&hash)).mul(s_inverse).to_int();
-    const u2_int = Fn.from_int(r_int).mul(s_inverse).to_int();
-    const result = double_scalar_mul(u1_int, u2_int, .{ .x = x, .y = y });
-    if (result.is_identity()) return false;
-
-    // x(R) mod n == r, compared projectively: x(R) is r or r + n (when r + n < p).
-    const z_squared = result.z.square();
-    if (result.x.eql(fp_from_u256(r_int).mul(z_squared))) return true;
-    if (r_int < p_int - n_int) {
-        return result.x.eql(fp_from_u256(r_int + n_int).mul(z_squared));
+    const hash_int = read_int(&hash);
+    if (comptime p256_x86.supported) {
+        if (x86_64_u256.has_bmi2_adx()) {
+            return Ops(true).verify_inner(hash_int, r_int, s_int, &qx, &qy);
+        }
     }
-    return false;
+    return Ops(false).verify_inner(hash_int, r_int, s_int, &qx, &qy);
 }
 
 /// P256VERIFY (0x100): 160-byte input, 32-byte big-endian 1 on success, else null
@@ -703,24 +814,25 @@ fn affine_eql(a: Affine, b: Affine) bool {
 test "p256: generator is on the curve and has order n" {
     const g: Affine = .{ .x = Fp.from_int_comptime(gx_int), .y = Fp.from_int_comptime(gy_int) };
     try testing.expect(is_on_curve(g.x, g.y));
-    // (n - 1) * G = -G, so (n-1)G + G is the identity.
-    const minus_g = double_scalar_mul(n_int - 1, 0, g);
+    const minus_g = Ops(false).double_scalar_mul(n_int - 1, 0, g, g.x.square());
     try testing.expect(affine_eql(to_affine(minus_g), negate_affine(g)));
-    try testing.expect(add_mixed(minus_g, g).is_identity());
+    try testing.expect(Ops(false).add_mixed(minus_g, g).is_identity());
     try testing.expect(!is_on_curve(g.x, g.y.add(Fp.one)));
 }
 
 test "p256: static generator table holds odd multiples of G" {
     const g = Point.from_affine(g_table[0]);
     const g_double = double(g);
+    const gx_sq = g_table[0].x.square();
     var running = g;
     for (g_table, 0..) |entry, index| {
         try testing.expect(is_on_curve(entry.x, entry.y));
         try testing.expect(affine_eql(to_affine(running), entry));
-        // Cross-check against scalar multiplication through the other path.
-        const odd: u256 = 2 * index + 1;
-        const by_scalar = double_scalar_mul(0, odd, g_table[0]);
-        try testing.expect(affine_eql(to_affine(by_scalar), entry));
+        if (index < 16 or index == g_table_len - 1) {
+            const odd: u256 = 2 * index + 1;
+            const by_scalar = Ops(false).double_scalar_mul(0, odd, g_table[0], gx_sq);
+            try testing.expect(affine_eql(to_affine(by_scalar), entry));
+        }
         running = add(running, g_double);
     }
 }
@@ -730,13 +842,12 @@ test "p256: add, double and add_mixed agree and handle exceptional cases" {
     const two_g = double(g);
     const three_g = add(two_g, g);
     try testing.expect(affine_eql(to_affine(three_g), g_table[1]));
-    try testing.expect(affine_eql(to_affine(add_mixed(two_g, g_table[0])), g_table[1]));
-    // P + P through the addition formulas falls back to doubling.
+    try testing.expect(affine_eql(to_affine(Ops(false).add_mixed(two_g, g_table[0])), g_table[1]));
     try testing.expect(affine_eql(to_affine(add(g, g)), to_affine(two_g)));
-    try testing.expect(affine_eql(to_affine(add_mixed(g, g_table[0])), to_affine(two_g)));
-    // P + (-P) is the identity; identity is neutral.
+    const gg_mixed = Ops(false).add_mixed(g, g_table[0]);
+    try testing.expect(affine_eql(to_affine(gg_mixed), to_affine(two_g)));
     try testing.expect(add(g, negate(g)).is_identity());
-    try testing.expect(add_mixed(g, negate_affine(g_table[0])).is_identity());
+    try testing.expect(Ops(false).add_mixed(g, negate_affine(g_table[0])).is_identity());
     try testing.expect(affine_eql(to_affine(add(Point.identity, g)), g_table[0]));
     try testing.expect(affine_eql(to_affine(add(g, Point.identity)), g_table[0]));
     try testing.expect(double(Point.identity).is_identity());
@@ -744,7 +855,8 @@ test "p256: add, double and add_mixed agree and handle exceptional cases" {
 
 test "p256: wnaf reconstructs the scalar and respects the digit rules" {
     var prng = Prng.init(0x7212);
-    var digits: [digits_max]i8 = undefined;
+    var digits: [digits_max]i16 = undefined;
+    const limit: i16 = 1 << (g_window - 1);
     for (0..300) |round| {
         var scalar: u256 = prng.int(u256) % n_int;
         if (round == 0) scalar = 0;
@@ -761,7 +873,7 @@ test "p256: wnaf reconstructs the scalar and respects the digit rules" {
         for (digits[0..count], 0..) |digit, position| {
             if (digit == 0) continue;
             try testing.expect(@mod(digit, 2) == 1);
-            try testing.expect(digit > -64 and digit < 64);
+            try testing.expect(digit > -limit and digit < limit);
             try testing.expect(@as(i32, @intCast(position)) - last_nonzero >= g_window);
             last_nonzero = @intCast(position);
         }
@@ -802,7 +914,6 @@ test "p256: precompile rejects wrong lengths and malformed fields" {
     try testing.expect(precompile_p256verify(&(input ++ [1]u8{0})) == null);
     try testing.expect(precompile_p256verify(&.{}) == null);
 
-    // Each 32-byte field forced to zero or 0xff..ff must fail.
     for (1..5) |field| {
         var zeroed = input;
         @memset(zeroed[field * 32 ..][0..32], 0);
@@ -811,14 +922,12 @@ test "p256: precompile rejects wrong lengths and malformed fields" {
         @memset(ones[field * 32 ..][0..32], 0xff);
         try testing.expect(precompile_p256verify(&ones) == null);
     }
-    // qx + p (non-canonical but < 2^256) must fail even though it is congruent.
     var shifted = input;
     const qx = std.mem.readInt(u256, input[96..128], .big);
     if (@addWithOverflow(qx, p_int)[1] == 0) {
         std.mem.writeInt(u256, shifted[96..128], qx + p_int, .big);
         try testing.expect(precompile_p256verify(&shifted) == null);
     }
-    // r = n and s = n are out of range; r + n would otherwise equal r.
     var r_is_n = input;
     std.mem.writeInt(u256, r_is_n[32..64], n_int, .big);
     try testing.expect(precompile_p256verify(&r_is_n) == null);

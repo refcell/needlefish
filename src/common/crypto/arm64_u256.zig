@@ -780,6 +780,278 @@ pub inline fn mont_mul_4(a: [4]u64, b: [4]u64, comptime params: [5]u64) [4]u64 {
     return mont_reduce_4(wide, params);
 }
 
+const p256_p0: u64 = 0xffffffffffffffff;
+const p256_p1: u64 = 0x00000000ffffffff;
+const p256_p3: u64 = 0xffffffff00000001;
+
+fn p256_reduce_step_asm(
+    comptime w0: []const u8,
+    comptime w1: []const u8,
+    comptime w2: []const u8,
+    comptime w3: []const u8,
+) []const u8 {
+    return "lsl   x16, " ++ w0 ++ ", #32\n" ++
+        "lsr   x17, " ++ w0 ++ ", #32\n" ++
+        "subs  x4,  " ++ w0 ++ ", x16\n" ++
+        "sbc   x5,  " ++ w0 ++ ", x17\n" ++
+        "adds  " ++ w1 ++ ", " ++ w1 ++ ", x16\n" ++
+        "adcs  " ++ w2 ++ ", " ++ w2 ++ ", x17\n" ++
+        "adcs  " ++ w3 ++ ", " ++ w3 ++ ", x4\n" ++
+        "adc   " ++ w0 ++ ", x5, xzr\n";
+}
+
+/// Zero-mul P-256 Montgomery reduction: `x8..x15 -> x0..x3` canonical `< p` (49 insns, 0 mem ops).
+const p256_reduce_reg_asm =
+    p256_reduce_step_asm("x8", "x9", "x10", "x11") ++
+    p256_reduce_step_asm("x9", "x10", "x11", "x8") ++
+    p256_reduce_step_asm("x10", "x11", "x8", "x9") ++
+    p256_reduce_step_asm("x11", "x8", "x9", "x10") ++
+    "adds  x8,  x8,  x12\n" ++
+    "adcs  x9,  x9,  x13\n" ++
+    "adcs  x10, x10, x14\n" ++
+    "adcs  x11, x11, x15\n" ++
+    "adc   x16, xzr, xzr\n" ++
+    "mov   x4,  #-1\n" ++
+    "mov   x5,  #0xffffffff\n" ++
+    "mov   x6,  #0xffffffff00000001\n" ++
+    "subs  x0,  x8,  x4\n" ++
+    "sbcs  x1,  x9,  x5\n" ++
+    "sbcs  x2,  x10, xzr\n" ++
+    "sbcs  x3,  x11, x6\n" ++
+    "sbcs  xzr, x16, xzr\n" ++
+    "csel  x0,  x0,  x8,  hs\n" ++
+    "csel  x1,  x1,  x9,  hs\n" ++
+    "csel  x2,  x2,  x10, hs\n" ++
+    "csel  x3,  x3,  x11, hs\n";
+
+/// Register-to-register P-256 Montgomery multiply `a * b * R^-1 mod p` (112 insns, 0 mem ops).
+pub inline fn p256_mul(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    asm (mul_4x4_reg_asm ++ p256_reduce_reg_asm
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+          [b0] "{x4}" (b[0]),
+          [b1] "{x5}" (b[1]),
+          [b2] "{x6}" (b[2]),
+          [b3] "{x7}" (b[3]),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x6 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Register-to-register P-256 Montgomery squaring `a^2 * R^-1 mod p` (94 insns, 0 mem ops).
+pub inline fn p256_sqr(a: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    asm (sqr_4x4_reg_asm ++ p256_reduce_reg_asm
+        : [r0] "={x0}" (r0),
+          [r1] "={x1}" (r1),
+          [r2] "={x2}" (r2),
+          [r3] "={x3}" (r3),
+        : [a0] "{x0}" (a[0]),
+          [a1] "{x1}" (a[1]),
+          [a2] "{x2}" (a[2]),
+          [a3] "{x3}" (a[3]),
+        : .{
+          .nzcv = true,
+          .x4 = true,
+          .x5 = true,
+          .x6 = true,
+          .x8 = true,
+          .x9 = true,
+          .x10 = true,
+          .x11 = true,
+          .x12 = true,
+          .x13 = true,
+          .x14 = true,
+          .x15 = true,
+          .x16 = true,
+          .x17 = true,
+        });
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `a + b mod p_256` (14 insns, 0 branches).
+pub inline fn p256_add(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var t0: u64 = undefined;
+    var t1: u64 = undefined;
+    var t2: u64 = undefined;
+    var t3: u64 = undefined;
+    var c: u64 = undefined;
+    asm (
+        \\adds  %[r0], %[a0], %[b0]
+        \\adcs  %[r1], %[a1], %[b1]
+        \\adcs  %[r2], %[a2], %[b2]
+        \\adcs  %[r3], %[a3], %[b3]
+        \\adc   %[c],  xzr,   xzr
+        \\subs  %[t0], %[r0], %[p0]
+        \\sbcs  %[t1], %[r1], %[p1]
+        \\sbcs  %[t2], %[r2], xzr
+        \\sbcs  %[t3], %[r3], %[p3]
+        \\sbcs  xzr,   %[c],  xzr
+        \\csel  %[r0], %[t0], %[r0], hs
+        \\csel  %[r1], %[t1], %[r1], hs
+        \\csel  %[r2], %[t2], %[r2], hs
+        \\csel  %[r3], %[t3], %[r3], hs
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [t0] "=&r" (t0),
+          [t1] "=&r" (t1),
+          [t2] "=&r" (t2),
+          [t3] "=&r" (t3),
+          [c] "=&r" (c),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [b0] "r" (b[0]),
+          [b1] "r" (b[1]),
+          [b2] "r" (b[2]),
+          [b3] "r" (b[3]),
+          [p0] "r" (p256_p0),
+          [p1] "r" (p256_p1),
+          [p3] "r" (p256_p3),
+        : .{ .nzcv = true });
+    assert(c <= 1);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `a - b mod p_256` (14 insns, 0 branches).
+pub inline fn p256_sub(a: [4]u64, b: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var t0: u64 = undefined;
+    var t1: u64 = undefined;
+    var t2: u64 = undefined;
+    var t3: u64 = undefined;
+    var c: u64 = undefined;
+    asm (
+        \\subs  %[r0], %[a0], %[b0]
+        \\sbcs  %[r1], %[a1], %[b1]
+        \\sbcs  %[r2], %[a2], %[b2]
+        \\sbcs  %[r3], %[a3], %[b3]
+        \\cset  %[c],  lo
+        \\adds  %[t0], %[r0], %[p0]
+        \\adcs  %[t1], %[r1], %[p1]
+        \\adcs  %[t2], %[r2], xzr
+        \\adc   %[t3], %[r3], %[p3]
+        \\tst   %[c],  %[c]
+        \\csel  %[r0], %[t0], %[r0], ne
+        \\csel  %[r1], %[t1], %[r1], ne
+        \\csel  %[r2], %[t2], %[r2], ne
+        \\csel  %[r3], %[t3], %[r3], ne
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [t0] "=&r" (t0),
+          [t1] "=&r" (t1),
+          [t2] "=&r" (t2),
+          [t3] "=&r" (t3),
+          [c] "=&r" (c),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [b0] "r" (b[0]),
+          [b1] "r" (b[1]),
+          [b2] "r" (b[2]),
+          [b3] "r" (b[3]),
+          [p0] "r" (p256_p0),
+          [p1] "r" (p256_p1),
+          [p3] "r" (p256_p3),
+        : .{ .nzcv = true });
+    assert(c <= 1);
+    return .{ r0, r1, r2, r3 };
+}
+
+/// Branch-free canonical `2 * a mod p_256`.
+pub inline fn p256_dbl(a: [4]u64) [4]u64 {
+    return p256_add(a, a);
+}
+
+/// Branch-free canonical `a / 2 mod p_256` (13 insns, 0 branches).
+pub inline fn p256_half(a: [4]u64) [4]u64 {
+    comptime assert(supported);
+    var r0: u64 = undefined;
+    var r1: u64 = undefined;
+    var r2: u64 = undefined;
+    var r3: u64 = undefined;
+    var t0: u64 = undefined;
+    var t1: u64 = undefined;
+    var t3: u64 = undefined;
+    var c: u64 = undefined;
+    asm (
+        \\tst   %[a0], #1
+        \\csel  %[t0], %[p0], xzr, ne
+        \\csel  %[t1], %[p1], xzr, ne
+        \\csel  %[t3], %[p3], xzr, ne
+        \\adds  %[r0], %[a0], %[t0]
+        \\adcs  %[r1], %[a1], %[t1]
+        \\adcs  %[r2], %[a2], xzr
+        \\adcs  %[r3], %[a3], %[t3]
+        \\adc   %[c],  xzr,   xzr
+        \\extr  %[r0], %[r1], %[r0], #1
+        \\extr  %[r1], %[r2], %[r1], #1
+        \\extr  %[r2], %[r3], %[r2], #1
+        \\extr  %[r3], %[c],  %[r3], #1
+        : [r0] "=&r" (r0),
+          [r1] "=&r" (r1),
+          [r2] "=&r" (r2),
+          [r3] "=&r" (r3),
+          [t0] "=&r" (t0),
+          [t1] "=&r" (t1),
+          [t3] "=&r" (t3),
+          [c] "=&r" (c),
+        : [a0] "r" (a[0]),
+          [a1] "r" (a[1]),
+          [a2] "r" (a[2]),
+          [a3] "r" (a[3]),
+          [p0] "r" (p256_p0),
+          [p1] "r" (p256_p1),
+          [p3] "r" (p256_p3),
+        : .{ .nzcv = true });
+    assert(c <= 1);
+    return .{ r0, r1, r2, r3 };
+}
+
 test "arm64_u256: mul_u512, secp256k1_mul/sqr, mont_reduce_4, mont_mul_4 match reference" {
     if (comptime !supported) return;
     const Prng = @import("../../testing/prng.zig").Prng;
@@ -861,5 +1133,55 @@ test "arm64_u256: mul_u512, secp256k1_mul/sqr, mont_reduce_4, mont_mul_4 match r
         try std.testing.expectEqual(t % bn_p, (@as(u512, r_val) << 256) % bn_p);
         const mm_val: u256 = @bitCast(mont_mul_4(@bitCast(ba), @bitCast(bb), bn_params));
         try std.testing.expectEqual(r_val, mm_val);
+    }
+}
+
+test "arm64_u256: p256_mul, p256_sqr, p256_add, p256_sub match reference" {
+    if (comptime !supported) return;
+    const Prng = @import("../../testing/prng.zig").Prng;
+    var prng = Prng.init(0x7212_a64);
+    const p: u256 = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
+    const edges = [_]u256{ 0, 1, p - 1, p - 2, std.math.maxInt(u64), (@as(u256, 1) << 128) - 1 };
+    for (edges) |a| {
+        for (edges) |b| {
+            const m_out: u256 = @bitCast(p256_mul(@bitCast(a), @bitCast(b)));
+            try std.testing.expect(m_out < p);
+            try std.testing.expectEqual((@as(u512, a) * b) % p, (@as(u512, m_out) << 256) % p);
+            try std.testing.expectEqual(
+                @as(u256, @intCast((@as(u512, a) + b) % p)),
+                @as(u256, @bitCast(p256_add(@bitCast(a), @bitCast(b)))),
+            );
+            try std.testing.expectEqual(
+                @as(u256, @intCast((@as(u512, a) + p - b) % p)),
+                @as(u256, @bitCast(p256_sub(@bitCast(a), @bitCast(b)))),
+            );
+        }
+        const s_out: u256 = @bitCast(p256_sqr(@bitCast(a)));
+        try std.testing.expect(s_out < p);
+        try std.testing.expectEqual((@as(u512, a) * a) % p, (@as(u512, s_out) << 256) % p);
+        const h_out: u256 = @bitCast(p256_half(@bitCast(a)));
+        try std.testing.expect(h_out < p);
+        try std.testing.expectEqual(a, @as(u256, @intCast((@as(u512, h_out) * 2) % p)));
+    }
+    for (0..256) |_| {
+        const a: u256 = prng.int(u256) % p;
+        const b: u256 = prng.int(u256) % p;
+        const m_out: u256 = @bitCast(p256_mul(@bitCast(a), @bitCast(b)));
+        try std.testing.expect(m_out < p);
+        try std.testing.expectEqual((@as(u512, a) * b) % p, (@as(u512, m_out) << 256) % p);
+        const s_out: u256 = @bitCast(p256_sqr(@bitCast(a)));
+        try std.testing.expect(s_out < p);
+        try std.testing.expectEqual((@as(u512, a) * a) % p, (@as(u512, s_out) << 256) % p);
+        const h_out: u256 = @bitCast(p256_half(@bitCast(a)));
+        try std.testing.expect(h_out < p);
+        try std.testing.expectEqual(a, @as(u256, @intCast((@as(u512, h_out) * 2) % p)));
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) + b) % p)),
+            @as(u256, @bitCast(p256_add(@bitCast(a), @bitCast(b)))),
+        );
+        try std.testing.expectEqual(
+            @as(u256, @intCast((@as(u512, a) + p - b) % p)),
+            @as(u256, @bitCast(p256_sub(@bitCast(a), @bitCast(b)))),
+        );
     }
 }

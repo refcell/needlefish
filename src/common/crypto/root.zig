@@ -21,6 +21,7 @@ pub const bls12_381 = @import("bls12_381/root.zig");
 pub const bigint = @import("bigint.zig");
 pub const modexp = @import("modexp.zig");
 pub const p256 = @import("p256.zig");
+pub const p256_x86 = @import("p256_x86.zig");
 pub const precompile_p256verify = p256.precompile_p256verify;
 pub const bn254 = @import("bn254/root.zig");
 pub const pq = @import("pq/root.zig");
